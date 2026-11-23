@@ -835,7 +835,8 @@ fn cross_parser_agreement_v11_lz4() {
     assert_cross_parser_agreement("real_v11_lz4.pak");
 }
 
-// Issue #1082 Zstd corpus: one entry of several compression blocks.
+// Issue #1082 Zstd and Gzip corpora: one entry of several compression
+// blocks.
 #[test]
 fn cross_parser_agreement_v8b_zstd() {
     assert_cross_parser_agreement("real_v8b_zstd.pak");
@@ -846,23 +847,63 @@ fn cross_parser_agreement_v11_zstd() {
     assert_cross_parser_agreement("real_v11_zstd.pak");
 }
 
-/// Both Zstd fixtures' one entry resolves to `CompressionMethod::Zstd`, so a
-/// fixture row regenerated with another codec fails here rather than
-/// leaving the Zstd agreement tests green.
 #[test]
-fn zstd_fixtures_resolve_to_zstd() {
-    for name in ["real_v8b_zstd.pak", "real_v11_zstd.pak"] {
+fn cross_parser_agreement_v8b_gzip() {
+    assert_cross_parser_agreement("real_v8b_gzip.pak");
+}
+
+#[test]
+fn cross_parser_agreement_v11_gzip() {
+    assert_cross_parser_agreement("real_v11_gzip.pak");
+}
+
+/// The compression blocks of `multi_block_payload` in the fixture
+/// generator: two full repak blocks and a short final one.
+const MULTI_BLOCK_PAYLOAD_BLOCKS: usize = 3;
+
+/// Each fixture's one entry resolves to `method` in
+/// [`MULTI_BLOCK_PAYLOAD_BLOCKS`] blocks, so a fixture row regenerated with
+/// another codec, or into fewer blocks, fails here rather than leaving that
+/// codec's agreement tests green.
+fn assert_fixtures_resolve_to(names: [&str; 2], method: &CompressionMethod) {
+    for name in names {
         let reader = PakReader::open(fixture_path(name))
             .unwrap_or_else(|e| panic!("paksmith open of `{name}`: {e}"));
-        let methods: Vec<CompressionMethod> = reader
+        let shapes: Vec<(CompressionMethod, usize)> = reader
             .entries()
             .map(|meta| {
-                let entry = reader.index_entry(meta.path()).expect("listed entry");
-                entry.header().compression_method().clone()
+                let header = reader
+                    .index_entry(meta.path())
+                    .expect("listed entry")
+                    .header();
+                (
+                    header.compression_method().clone(),
+                    header.compression_blocks().len(),
+                )
             })
             .collect();
-        assert_eq!(methods, [CompressionMethod::Zstd], "{name}");
+        assert_eq!(
+            shapes,
+            [(method.clone(), MULTI_BLOCK_PAYLOAD_BLOCKS)],
+            "{name}"
+        );
     }
+}
+
+#[test]
+fn zstd_fixtures_resolve_to_zstd() {
+    assert_fixtures_resolve_to(
+        ["real_v8b_zstd.pak", "real_v11_zstd.pak"],
+        &CompressionMethod::Zstd,
+    );
+}
+
+#[test]
+fn gzip_fixtures_resolve_to_gzip() {
+    assert_fixtures_resolve_to(
+        ["real_v8b_gzip.pak", "real_v11_gzip.pak"],
+        &CompressionMethod::Gzip,
+    );
 }
 
 /// Issue #69 explicit pinning: the new compressed fixtures must
@@ -872,8 +913,8 @@ fn zstd_fixtures_resolve_to_zstd() {
 /// BOTH parsers to `is_compressed = false`, agreement would hold
 /// vacuously. This test pins the absolute value, catching that
 /// double-failure mode. v10/v11 compressed fixtures (issue #90), the
-/// LZ4 fixtures (#636) and the Zstd fixtures (#1082) are included for
-/// the same anti-vacuous-agreement reason.
+/// LZ4 fixtures (#636) and the Zstd and Gzip fixtures (#1082) are
+/// included for the same anti-vacuous-agreement reason.
 #[test]
 fn issue_69_compressed_fixtures_actually_compressed() {
     for name in [
@@ -886,6 +927,8 @@ fn issue_69_compressed_fixtures_actually_compressed() {
         "real_v11_lz4.pak",
         "real_v8b_zstd.pak",
         "real_v11_zstd.pak",
+        "real_v8b_gzip.pak",
+        "real_v11_gzip.pak",
     ] {
         let snapshot = read_with_paksmith(name);
         assert_eq!(

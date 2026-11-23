@@ -141,10 +141,11 @@ jobs:
           # + 1 v4-v6-footer encrypted index
           #   (real_v5_encrypted_index.pak, VENDORED-STATIC)
           # + 2 issue-#1082 Zstd (real_v{8b,11}_zstd.pak)
-          # = 52.
+          # + 2 issue-#1082 Gzip (real_v{8b,11}_gzip.pak)
+          # = 54.
           # The pre-run rm + this count assertion together catch zero-write
           # bugs that the diff alone would miss.
-          expected=52
+          expected=54
           actual=$(find tests/fixtures -maxdepth 1 -name '*.pak' -type f | wc -l | tr -d ' ')
           # Emit the gate's verdict to the job-summary panel so reviewers
           # can see what was checked without scrolling raw step logs.
