@@ -203,7 +203,7 @@ stream: a zlib stream is at least 8 bytes (a 2-byte header, a 2-byte
 empty final block and a 4-byte Adler-32), an LZ4 block opens with a
 token byte, a [zstd](zstd.md) block is whole frames, the smallest an 8-byte
 skippable frame or a 9-byte frame (a 4-byte magic, a 2-byte frame header
-and one 3-byte block header, RFC 8878), and a gzip member is at least 20
+and one 3-byte block header, RFC 8878), and a [gzip](gzip.md) member is at least 20
 bytes (a 10-byte header, a 2-byte empty final block and an 8-byte CRC-32
 and length trailer, RFC 1952).
 
@@ -296,7 +296,7 @@ See `docs/security/allocation-caps.md` for the broader policy.
   and zstd into a buffer reserved at the block's capped expected output
   and gzip into one that grows as it decodes, and output past the
   block's budget surfaces as `Lz4DecodeError` or `BlockDecodeFailed`
-  (see [`lz4.md`](lz4.md) and [`zstd.md`](zstd.md)).
+  (see [`lz4.md`](lz4.md), [`zstd.md`](zstd.md) and [`gzip.md`](gzip.md)).
 
 **Status:** `complete` for v5-v11. `require_relative_chunk_offsets`
 refuses a V3-V4 zlib or gzip entry with `UnsupportedVersion`; a read
