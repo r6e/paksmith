@@ -117,11 +117,28 @@ pub fn zlib_compress_framed_with(
     tag: (i64, i64),
     format_byte: Option<u8>,
 ) -> Vec<u8> {
+    compress_framed_with(payload, split, tag, format_byte, zlib_stream)
+}
+
+/// [`zlib_compress_framed_with`], with each chunk encoded by `encode`
+/// instead of as a zlib stream.
+///
+/// # Panics
+/// Panics if `payload` exceeds `i64::MAX` bytes (impossible for a
+/// bench/test input).
+#[must_use]
+pub fn compress_framed_with(
+    payload: &[u8],
+    split: usize,
+    tag: (i64, i64),
+    format_byte: Option<u8>,
+    encode: impl Fn(&[u8]) -> Vec<u8>,
+) -> Vec<u8> {
     let as_i64 = |n: usize| i64::try_from(n).expect("bench payload fits i64");
     let mut table = Vec::new();
     let mut streams = Vec::new();
     for chunk in payload.chunks(split.max(1)) {
-        let stream = zlib_stream(chunk);
+        let stream = encode(chunk);
         table.push((as_i64(stream.len()), as_i64(chunk.len())));
         streams.extend_from_slice(&stream);
     }

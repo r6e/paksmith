@@ -1864,13 +1864,7 @@ pub(crate) fn decompress_zlib(
         return Ok(Vec::new());
     }
 
-    let fail = |reason: String| crate::PaksmithError::AssetParse {
-        asset_path: asset_path.to_string(),
-        fault: crate::error::AssetParseFault::BulkDataCompressionDecodeFailed {
-            method: "zlib",
-            reason,
-        },
-    };
+    let fail = |reason: String| decode_failed(asset_path, "zlib", reason);
 
     let mut pos = 0usize;
 
@@ -2157,6 +2151,14 @@ pub(crate) fn decompress_zlib(
         }
     }
     Ok(out)
+}
+
+/// A [`decompress_zlib`] fault: `method`'s decode of `asset_path` failed.
+fn decode_failed(asset_path: &str, method: &'static str, reason: String) -> crate::PaksmithError {
+    crate::PaksmithError::AssetParse {
+        asset_path: asset_path.to_string(),
+        fault: crate::error::AssetParseFault::BulkDataCompressionDecodeFailed { method, reason },
+    }
 }
 
 #[cfg(test)]
@@ -4230,18 +4232,29 @@ mod tests {
         )
     }
 
-    /// Expect `BulkDataCompressionDecodeFailed` whose reason contains
-    /// `needle`; panics with the actual result otherwise.
+    /// Expect a zlib `BulkDataCompressionDecodeFailed` whose reason
+    /// contains `needle`; panics with the actual result otherwise.
     #[cfg(feature = "__test_utils")]
     #[track_caller]
     fn expect_decode_failed(result: crate::Result<Vec<u8>>, needle: &str) {
+        expect_decode_failed_as(result, "zlib", needle);
+    }
+
+    /// [`expect_decode_failed`], for a fault naming `expected_method`.
+    #[cfg(feature = "__test_utils")]
+    #[track_caller]
+    fn expect_decode_failed_as(
+        result: crate::Result<Vec<u8>>,
+        expected_method: &str,
+        needle: &str,
+    ) {
         match result {
             Err(crate::PaksmithError::AssetParse {
                 fault:
                     crate::error::AssetParseFault::BulkDataCompressionDecodeFailed { method, reason },
                 ..
             }) => {
-                assert_eq!(method, "zlib");
+                assert_eq!(method, expected_method);
                 assert!(
                     reason.contains(needle),
                     "reason {reason:?} does not contain {needle:?}"
