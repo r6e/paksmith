@@ -226,8 +226,9 @@ pub enum AssetSeam {
     /// `FByteBulkData::read_from_ctx_capturing_inline`.
     /// Surfaces as `AssetAllocationContext::BulkDataBytes`.
     BulkDataBytes,
-    /// `decompress_zlib`'s output pre-size (the first check) and each
-    /// growth past it while inflating.
+    /// `decompress_zlib`'s output pre-size (the first check), each
+    /// growth past it while inflating, and each None chunk's
+    /// reservation.
     /// Surfaces as `AssetAllocationContext::DecompressedBulkDataBytes`.
     DecompressedBulkDataBytes,
     /// `UsmapView`'s enum value-table memo, a `HashMap` grown by one

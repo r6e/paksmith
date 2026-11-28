@@ -81,7 +81,7 @@ non-zero `cooked_index` numbered sidecars fail closed). The
 The `BulkDataResolver` (same module) materializes payload bytes across
 all four tiers (inline / uexp-resident / `.ubulk` / `.uptnl`) —
 applying the offset fix-up, the per-package byte budget, and the
-chunked `FCompressedChunkInfo` zlib decompression described under
+chunked `FCompressedChunkInfo` decompression described under
 *Payload decompression* below
 ([#644](https://github.com/r6e/paksmith/issues/644)) — and the
 Phase 3 format handlers consume the resolved bytes.
@@ -128,7 +128,7 @@ Total fixed-header size on paksmith's accepted UE range (no
 | Bit | Name | Hex | Meaning |
 |-----|------|-----|---------|
 | 0 | `BULKDATA_PayloadAtEndOfFile` | `0x0001` | Payload bytes are stored apart from the header, at `OffsetInFile`: in the companion when `BULKDATA_PayloadInSeperateFile` is also set, otherwise in the *parent file* (`.uasset` for inline, `.uexp` for uexp-resident; disambiguated by the offset's range relative to `total_header_size`). |
-| 1 | `BULKDATA_SerializeCompressedZLIB` | `0x0002` | Payload zlib-compressed; decompress before use. `BULKDATA_SerializeCompressed` is an alias for this flag. |
+| 1 | `BULKDATA_SerializeCompressedZLIB` | `0x0002` | Payload in the chunked `FCompressedChunkInfo` framing, its chunks zlib-compressed unless a v2 header names another format; decompress before use. `BULKDATA_SerializeCompressed` is an alias for this flag. |
 | 2 | `BULKDATA_ForceSingleElementSerialization` | `0x0004` | Element-by-element serialization (rare for byte bulk data). |
 | 3 | `BULKDATA_SingleUse` | `0x0008` | Discard after first read. |
 | 4 | `BULKDATA_CompressedLZO` | `0x0010` | Payload LZO1X-compressed in an `FCompressedChunkInfo`-style framing. UE3-era only; paksmith fail-closes (see [LZO and BitWindow](#lzo-and-bitwindow-fail-closed) below). |
@@ -232,7 +232,8 @@ dispatch table.
 ### Payload decompression
 
 When `BULKDATA_SerializeCompressedZLIB` is set, the on-disk payload is
-zlib-compressed in the **chunked `FCompressedChunkInfo` framing**.
+in the **chunked `FCompressedChunkInfo` framing**, its chunks
+zlib-compressed unless a v2 header names another format.
 Each `FCompressedChunkInfo` is two little-endian `i64`s
 (`CompressedSize`, `UncompressedSize`; the pre-UE4 `u32` layout is
 below paksmith's version floor). The layout:
@@ -251,9 +252,10 @@ below paksmith's version floor). The layout:
 3. **Summary record** — total compressed / total uncompressed sizes.
 4. **Chunk table** — `ceil(total_uncompressed / chunk_size)` records;
    the per-field sums MUST equal the summary totals.
-5. **Chunk streams** — one independent zlib stream per table entry,
-   back to back; each decompresses to exactly its entry's
-   `UncompressedSize`, concatenated in order.
+5. **Chunk streams** — one per table entry, back to back, in the
+   record's format: an independent zlib stream, or under format 1
+   (None) the bytes themselves. Each decodes to exactly its entry's
+   `UncompressedSize`, and they concatenate in order.[^8]
 
 This is a **distinct framing** from both the pak per-block
 `FPakCompressedBlock` path (see
@@ -281,9 +283,13 @@ deviations are all fail-closed:
   (`PACKAGE_FILE_TAG_SWAPPED`, 64-bit-swapped v1/v2 tags) are
   recognized and rejected, not swap-decoded — consistent with the
   parser-wide LE policy.
-- **Zlib only**: v2 named formats (None/Oodle/Gzip/LZ4) surface
+- **Zlib and None only**: v2 Oodle, Gzip and LZ4 surface
   `UnsupportedBulkCompression`; a v2 inline-FString format name is
   rejected without parsing the string.
+- **None chunks**: a None chunk's `CompressedSize` must equal its
+  `UncompressedSize`. CUE4Parse copies a None chunk without the
+  decoded-length check its other methods get, so it accepts a chunk
+  shorter than its `UncompressedSize`.[^8]
 - **Exact totals**: the summary's uncompressed total must equal
   `ElementCount` exactly (the reference decoder tolerates `<=`),
   chunk-table sums must equal the summary, each chunk must inflate
@@ -299,18 +305,19 @@ deviations are all fail-closed:
   compressed input length and `ElementCount` plus one (never more
   than the bytes present, and at most one byte past the claim the
   budget charged), growing only as real bytes are produced — each
-  chunk's read is capped at its claimed size plus one so an
+  zlib chunk's read is capped at its claimed size plus one so an
   over-long stream is detected rather than inflated.
 - **Chunk-size floor**: a record of more than one chunk needs a chunk
   size of at least 32 KiB (`MIN_BULK_DATA_CHUNK_SIZE`), taken after
   the sentinel maps to 128 KiB, or it fails with
   `BulkDataChunkSizeTooSmall` before its chunk table is read. The floor
   does not apply to a record of at most one chunk. Under the 8 GiB
-  claim cap, a record that passes holds at most 262,144 chunks, each
-  after the first a reset of the decoder. That bounds one record, not
-  the rate of chunks per input byte, and not a package decode: the
-  resolver gives back the budget claim of a record that fails to
-  decode, so the per-source bulk-read ledger bounds a package decode.
+  claim cap, a record that passes holds at most 262,144 chunks; a
+  record of zlib chunks resets its decoder for each chunk after the
+  first. That bounds one record, not the rate of chunks per input
+  byte, and not a package decode: the resolver gives back the budget
+  claim of a record that fails to decode, so the per-source bulk-read
+  ledger bounds a package decode.
   No chunk-size bound touches the empty deflate blocks inside one
   chunk's stream. 32 KiB is a quarter of
   `LOADING_COMPRESSION_CHUNK_SIZE` and was the chunk size before
@@ -505,12 +512,11 @@ A `FByteBulkDataHeader` reader MUST:
   overflow-checked arithmetic, and check that the table fits in the
   bytes left in the record before reading it. Bound the chunk count as
   well; paksmith rejects a record of more than one chunk whose chunk
-  size is under 32 KiB. Each chunk is its own zlib stream, and one can
-  cost as little as a 16-byte table entry plus an 8-byte empty stream,
-  so a small chunk size lets a 512 MiB record hold about 22 million
-  chunks. A valid zlib stream may
-  carry any number of empty stored, fixed-Huffman or dynamic-Huffman
-  blocks (RFC 1951 §3.2.4, §3.2.6, §3.2.7; see
+  size is under 32 KiB. A chunk can cost as little as its 16-byte
+  table entry and a few bytes of stream, so a small chunk size lets a
+  512 MiB record hold tens of millions of chunks. A valid zlib stream
+  may carry any number of empty stored, fixed-Huffman or
+  dynamic-Huffman blocks (RFC 1951 §3.2.4, §3.2.6, §3.2.7; see
   [`zlib.md`](../compression/zlib.md#deflate-blocks)), so a record's
   compressed size can far exceed its decoded size: size the output
   buffer from the smaller of the two, not from the input alone. Empty
@@ -608,7 +614,7 @@ ships in Phase 3b Tasks 2, 3:
   construction routes through `read_from` only.
 
 **Status:** `complete`. The record reader, the `BulkDataResolver`
-(tier dispatch + offset fix-up + chunked-`FCompressedChunkInfo` zlib
+(tier dispatch + offset fix-up + chunked-`FCompressedChunkInfo`
 decompression + per-package byte budget), and the
 `Package::read_from_pak` integration all ship, and the Phase 3 typed
 export readers (texture mips: 3e; static mesh: 3g; skeletal mesh: 3h;
@@ -660,3 +666,5 @@ plans in `docs/plans/phase-3b-bulk-data-resolver.md`.
 [^6]: Per-chunk zlib calls: `FabianFG/CUE4Parse/CUE4Parse/Compression/ZlibHelper.cs@cf74fc32fe1b40e9fd3440032508c5e1d50cf58d` L70-L71 (Zlib-ng.NET `Uncompress(..., out int decodedSize)`) and `gildor2/UEViewer/Unreal/UnCoreCompression.cpp@a0bfb468d42be831b126632fd8a0ae6b3614f981` L452 (zlib `uncompress(..., &newLen, ...)`).
 
 [^7]: Chunk size: `FabianFG/CUE4Parse/CUE4Parse/UE4/Readers/FArchive.cs@cf74fc32fe1b40e9fd3440032508c5e1d50cf58d` L614-L620 (`SerializeCompressedNew` takes the chunk size from the tag record, maps the `PACKAGE_FILE_TAG` sentinel to `LOADING_COMPRESSION_CHUNK_SIZE` and asserts only that it is positive) and L630 (chunk count); `CUE4Parse/Compression/Compression.cs` L17 (`LOADING_COMPRESSION_CHUNK_SIZE = 131072`); `CUE4Parse/UE4/Versions/ObjectVersion.cs` L1307-L1308 (`CHANGED_COMPRESSION_CHUNK_SIZE_TO_128 = 369`, "Changed LOADING_COMPRESSION_CHUNK_SIZE from 32K to 128K", in `EUnrealEngineObjectUE3Version`, which opens at L932).
+
+[^8]: Chunk formats: `FabianFG/CUE4Parse/CUE4Parse/UE4/Readers/FArchive.cs@c7e78422ec4858036c9bba5d9d3c55eb197f93c9` L581-L589 (format byte to method name) and L681 (each chunk decoded into its own `UncompressedSize` bytes of the output); `CUE4Parse/Compression/Compression.cs` at the same commit, L103-L107 (None copies the chunk with `CopyTo` and returns) and L109-L112 (the decoded-length check every other method gets).
