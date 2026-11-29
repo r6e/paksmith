@@ -32,7 +32,8 @@
 //!   limit).** Issue #69 added zlib-compressed fixtures
 //!   (`real_v{8a,8b,9,10,11}_compressed.pak`), issue #636 added
 //!   LZ4-compressed fixtures (`real_v{8b,11}_lz4.pak`) and issue #1082
-//!   Zstd-compressed ones (`real_v{8b,11}_zstd.pak`). repak CAN emit
+//!   Zstd- and Gzip-compressed ones (`real_v{8b,11}_{zstd,gzip}.pak`).
+//!   repak CAN emit
 //!   compressed output at any compression-capable version (v3+; compression
 //!   is a v3 wire feature) — v3-v7 via the numeric compression IDs (repak's
 //!   own test corpus ships `pack_v5_compress.pak` / `pack_v7_compress.pak`),
@@ -57,9 +58,10 @@
 //! Ten versions (v3, v4, v5, v6, v7, v8a, v8b, v9, v10, v11) × three
 //! shape variants (minimal / multi / mixed_paths) + five
 //! zlib-compressed variants (v8a/v8b/v9/v10/v11) + two
-//! LZ4-compressed variants (v8b/v11, #636) + two Zstd-compressed
-//! variants (v8b/v11, #1082). Total 39 fixtures, each well under 1 KiB
-//! except the Zstd pair, whose one entry spans three compression blocks.
+//! LZ4-compressed variants (v8b/v11, #636) + two Zstd-compressed and
+//! two Gzip-compressed variants (v8b/v11, #1082). Total 41 fixtures, each
+//! well under 1 KiB except the Zstd and Gzip pairs, whose one entry spans
+//! three compression blocks.
 //! (v4/v5 are uncompressed/unencrypted, added by issue #637 to make the
 //! "v3-v11" claim literal for the flat path.)
 
@@ -98,9 +100,10 @@ struct Fixture<'a> {
     /// branch real archives do.
     mount_point: &'static str,
     entries: &'a [Entry<'a>],
-    /// Issue #69 (Zlib) / #636 (LZ4) / #1082 (Zstd): when `Some(method)`,
-    /// configure repak with that compression method (the FName slot table
-    /// for v8+, or the pre-populated numeric slots for v3-v7) and pass
+    /// Issue #69 (Zlib) / #636 (LZ4) / #1082 (Zstd, Gzip): when
+    /// `Some(method)`, configure repak with that compression method (the
+    /// FName slot table for v8+, or the pre-populated numeric slots for
+    /// v3-v7) and pass
     /// `allow_compress: true` per entry. This matrix only sets compression
     /// on v8+ fixtures — repak CAN compress pre-v8 too (see the module doc),
     /// but the corpus stays v8+ by choice. The fixture's payloads must
@@ -115,11 +118,11 @@ struct Fixture<'a> {
 /// blocks of this many bytes.
 const REPAK_BLOCK_BYTES: usize = 0x3e << 11;
 
-/// The Zstd fixtures' payload: two full repak compression blocks and a
-/// short final one. Numbered pages, each the same 4 KiB of asset-like lines
-/// rotated by a different amount, so no two blocks are alike and zstd
-/// copies from many offsets, yet the whole compresses to a few KiB.
-fn zstd_payload() -> Vec<u8> {
+/// The Zstd and Gzip fixtures' payload: two full repak compression blocks
+/// and a short final one. Numbered pages, each the same 4 KiB of asset-like
+/// lines rotated by a different amount, so no two blocks are alike and the
+/// codec copies from many offsets, yet the whole compresses well.
+fn multi_block_payload() -> Vec<u8> {
     const LEN: usize = 2 * REPAK_BLOCK_BYTES + 7_919;
     const PAGE: usize = 4_096;
     const PAGE_SHIFT: usize = 997;
@@ -274,10 +277,10 @@ fn main() {
         payload: compressible_payload,
     }];
 
-    let zstd_payload = zstd_payload();
-    let zstd_entries: &[Entry<'_>] = &[Entry {
+    let multi_block_payload = multi_block_payload();
+    let multi_block_entries: &[Entry<'_>] = &[Entry {
         path: "Content/Compressed.uasset",
-        payload: &zstd_payload,
+        payload: &multi_block_payload,
     }];
 
     let mount = MOUNT_POINT;
@@ -595,15 +598,39 @@ fn main() {
             name: "real_v8b_zstd.pak",
             version: Version::V8B,
             mount_point: mount,
-            entries: zstd_entries,
+            entries: multi_block_entries,
             compression: Some(Compression::Zstd),
         },
         Fixture {
             name: "real_v11_zstd.pak",
             version: Version::V11,
             mount_point: mount,
-            entries: zstd_entries,
+            entries: multi_block_entries,
             compression: Some(Compression::Zstd),
+        },
+        // Issue #1082 Gzip corpus: repak writes each compression block as
+        // one gzip member (`flate2::write::GzEncoder` at
+        // `Compression::fast()`), over the Zstd pair's payload and
+        // layouts. v11 sends the multi-block entry through the encoded
+        // index record. Each member header carries MTIME 0 and OS 255, so
+        // neither the clock nor the host shows in the bytes. The DEFLATE
+        // bodies are the output of miniz_oxide,
+        // flate2's default backend, so a flate2 or miniz_oxide bump that
+        // changes it can change these bytes: regenerate and commit them
+        // with it.
+        Fixture {
+            name: "real_v8b_gzip.pak",
+            version: Version::V8B,
+            mount_point: mount,
+            entries: multi_block_entries,
+            compression: Some(Compression::Gzip),
+        },
+        Fixture {
+            name: "real_v11_gzip.pak",
+            version: Version::V11,
+            mount_point: mount,
+            entries: multi_block_entries,
+            compression: Some(Compression::Gzip),
         },
     ];
 
