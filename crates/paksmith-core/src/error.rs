@@ -3159,15 +3159,15 @@ pub enum AssetParseFault {
         /// Compression method name — one of the fixed `&'static str`
         /// labels the two producer sites emit: `"LZO"` / `"BitWindow"`
         /// (the resolver's fail-closed rejection) and `"Oodle"` /
-        /// `"Gzip"` / `"LZ4"` (the v2 `FCompressedChunkInfo` framing's
-        /// inline format byte in `decompress_zlib`).
+        /// `"Gzip"` (the v2 `FCompressedChunkInfo` framing's inline
+        /// format byte in `decompress_zlib`).
         /// `&'static str` rather than an enum because every label is
         /// compile-time known and used only for `Display`.
         method: &'static str,
     },
     /// Failure decoding a compressed bulk-data payload (the chunked
-    /// `FCompressedChunkInfo` framing and its zlib or None chunks;
-    /// LZO, BitWindow, Oodle, Gzip and LZ4 are not decoded — see
+    /// `FCompressedChunkInfo` framing and its zlib, None or LZ4
+    /// chunks; LZO, BitWindow, Oodle and Gzip are not decoded — see
     /// `UnsupportedBulkCompression`). Covers structural
     /// framing violations (truncated or invalid headers, bad tags,
     /// negative sizes, chunk-table sum mismatches, trailing bytes)
@@ -3180,7 +3180,8 @@ pub enum AssetParseFault {
     /// of more than one chunk under the chunk-size floor).
     BulkDataCompressionDecodeFailed {
         /// Compression method that failed: `"zlib"` for a framing fault
-        /// or a zlib chunk's, `"None"` for a None chunk's.
+        /// or a zlib chunk's, `"None"` or `"LZ4"` for a None or LZ4
+        /// chunk's.
         /// `&'static str` for the same forward-compat reason as
         /// `UnsupportedBulkCompression::method`.
         method: &'static str,
@@ -5904,8 +5905,10 @@ pub(crate) fn try_reserve_asset<T>(
 /// [`AssetParseFault::AllocationFailed`]. Every asset-side seam is
 /// reached through here: through [`try_reserve_asset`] for a `Vec`, or
 /// directly with a reservation made elsewhere (a `HashMap`'s, the
-/// FString decoder's, or a growth in
-/// [`crate::fallible_read::read_to_end_within`]). `seam` is mandatory
+/// FString decoder's, a growth in
+/// [`crate::fallible_read::read_to_end_within`] or
+/// [`crate::fallible_read::grow_within`], or a
+/// [`crate::codec::decode_block`] output reservation). `seam` is mandatory
 /// and the [`crate::error::AssetAllocationContext`] comes from
 /// [`crate::seams::AssetSeam::context`], so one variant sets both the
 /// OOM-injection slot and the wire-stable fault context.
@@ -5927,7 +5930,9 @@ pub(crate) fn check_asset_reserve(
 }
 
 /// [`check_asset_reserve`] at `seam`, as the `reserved` callback of
-/// [`crate::fallible_read::read_to_end_within`].
+/// [`crate::fallible_read::read_to_end_within`] or
+/// [`crate::fallible_read::grow_within`], or the `reserve` callback of
+/// [`crate::codec::decode_block`].
 pub(crate) fn asset_reserved(
     asset_path: &str,
     seam: crate::seams::AssetSeam,

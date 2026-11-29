@@ -253,9 +253,10 @@ below paksmith's version floor). The layout:
 4. **Chunk table** — `ceil(total_uncompressed / chunk_size)` records;
    the per-field sums MUST equal the summary totals.
 5. **Chunk streams** — one per table entry, back to back, in the
-   record's format: an independent zlib stream, or under format 1
-   (None) the bytes themselves. Each decodes to exactly its entry's
-   `UncompressedSize`, and they concatenate in order.[^8]
+   record's format: an independent zlib stream, under format 1 (None)
+   the bytes themselves, and under format 5 (LZ4) one raw LZ4 block
+   (see [`lz4.md`](../compression/lz4.md)). Each decodes to exactly
+   its entry's `UncompressedSize`, and they concatenate in order.[^8]
 
 This is a **distinct framing** from both the pak per-block
 `FPakCompressedBlock` path (see
@@ -271,7 +272,7 @@ cross-anchored against independent community decoders
 
 **Paksmith implementation** (`decompress_zlib` in
 `asset/bulk_data.rs`, [#644](https://github.com/r6e/paksmith/issues/644));
-deviations are all fail-closed:
+deviations:
 
 - **Pre-parse claim cap**: `ElementCount` (the decompressed-size
   claim) is capped at `MAX_BULK_DATA_SIZE` (8 GiB) before any
@@ -283,13 +284,16 @@ deviations are all fail-closed:
   (`PACKAGE_FILE_TAG_SWAPPED`, 64-bit-swapped v1/v2 tags) are
   recognized and rejected, not swap-decoded — consistent with the
   parser-wide LE policy.
-- **Zlib and None only**: v2 Oodle, Gzip and LZ4 surface
+- **Zlib, None and LZ4 only**: v2 Oodle and Gzip surface
   `UnsupportedBulkCompression`; a v2 inline-FString format name is
   rejected without parsing the string.
 - **None chunks**: a None chunk's `CompressedSize` must equal its
   `UncompressedSize`. CUE4Parse copies a None chunk without the
   decoded-length check its other methods get, so it accepts a chunk
   shorter than its `UncompressedSize`.[^8]
+- **Zero-claim chunks**: a zlib or LZ4 chunk whose `UncompressedSize`
+  is 0 decodes when its stream decodes to nothing. CUE4Parse fails a
+  zlib or LZ4 decode that writes no bytes.[^8]
 - **Exact totals**: the summary's uncompressed total must equal
   `ElementCount` exactly (the reference decoder tolerates `<=`),
   chunk-table sums must equal the summary, each chunk must inflate
@@ -304,9 +308,13 @@ deviations are all fail-closed:
   buffer), and the output buffer is reserved for the smaller of the
   compressed input length and `ElementCount` plus one (never more
   than the bytes present, and at most one byte past the claim the
-  budget charged), growing only as real bytes are produced — each
-  zlib chunk's read is capped at its claimed size plus one so an
-  over-long stream is detected rather than inflated.
+  budget charged), and grows to at most that claim plus one: a zlib
+  chunk grows it only as real bytes are produced, its read capped at
+  its claimed size plus one so an over-long stream is detected rather
+  than inflated, and before an LZ4 chunk decodes, the buffer grows to
+  hold the smaller of the chunk's claimed size and 255 times its
+  `CompressedSize`, doubling its capacity so that a record's chunks do
+  not each reallocate it.
 - **Chunk-size floor**: a record of more than one chunk needs a chunk
   size of at least 32 KiB (`MIN_BULK_DATA_CHUNK_SIZE`), taken after
   the sentinel maps to 128 KiB, or it fails with
@@ -667,4 +675,4 @@ plans in `docs/plans/phase-3b-bulk-data-resolver.md`.
 
 [^7]: Chunk size: `FabianFG/CUE4Parse/CUE4Parse/UE4/Readers/FArchive.cs@cf74fc32fe1b40e9fd3440032508c5e1d50cf58d` L614-L620 (`SerializeCompressedNew` takes the chunk size from the tag record, maps the `PACKAGE_FILE_TAG` sentinel to `LOADING_COMPRESSION_CHUNK_SIZE` and asserts only that it is positive) and L630 (chunk count); `CUE4Parse/Compression/Compression.cs` L17 (`LOADING_COMPRESSION_CHUNK_SIZE = 131072`); `CUE4Parse/UE4/Versions/ObjectVersion.cs` L1307-L1308 (`CHANGED_COMPRESSION_CHUNK_SIZE_TO_128 = 369`, "Changed LOADING_COMPRESSION_CHUNK_SIZE from 32K to 128K", in `EUnrealEngineObjectUE3Version`, which opens at L932).
 
-[^8]: Chunk formats: `FabianFG/CUE4Parse/CUE4Parse/UE4/Readers/FArchive.cs@c7e78422ec4858036c9bba5d9d3c55eb197f93c9` L581-L589 (format byte to method name) and L681 (each chunk decoded into its own `UncompressedSize` bytes of the output); `CUE4Parse/Compression/Compression.cs` at the same commit, L103-L107 (None copies the chunk with `CopyTo` and returns) and L109-L112 (the decoded-length check every other method gets).
+[^8]: Chunk formats: `FabianFG/CUE4Parse/CUE4Parse/UE4/Readers/FArchive.cs@c7e78422ec4858036c9bba5d9d3c55eb197f93c9` L581-L589 (format byte to method name) and L681 (each chunk decoded into its own `UncompressedSize` bytes of the output); `CUE4Parse/Compression/Compression.cs` at the same commit, L24-L45 (the decompressor: OffiUtils' `DecompressorBuilder.Default` with handlers added, then `Build`), L26-L27 (LZ4 through K4os `LZ4Codec.Decode`, a success only when it writes more than 0 bytes), L103-L107 (None copies the chunk with `CopyTo` and returns) and L109-L112 (the decoded-length check every other method gets); `Directory.Packages.props` pins OffiUtils 3.2.0 (L16). `NotOfficer/Utils/src/OffiUtils/IDecompressor.cs@3c6391fac38e2de58eb6bcfa399bba78645bce4f` (the commit OffiUtils 3.2.0's nuspec names): `Default` registers zlib's handler (L93), `Build` returns a `FastDecompressor` (L140-L142), whose `TryDecompress` fails a decode that writes 0 bytes (L240-L242).

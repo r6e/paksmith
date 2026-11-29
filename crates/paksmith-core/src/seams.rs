@@ -227,8 +227,9 @@ pub enum AssetSeam {
     /// Surfaces as `AssetAllocationContext::BulkDataBytes`.
     BulkDataBytes,
     /// `decompress_zlib`'s output pre-size (the first check), each
-    /// growth past it while inflating, and each None chunk's
-    /// reservation.
+    /// growth past it while inflating, each None chunk's reservation,
+    /// an LZ4 chunk's growth before it decodes, when it grows, and its
+    /// decode's output reservation.
     /// Surfaces as `AssetAllocationContext::DecompressedBulkDataBytes`.
     DecompressedBulkDataBytes,
     /// `UsmapView`'s enum value-table memo, a `HashMap` grown by one

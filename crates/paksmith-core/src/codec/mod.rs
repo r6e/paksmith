@@ -1,8 +1,8 @@
-//! Block decoders the containers share, and the zstd v1-frame gate the zstd
-//! decoder and the `.usmap` parser apply to their input. A block decoder takes one
-//! compressed block in and appends its output to a caller's buffer, with
-//! every output reservation made through the caller so the caller
-//! attributes a failure.
+//! Block decoders the containers and the bulk-data resolver share, and the
+//! zstd v1-frame gate the zstd decoder and the `.usmap` parser apply to their
+//! input. A block decoder takes one compressed block in and appends its
+//! output to a caller's buffer, with every output reservation made
+//! through the caller so the caller attributes a failure.
 
 use std::collections::TryReserveError;
 use std::io::{Cursor, Read};
