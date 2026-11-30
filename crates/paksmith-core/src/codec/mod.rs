@@ -124,7 +124,7 @@ fn decode_lz4(
     reserve: &mut impl FnMut(Result<(), TryReserveError>, usize) -> crate::Result<()>,
 ) -> Result<(), CodecError> {
     let start = out.len();
-    let bound = block_output_cap(budget, src.len() as u64, MAX_LZ4_BLOCK_EXPANSION_RATIO);
+    let bound = lz4_block_output_cap(budget, src.len() as u64);
     let cap = reserve_output(out, bound, reserve)?;
     out.resize(start + cap, 0);
     let produced = lz4_flex::block::decompress_into(src, &mut out[start..])
@@ -147,6 +147,13 @@ fn decode_lz4(
 /// crafted case.
 fn block_output_cap(budget: u64, compressed_len: u64, ratio: u64) -> u64 {
     budget.min(compressed_len.saturating_mul(ratio))
+}
+
+/// The output [`decode_block`] reserves for one LZ4 block of
+/// `compressed_len` bytes within `budget`: [`block_output_cap`] at the
+/// LZ4 ratio.
+pub(crate) fn lz4_block_output_cap(budget: u64, compressed_len: u64) -> u64 {
+    block_output_cap(budget, compressed_len, MAX_LZ4_BLOCK_EXPANSION_RATIO)
 }
 
 /// Reserve `bound` bytes past `out`'s length, through `reserve`, and
@@ -356,10 +363,7 @@ mod tests {
     /// decode.
     #[test]
     fn lz4_block_output_cap_passes_through_valid_block() {
-        assert_eq!(
-            block_output_cap(65_536, 300, MAX_LZ4_BLOCK_EXPANSION_RATIO),
-            65_536
-        );
+        assert_eq!(lz4_block_output_cap(65_536, 300), 65_536);
     }
 
     /// The security property (#636): a 400-byte compressed block that
@@ -369,10 +373,7 @@ mod tests {
     /// cannot amplify.
     #[test]
     fn lz4_block_output_cap_bounds_crafted_oversized_claim() {
-        assert_eq!(
-            block_output_cap(4 * 1024 * 1024 * 1024, 400, MAX_LZ4_BLOCK_EXPANSION_RATIO),
-            102_000
-        );
+        assert_eq!(lz4_block_output_cap(4 * 1024 * 1024 * 1024, 400), 102_000);
     }
 
     /// `compressed_len × ratio` must saturate (not overflow/panic) for a

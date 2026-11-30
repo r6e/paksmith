@@ -1,5 +1,5 @@
-//! `read_to_end` whose every growth is a fallible reservation, for
-//! buffers sized by untrusted input.
+//! `read_to_end` whose every growth is a fallible reservation, and that
+//! growth step on its own, for buffers sized by untrusted input.
 //!
 //! std's default `Read::read_to_end`, which `Take` and flate2's decoders
 //! keep, makes a call's first growth past the capacity it started with
@@ -14,14 +14,12 @@ const SCRATCH_BYTES: usize = 8 * 1024;
 
 /// Read `reader` to its end onto `out` and return the bytes read.
 ///
-/// Each growth of `out` is one `try_reserve_exact`, handed to `reserved`
-/// with the bytes it reserves past `out.len()`; `reserved` must fail when
-/// the reservation did. Growth doubles `out`'s capacity but stops at
-/// `ceiling` unless the bytes read need more, so pass a ceiling no lower
-/// than `out.len()` plus the reader's limit. Every read is offered room,
-/// even when `out` is full: a decoder reports a stream cut short only to
-/// a read with room. An error other than `Interrupted` ends the read
-/// through `read_failed`.
+/// Each growth of `out` is a [`grow_within`] step; `reserved` must fail
+/// when the reservation did. Pass a ceiling no lower than `out.len()`
+/// plus the reader's limit. Every read is offered room, even when `out`
+/// is full: a decoder reports a stream cut short only to a read with
+/// room. An error other than `Interrupted` ends the read through
+/// `read_failed`.
 pub(crate) fn read_to_end_within<R: Read + ?Sized, E>(
     reader: &mut R,
     out: &mut Vec<u8>,
@@ -38,14 +36,28 @@ pub(crate) fn read_to_end_within<R: Read + ?Sized, E>(
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(read_failed(e)),
         };
-        let needed = out.len().saturating_add(n);
-        if needed > out.capacity() {
-            let target = needed.max(out.capacity().saturating_mul(2).min(ceiling));
-            let additional = target - out.len();
-            reserved(out.try_reserve_exact(additional), additional)?;
-        }
+        grow_within(out, n, ceiling, &mut reserved)?;
         out.extend_from_slice(&scratch[..n]);
     }
+}
+
+/// Make room in `out` for `n` more bytes: nothing when it has room, and
+/// otherwise one `try_reserve_exact`, handed to `reserved` with the bytes
+/// it reserves past `out.len()`. The growth doubles `out`'s capacity but
+/// stops at `ceiling` unless the `n` bytes need more.
+pub(crate) fn grow_within<E>(
+    out: &mut Vec<u8>,
+    n: usize,
+    ceiling: usize,
+    reserved: impl FnOnce(Result<(), TryReserveError>, usize) -> Result<(), E>,
+) -> Result<(), E> {
+    let needed = out.len().saturating_add(n);
+    if needed <= out.capacity() {
+        return Ok(());
+    }
+    let target = needed.max(out.capacity().saturating_mul(2).min(ceiling));
+    let additional = target - out.len();
+    reserved(out.try_reserve_exact(additional), additional)
 }
 
 #[cfg(test)]
