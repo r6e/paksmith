@@ -228,7 +228,7 @@ pub enum AssetSeam {
     BulkDataBytes,
     /// `decompress_zlib`'s output pre-size (the first check), then per
     /// chunk:
-    /// - a zlib chunk: each growth while it inflates;
+    /// - a zlib or Gzip chunk: each growth while it inflates;
     /// - a None chunk: its copy's reservation;
     /// - an LZ4 chunk: any growth before it decodes, then the decoder's
     ///   output reservation.

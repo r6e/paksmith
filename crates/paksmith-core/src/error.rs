@@ -3158,16 +3158,16 @@ pub enum AssetParseFault {
     UnsupportedBulkCompression {
         /// Compression method name — one of the fixed `&'static str`
         /// labels the two producer sites emit: `"LZO"` / `"BitWindow"`
-        /// (the resolver's fail-closed rejection) and `"Oodle"` /
-        /// `"Gzip"` (the v2 `FCompressedChunkInfo` framing's inline
-        /// format byte in `decompress_zlib`).
+        /// (the resolver's fail-closed rejection) and `"Oodle"` (the v2
+        /// `FCompressedChunkInfo` framing's inline format byte in
+        /// `decompress_zlib`).
         /// `&'static str` rather than an enum because every label is
         /// compile-time known and used only for `Display`.
         method: &'static str,
     },
     /// Failure decoding a compressed bulk-data payload (the chunked
-    /// `FCompressedChunkInfo` framing and its zlib, None or LZ4
-    /// chunks; LZO, BitWindow, Oodle and Gzip are not decoded — see
+    /// `FCompressedChunkInfo` framing and its zlib, None, LZ4 or Gzip
+    /// chunks; LZO, BitWindow and Oodle are not decoded — see
     /// `UnsupportedBulkCompression`). Covers structural
     /// framing violations (truncated or invalid headers, bad tags,
     /// negative sizes, chunk-table sum mismatches, trailing bytes)
@@ -3180,8 +3180,8 @@ pub enum AssetParseFault {
     /// of more than one chunk under the chunk-size floor).
     BulkDataCompressionDecodeFailed {
         /// Compression method that failed: `"zlib"` for a framing fault
-        /// or a zlib chunk's, `"None"` or `"LZ4"` for a None or LZ4
-        /// chunk's.
+        /// or a zlib chunk's, and `"None"`, `"LZ4"` or `"Gzip"` for a
+        /// chunk of that format.
         /// `&'static str` for the same forward-compat reason as
         /// `UnsupportedBulkCompression::method`.
         method: &'static str,

@@ -1,8 +1,9 @@
-# libFuzzer dictionary for fuzz_gzip_decompress. flate2 checks the gzip
-# magic and method as 1-byte integer compares, and libFuzzer keeps integer
+# libFuzzer dictionary for fuzz_gzip_decompress and for
+# fuzz_bulk_decompress's Gzip chunks. flate2 checks the gzip magic and
+# method as 1-byte integer compares, and libFuzzer keeps integer
 # compare operands only from 4- and 8-byte compares; a local unseeded
-# 60-second run without this dictionary found the magic but never the
-# method byte.
+# 60-second run of fuzz_gzip_decompress without this dictionary found
+# the magic but never the method byte.
 
 # The magic, then method 8 (deflate).
 magic_deflate="\x1f\x8b\x08"

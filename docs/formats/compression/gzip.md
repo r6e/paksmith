@@ -262,6 +262,11 @@ v6 pak, and the encrypted round trip
 `reads_encrypted_gzip_entry_round_trips`), and the fixture-gen
 agreement tests above.
 
+Bulk data's chunked framing holds Gzip chunks too; `decompress_zlib`
+decodes each through flate2's `bufread::GzDecoder` but fails any bytes
+after its member (see
+[`../asset/bulk-data.md`](../asset/bulk-data.md#payload-decompression)).
+
 ## References
 
 [^1]: RFC 1952, *GZIP file format specification version 4.3* (May 1996): §2.1 (byte order), §2.2 (a file is a series of members), §2.3 (member layout), §2.3.1 (header and trailer fields), §2.3.1.1 (extra field), §2.3.1.2 (compliance).

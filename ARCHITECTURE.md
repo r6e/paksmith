@@ -88,8 +88,10 @@ The load-bearing library. All format knowledge, parsing logic, and data models l
   attestation).
 - `codec/` — crate-private block-codec seam: `decode_block` appends one
   compressed block's output to a caller's buffer, making every output
-  reservation through the caller. LZ4, Zstd and Gzip decode through it;
-  zlib keeps its own streaming decoder in `container/pak`.
+  reservation through the caller. LZ4, Zstd and pak Gzip blocks decode
+  through it. Pak zlib keeps its own streaming decoder in
+  `container/pak`, and bulk-data zlib and Gzip chunks inflate in
+  `asset/bulk_data.rs`.
 - `fallible_read.rs` — crate-private `read_to_end_within` and its growth
   step `grow_within`: `read_to_end` for buffers sized by untrusted input,
   whose every growth is a fallible exact reservation, doubling up to a
