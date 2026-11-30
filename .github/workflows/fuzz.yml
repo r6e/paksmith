@@ -79,6 +79,8 @@ jobs:
           # A target's `dict` becomes the fuzz step's `-dict`; the file says why.
           - target: fuzz_gzip_decompress
             dict: fuzz/dicts/gzip.dict
+          - target: fuzz_bulk_decompress
+            dict: fuzz/dicts/gzip.dict
           # fuzz_bulk_decompress / fuzz_lz4_decompress / fuzz_zstd_decompress /
           # fuzz_gzip_decompress / fuzz_texture_decode / fuzz_audio_decode /
           # fuzz_locres_parse have no top-level
@@ -96,6 +98,7 @@ jobs:
           # random input stops at zstd's v1-frame gate, and the cap and decode
           # behind it run once the fuzzer builds a block of whole v1 or
           # skippable frames; gzip's `dict` carries it past flate2's header
+          # check; bulk's Gzip chunks get gzip's dict for the same header
           # check. The empty `${SEED_GLOB}` makes the seed step a clean
           # zero-match.
     env:

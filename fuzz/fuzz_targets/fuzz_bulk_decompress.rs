@@ -1,6 +1,6 @@
 // Coverage-guided fuzzing of the bulk-data decompression path (chunked
-// `FCompressedChunkInfo` framing, #644): zlib chunks, and the None and LZ4
-// chunks a v2 header's format byte can name.
+// `FCompressedChunkInfo` framing, #644): zlib chunks, and the None, LZ4 and
+// Gzip chunks a v2 header's format byte can name.
 //
 // What this catches:
 //   - Panics / aborts from the framing parser: arbitrary bytes exercise the
@@ -11,10 +11,10 @@
 //     `compressed.len()` and `claim + 1`).
 //   - Decompression bombs: a tiny compressed input claiming a huge size must
 //     surface an `Err` (the `MAX_BULK_DATA_SIZE` claim cap, framing-sum
-//     checks, per-chunk `take(chunk_unc + 1)` bounds for zlib and the
-//     255-times-input bound for LZ4), never inflate unbounded.
-//   - Malformed deflate streams and LZ4 blocks in chunk payloads: the decoder
-//     must return an error, not panic.
+//     checks, per-chunk `take(chunk_unc + 1)` bounds for zlib and Gzip and
+//     the 255-times-input bound for LZ4), never inflate unbounded.
+//   - Malformed deflate streams, gzip members and LZ4 blocks in chunk
+//     payloads: the decoder must return an error, not panic.
 //
 // This reaches `decompress_zlib` directly via the `__test_utils`
 // `testing::bench::zlib_decompress` seam — far more iterations/coverage than
@@ -24,6 +24,8 @@
 // `[8-byte LE i64 size][compressed stream]` layout, so a raw `.zlib` file
 // wouldn't be a valid input. The fuzzer starts from scratch — the reject + cap
 // paths (the DoS-relevant surface) are reached on random input by construction.
+//
+// The nightly passes `fuzz/dicts/gzip.dict`.
 
 #![no_main]
 

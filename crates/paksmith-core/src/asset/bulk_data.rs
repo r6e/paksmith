@@ -1114,9 +1114,10 @@ pub(crate) fn counting_loader(
 ///    `BulkDataPackageBudgetExceeded`. It is given back when step 6
 ///    fails, and by `resolve_all` for the records before one that fails.
 /// 6. Compression decode: chunked `FCompressedChunkInfo` framing whose
-///    chunks are zlib, via flate2, None or LZ4 (see `decompress_zlib`);
-///    the framing summary's uncompressed total is verified against
-///    `ElementCount` (mismatch fires `BulkDataDecompressLengthMismatch`); a record of
+///    chunks are zlib or Gzip, via flate2, None or LZ4 (see
+///    `decompress_zlib`); the framing summary's uncompressed total is
+///    verified against `ElementCount` (mismatch fires
+///    `BulkDataDecompressLengthMismatch`); a record of
 ///    more than one chunk whose chunk size is under
 ///    `MIN_BULK_DATA_CHUNK_SIZE` fires `BulkDataChunkSizeTooSmall`;
 ///    framing violations and codec stream errors fire
@@ -1776,8 +1777,9 @@ fn read_chunk_info(buf: &[u8], pos: &mut usize) -> Option<(i64, i64)> {
 /// chunk table of `ceil(total_uncompressed / chunk_size)` entries
 /// whose per-field sums MUST equal the summary, then the chunk
 /// streams back to back: independent zlib streams, or under v2 format
-/// byte 1 (None) the bytes themselves and under byte 5 (LZ4) one raw
-/// LZ4 block each. Layout verified against the CUE4Parse reference
+/// byte 1 (None) the bytes themselves, under byte 4 (Gzip) one gzip
+/// member each and under byte 5 (LZ4) one raw LZ4 block each. Layout
+/// verified against the CUE4Parse reference
 /// (`FArchive.SerializeCompressedNew`) and independent community
 /// decoders; see `docs/formats/asset/bulk-data.md`.
 ///
@@ -1788,11 +1790,12 @@ fn read_chunk_info(buf: &[u8], pos: &mut usize) -> Option<(i64, i64)> {
 /// a record of more than one chunk needs a chunk size of at least
 /// `MIN_BULK_DATA_CHUNK_SIZE`, where CUE4Parse only asserts a positive
 /// one; the chunk streams must fill the input exactly, and each chunk's zlib
-/// stream must end where its chunk does (no trailing bytes after
-/// either); a None chunk must store exactly its uncompressed size; a
-/// zlib or LZ4 chunk claiming 0 bytes decodes when its stream decodes
-/// to nothing, where CUE4Parse fails a decode that writes no bytes; v2
-/// Oodle and Gzip surface `UnsupportedBulkCompression`.
+/// stream or gzip member must end where its chunk does (no trailing
+/// bytes after either); a None chunk must store exactly its
+/// uncompressed size; a zlib, LZ4 or Gzip chunk claiming 0 bytes
+/// decodes when its stream decodes to nothing, where CUE4Parse fails a
+/// decode that writes no bytes; v2 Oodle surfaces
+/// `UnsupportedBulkCompression`.
 ///
 /// SECURITY invariants (Phase 3 audit F1 discipline):
 /// - `expected_size` (the decompressed claim) is capped at
@@ -1807,17 +1810,17 @@ fn read_chunk_info(buf: &[u8], pos: &mut usize) -> Option<(i64, i64)> {
 ///   `compressed.len()` and `expected_size + 1`: never more than the
 ///   bytes present, and at most one byte past the claim the resolver
 ///   budget-checks before calling. Growth past it is through fallible
-///   reservations never past `expected_size + 1`: a zlib chunk grows
-///   it only for bytes it has produced, its read bounded by
+///   reservations never past `expected_size + 1`: a zlib or Gzip chunk
+///   grows it only for bytes it has produced, its read bounded by
 ///   `take(chunk_uncompressed + 1)`; a None chunk is copied only when
 ///   its length is its claim; before an LZ4 chunk decodes, the buffer
 ///   grows, doubling within that bound, to hold the smaller of the
 ///   chunk's claim and 255 times its length; and the chunk-table sums
 ///   equal `expected_size`.
 /// - The chunk-size floor caps a multi-chunk record that passes at
-///   262,144 chunks under `MAX_BULK_DATA_SIZE`: for zlib, one decoder
-///   build, then a reset per later chunk. What it does not bound is in
-///   `docs/formats/asset/bulk-data.md`.
+///   262,144 chunks under `MAX_BULK_DATA_SIZE`: for zlib or Gzip, one
+///   decoder build, then a reset per later chunk. What it does not bound
+///   is in `docs/formats/asset/bulk-data.md`.
 ///
 /// Used by `BulkDataResolver::resolve` and the `__test_utils` bench
 /// accessor (`crate::testing::bench::zlib_decompress`); `pub(crate)`
@@ -1831,8 +1834,7 @@ pub(crate) fn decompress_zlib(
     expected_size: i64,
     asset_path: &str,
 ) -> crate::Result<Vec<u8>> {
-    use flate2::bufread::ZlibDecoder;
-    use std::io::Read;
+    use flate2::bufread::{GzDecoder, ZlibDecoder};
 
     // Defense in depth: re-assert the sign-check from
     // FByteBulkData::read_from in case this function is called from
@@ -1919,9 +1921,9 @@ pub(crate) fn decompress_zlib(
         match format_byte {
             1 => ChunkFormat::Uncompressed,
             3 => ChunkFormat::Zlib,
+            4 => ChunkFormat::Gzip,
             5 => ChunkFormat::Lz4,
             2 => return Err(unsupported("Oodle")),
-            4 => return Err(unsupported("Gzip")),
             0 => {
                 return Err(fail(
                     "v2 framing with an inline FString-named compression format \
@@ -2086,8 +2088,8 @@ pub(crate) fn decompress_zlib(
     // MAX_BULK_DATA_COMPRESSED_SIZE = 512 MiB upstream), so a lying
     // count can never enlarge it. Deflate's empty blocks let an input
     // of any length decode to one byte, so the reservation is also
-    // capped at the budget-charged `expected` + 1 (#846). Each zlib
-    // chunk's read is bounded by `take(chunk_unc + 1)`: the `+ 1` makes an
+    // capped at the budget-charged `expected` + 1 (#846). Each zlib or
+    // Gzip chunk's read is bounded by `take(chunk_unc + 1)`: the `+ 1` makes an
     // over-long stream detectable while capping a decompression bomb
     // at one byte past the table's claim, and the table sums were
     // pinned to `expected` above. The reservation's own `+ 1` holds
@@ -2102,7 +2104,8 @@ pub(crate) fn decompress_zlib(
         asset_path,
         crate::seams::AssetSeam::DecompressedBulkDataBytes,
     )?;
-    let mut decoder: Option<ZlibDecoder<&[u8]>> = None;
+    let mut zlib: Option<ZlibDecoder<&[u8]>> = None;
+    let mut gzip: Option<GzDecoder<&[u8]>> = None;
     for (index, entry) in table_entries.iter().enumerate() {
         let mut entry_pos = 0usize;
         let (chunk_comp, chunk_unc) = read_chunk_info(entry, &mut entry_pos)
@@ -2119,61 +2122,145 @@ pub(crate) fn decompress_zlib(
         pos += chunk_len;
         #[allow(clippy::cast_sign_loss, reason = "validated >= 0 above")]
         let claim = chunk_unc as u64;
+        #[cfg(test)]
+        let capacity = out.capacity();
         match format {
             ChunkFormat::Uncompressed => {
                 copy_uncompressed_chunk(stream, &mut out, claim, index, asset_path)?;
-                continue;
+            }
+            ChunkFormat::Zlib => {
+                inflate_chunk(
+                    &mut zlib, stream, &mut out, claim, ceiling, index, asset_path,
+                )?;
             }
             ChunkFormat::Lz4 => {
                 decode_lz4_chunk(stream, &mut out, claim, ceiling, index, asset_path)?;
-                continue;
             }
-            ChunkFormat::Zlib => {}
+            ChunkFormat::Gzip => {
+                inflate_chunk(
+                    &mut gzip, stream, &mut out, claim, ceiling, index, asset_path,
+                )?;
+            }
         }
-        // Resetting the record's decoder for each later chunk clears its
-        // window and byte counts, so no chunk can copy another's bytes and
-        // `total_in` below is this chunk's.
-        if let Some(reused) = decoder.as_mut() {
-            let _ = reused.reset(stream);
-        }
-        let decoder = decoder.get_or_insert_with(|| {
-            #[cfg(test)]
-            ZLIB_DECODERS_BUILT.with(|built| built.update(|n| n + 1));
-            ZlibDecoder::new(stream)
-        });
-        let mut limited = decoder.take(claim + 1);
-        let produced = crate::fallible_read::read_to_end_within(
-            &mut limited,
-            &mut out,
-            ceiling,
-            crate::error::asset_reserved(
-                asset_path,
-                crate::seams::AssetSeam::DecompressedBulkDataBytes,
-            ),
-            |e| fail(format!("chunk {index}: {e}")),
-        )?;
-        if produced as u64 != claim {
-            return Err(fail(length_mismatch(index, produced, claim)));
-        }
-        // The stream must end where its chunk does. `total_in` counts the
-        // bytes the inflater consumed. Produced == chunk_unc below the
-        // `take` limit means it reached the stream's end (flate2 1.1.10
-        // errors on a stream cut short), so `total_in` covers the whole
-        // stream, Adler-32 included.
-        let consumed = limited.get_ref().total_in();
-        if consumed < chunk_len as u64 {
-            return Err(fail(format!(
-                "chunk {index}: {} byte(s) after its zlib stream",
-                chunk_len as u64 - consumed
-            )));
-        }
+        #[cfg(test)]
+        CHUNK_OUTPUT_GROWTHS
+            .with(|grown| grown.update(|n| n + u64::from(out.capacity() != capacity)));
     }
     Ok(out)
 }
 
+/// A flate2 decoder that a record's chunks share: built for its first
+/// chunk and reset for each later one.
+trait ChunkInflater<'a>: std::io::Read {
+    /// The method a chunk's decode fault names.
+    const METHOD: &'static str;
+    /// What a chunk holds, for the fault that bytes follow it.
+    const STREAM: &'static str;
+
+    /// A decoder reading `stream`.
+    fn open(stream: &'a [u8]) -> Self;
+
+    /// This decoder, cleared, reading `stream`.
+    fn reset_to(&mut self, stream: &'a [u8]);
+
+    /// The bytes of a `chunk_len`-byte chunk left after its stream, once
+    /// the stream has decoded to its end.
+    fn unread(&self, chunk_len: usize) -> u64;
+}
+
+impl<'a> ChunkInflater<'a> for flate2::bufread::ZlibDecoder<&'a [u8]> {
+    const METHOD: &'static str = "zlib";
+    const STREAM: &'static str = "zlib stream";
+
+    fn open(stream: &'a [u8]) -> Self {
+        #[cfg(test)]
+        count_chunk_decoder_built();
+        Self::new(stream)
+    }
+
+    fn reset_to(&mut self, stream: &'a [u8]) {
+        let _ = self.reset(stream);
+    }
+
+    /// `total_in` counts the bytes the inflater consumed. A stream that
+    /// decoded to its claim below the `take` limit reached its end
+    /// (flate2 1.1.10 errors on a stream cut short), so `total_in` covers
+    /// the whole stream, Adler-32 included.
+    fn unread(&self, chunk_len: usize) -> u64 {
+        (chunk_len as u64).saturating_sub(self.total_in())
+    }
+}
+
+impl<'a> ChunkInflater<'a> for flate2::bufread::GzDecoder<&'a [u8]> {
+    const METHOD: &'static str = "Gzip";
+    const STREAM: &'static str = "gzip member";
+
+    fn open(stream: &'a [u8]) -> Self {
+        #[cfg(test)]
+        count_chunk_decoder_built();
+        Self::new(stream)
+    }
+
+    fn reset_to(&mut self, stream: &'a [u8]) {
+        let _ = self.reset(stream);
+    }
+
+    /// The decoder reads the member's trailer before it ends, and leaves
+    /// the bytes after the member in the chunk it reads.
+    fn unread(&self, _chunk_len: usize) -> u64 {
+        self.get_ref().len() as u64
+    }
+}
+
+/// Inflate chunk `index`, `stream`, onto `out` with the record's
+/// `decoder`. It must decode to exactly its `claim` and end where the
+/// chunk does; `out` grows only as bytes arrive, up to `ceiling`.
+fn inflate_chunk<'a, D: ChunkInflater<'a>>(
+    decoder: &mut Option<D>,
+    stream: &'a [u8],
+    out: &mut Vec<u8>,
+    claim: u64,
+    ceiling: usize,
+    index: usize,
+    asset_path: &str,
+) -> crate::Result<()> {
+    use std::io::Read;
+
+    let fail = |reason: String| decode_failed(asset_path, D::METHOD, reason);
+    // Resetting the record's decoder for each later chunk clears its
+    // window and byte counts, so no chunk can copy another's bytes and
+    // the unread count below is this chunk's.
+    if let Some(reused) = decoder.as_mut() {
+        reused.reset_to(stream);
+    }
+    let decoder = decoder.get_or_insert_with(|| D::open(stream));
+    let mut limited = decoder.take(claim + 1);
+    let produced = crate::fallible_read::read_to_end_within(
+        &mut limited,
+        out,
+        ceiling,
+        crate::error::asset_reserved(
+            asset_path,
+            crate::seams::AssetSeam::DecompressedBulkDataBytes,
+        ),
+        |e| fail(format!("chunk {index}: {e}")),
+    )?;
+    if produced as u64 != claim {
+        return Err(fail(length_mismatch(index, produced, claim)));
+    }
+    let unread = limited.get_ref().unread(stream.len());
+    if unread > 0 {
+        return Err(fail(format!(
+            "chunk {index}: {unread} byte(s) after its {}",
+            D::STREAM
+        )));
+    }
+    Ok(())
+}
+
 /// How the chunks of a [`decompress_zlib`] record are encoded: its v2
 /// format byte, or zlib under a v1 header.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum ChunkFormat {
     /// Format byte 1, None: a chunk holds its bytes as they are.
     Uncompressed,
@@ -2181,6 +2268,8 @@ enum ChunkFormat {
     Zlib,
     /// Format byte 5: a chunk is one raw LZ4 block.
     Lz4,
+    /// Format byte 4: a chunk is one gzip member.
+    Gzip,
 }
 
 /// A [`decompress_zlib`] fault: `method`'s decode of `asset_path` failed.
@@ -2243,16 +2332,11 @@ fn decode_lz4_chunk(
         asset_path,
         crate::seams::AssetSeam::DecompressedBulkDataBytes,
     );
-    #[cfg(test)]
-    let capacity = out.capacity();
     let bound = codec::lz4_block_output_cap(claim, stream.len() as u64);
     let room = usize::try_from(bound).map_err(|_| too_large(bound))?;
     crate::fallible_read::grow_within(out, room, ceiling, &mut reserve)?;
     let start = out.len();
-    let decoded = codec::decode_block(Codec::Lz4, stream, out, claim, reserve);
-    #[cfg(test)]
-    LZ4_OUTPUT_GROWTHS.with(|grown| grown.update(|n| n + u64::from(out.capacity() != capacity)));
-    decoded.map_err(|e| match e {
+    codec::decode_block(Codec::Lz4, stream, out, claim, reserve).map_err(|e| match e {
         CodecError::Reserve(e) => e,
         CodecError::Decode(message) => fail(format!("chunk {index}: {message}")),
         CodecError::BoundExceedsPlatformUsize(bound) => too_large(bound),
@@ -2267,19 +2351,25 @@ fn decode_lz4_chunk(
     Ok(())
 }
 
-/// The reason a zlib or LZ4 chunk's decode fault gives when chunk `index`
-/// decoded to `produced` bytes instead of its `claim`.
+/// The reason a zlib, LZ4 or Gzip chunk's decode fault gives when chunk
+/// `index` decoded to `produced` bytes instead of its `claim`.
 fn length_mismatch(index: usize, produced: usize, claim: u64) -> String {
     format!("chunk {index} decompressed to {produced} bytes, expected {claim}")
 }
 
+/// Counts one [`ChunkInflater::open`] on this thread.
+#[cfg(test)]
+fn count_chunk_decoder_built() {
+    CHUNK_DECODERS_BUILT.with(|built| built.update(|n| n + 1));
+}
+
 #[cfg(test)]
 thread_local! {
-    /// zlib decoders [`decompress_zlib`] has built on this thread.
-    static ZLIB_DECODERS_BUILT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    /// LZ4 chunks whose decode grew [`decompress_zlib`]'s output buffer on
+    /// Chunk decoders [`decompress_zlib`] has built on this thread.
+    static CHUNK_DECODERS_BUILT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Chunks whose decode grew [`decompress_zlib`]'s output buffer on
     /// this thread.
-    static LZ4_OUTPUT_GROWTHS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static CHUNK_OUTPUT_GROWTHS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -2289,7 +2379,7 @@ mod tests {
     #[cfg(feature = "__test_utils")]
     use crate::testing::bench::{
         EMPTY_STORED_BLOCK, FOUR_EMPTY_DYNAMIC_BLOCKS, FOUR_EMPTY_FIXED_BLOCKS,
-        PRESET_DICTIONARY_HEADER, compress_framed_with, shared_history_probe,
+        PRESET_DICTIONARY_HEADER, compress_framed_with, gzip_stream, shared_history_probe,
         zlib_compress_framed_with as frame_zlib, zlib_framing, zlib_padded_stream, zlib_stream,
         zlib_stream_corrupt_after,
     };
@@ -4103,25 +4193,31 @@ mod tests {
         );
     }
 
-    /// An LZ4 chunk decoding past the up-front reservation of the input's
-    /// length grows the buffer through the same seam: doubling it, but
-    /// stopping at the claim plus one.
+    /// An LZ4 or Gzip chunk decoding past the up-front reservation of the
+    /// input's length grows the buffer through the same seam: doubling it,
+    /// but stopping at the claim plus one.
     #[cfg(feature = "__test_utils")]
     #[test]
-    fn resolve_lz4_chunk_growth_failure_rolls_back_budget() {
-        let framed = frame_v2(&[0xAB; 100], 4096, ChunkFormat::Lz4);
-        assert!((51..100).contains(&framed.len()), "{}", framed.len());
-        let (resolver, record) = inline_zlib_record(&framed, 100);
-        assert_allocation_failure_rolls_back(
-            &resolver,
-            &record,
-            crate::seams::AssetSeam::DecompressedBulkDataBytes,
-            1,
-            (
-                crate::error::AssetAllocationContext::DecompressedBulkDataBytes,
-                101,
-            ),
-        );
+    fn resolve_lz4_and_gzip_chunk_growth_failures_roll_back_budget() {
+        for format in [ChunkFormat::Lz4, ChunkFormat::Gzip] {
+            let framed = frame_v2(&[0xAB; 100], 4096, format);
+            assert!(
+                (51..100).contains(&framed.len()),
+                "{format:?}: {}",
+                framed.len()
+            );
+            let (resolver, record) = inline_zlib_record(&framed, 100);
+            assert_allocation_failure_rolls_back(
+                &resolver,
+                &record,
+                crate::seams::AssetSeam::DecompressedBulkDataBytes,
+                1,
+                (
+                    crate::error::AssetAllocationContext::DecompressedBulkDataBytes,
+                    101,
+                ),
+            );
+        }
     }
 
     /// A resolver whose stitched buffer holds `framed` after a 64-byte
@@ -4379,20 +4475,32 @@ mod tests {
     /// claim its full length and `unc` uncompressed bytes.
     #[cfg(feature = "__test_utils")]
     fn single_chunk_framing(chunk_size: i64, streams: &[u8], unc: i64) -> Vec<u8> {
-        single_chunk_framing_as((TEST_V1_TAG, chunk_size), None, streams, unc)
+        chunks_framing_as((TEST_V1_TAG, chunk_size), None, &[(streams, unc)])
     }
 
-    /// [`single_chunk_framing`] under the tag record `tag` and the v2
-    /// format byte `format_byte`.
+    /// The chunked framing of `chunks`, each a stream and its claim, under
+    /// the tag record `tag` and the v2 format byte `format_byte`: the
+    /// table entries and the summary come from the streams' lengths and
+    /// the claims.
     #[cfg(feature = "__test_utils")]
-    fn single_chunk_framing_as(
+    fn chunks_framing_as(
         tag: (i64, i64),
         format_byte: Option<u8>,
-        streams: &[u8],
-        unc: i64,
+        chunks: &[(&[u8], i64)],
     ) -> Vec<u8> {
-        let len = i64::try_from(streams.len()).unwrap();
-        zlib_framing(tag, format_byte, (len, unc), &[(len, unc)], streams)
+        let table: Vec<(i64, i64)> = chunks
+            .iter()
+            .map(|&(stream, unc)| (i64::try_from(stream.len()).unwrap(), unc))
+            .collect();
+        let summary = table
+            .iter()
+            .fold((0, 0), |(comp, unc), &(c, u)| (comp + c, unc + u));
+        let streams: Vec<u8> = chunks
+            .iter()
+            .flat_map(|&(stream, _)| stream)
+            .copied()
+            .collect();
+        zlib_framing(tag, format_byte, summary, &table, &streams)
     }
 
     /// Expect a zlib `BulkDataCompressionDecodeFailed` whose reason
@@ -4401,6 +4509,21 @@ mod tests {
     #[track_caller]
     fn expect_decode_failed(result: crate::Result<Vec<u8>>, needle: &str) {
         expect_decode_failed_as(result, "zlib", needle);
+    }
+
+    /// Expect a `BulkDataCompressionDecodeFailed` for `test.uasset` whose
+    /// Display names `method` and gives exactly `reason`.
+    #[cfg(feature = "__test_utils")]
+    #[track_caller]
+    fn expect_decode_failed_exactly(result: crate::Result<Vec<u8>>, method: &str, reason: &str) {
+        let fault = result.expect_err(reason);
+        assert_eq!(
+            fault.to_string(),
+            format!(
+                "asset deserialization failed for `test.uasset`: \
+                 bulk-data {method} decode failed: {reason}"
+            )
+        );
     }
 
     /// [`expect_decode_failed`], for a fault naming `expected_method`.
@@ -4554,19 +4677,15 @@ mod tests {
     #[cfg(feature = "__test_utils")]
     #[test]
     fn chunked_zlib_v2_rejects_named_formats() {
-        // v2 format bytes 2/4 name compression formats paksmith
-        // does not decode on this path — typed unsupported fault, not
-        // a corruption fault.
-        let payload = b"0123456789";
-        for (byte, name) in [(2u8, "Oodle"), (4, "Gzip")] {
-            let framed = frame_zlib(payload, 4096, (TEST_V2_TAG, 4096), Some(byte));
-            match decompress_zlib(&framed, 10, "test.uasset") {
-                Err(crate::PaksmithError::AssetParse {
-                    fault: crate::error::AssetParseFault::UnsupportedBulkCompression { method },
-                    ..
-                }) => assert_eq!(method, name),
-                other => panic!("expected UnsupportedBulkCompression({name}), got {other:?}"),
-            }
+        // v2 format byte 2 names Oodle, which paksmith does not decode on
+        // this path — typed unsupported fault, not a corruption fault.
+        let framed = frame_zlib(b"0123456789", 4096, (TEST_V2_TAG, 4096), Some(2));
+        match decompress_zlib(&framed, 10, "test.uasset") {
+            Err(crate::PaksmithError::AssetParse {
+                fault: crate::error::AssetParseFault::UnsupportedBulkCompression { method },
+                ..
+            }) => assert_eq!(method, "Oodle"),
+            other => panic!("expected UnsupportedBulkCompression(Oodle), got {other:?}"),
         }
     }
 
@@ -4583,18 +4702,40 @@ mod tests {
         varied_payload(100_000)
     }
 
+    /// The v2 format byte that names `format`.
+    #[cfg(feature = "__test_utils")]
+    fn format_byte(format: ChunkFormat) -> u8 {
+        match format {
+            ChunkFormat::Uncompressed => 1,
+            ChunkFormat::Zlib => 3,
+            ChunkFormat::Gzip => 4,
+            ChunkFormat::Lz4 => 5,
+        }
+    }
+
+    /// How a `format` chunk is encoded from its bytes.
+    #[cfg(feature = "__test_utils")]
+    fn chunk_encoder(format: ChunkFormat) -> fn(&[u8]) -> Vec<u8> {
+        match format {
+            ChunkFormat::Uncompressed => <[u8]>::to_vec,
+            ChunkFormat::Zlib => zlib_stream,
+            ChunkFormat::Gzip => gzip_stream,
+            ChunkFormat::Lz4 => lz4_flex::block::compress,
+        }
+    }
+
     /// `payload` in a v2 framing of `format` chunks, split at `chunk_size`,
     /// the tag record's chunk size.
     #[cfg(feature = "__test_utils")]
     fn frame_v2(payload: &[u8], chunk_size: usize, format: ChunkFormat) -> Vec<u8> {
-        type Encode = fn(&[u8]) -> Vec<u8>;
-        let (format_byte, encode): (u8, Encode) = match format {
-            ChunkFormat::Uncompressed => (1, <[u8]>::to_vec),
-            ChunkFormat::Zlib => (3, zlib_stream),
-            ChunkFormat::Lz4 => (5, lz4_flex::block::compress),
-        };
         let tag = (TEST_V2_TAG, i64::try_from(chunk_size).unwrap());
-        compress_framed_with(payload, chunk_size, tag, Some(format_byte), encode)
+        compress_framed_with(
+            payload,
+            chunk_size,
+            tag,
+            Some(format_byte(format)),
+            chunk_encoder(format),
+        )
     }
 
     #[cfg(feature = "__test_utils")]
@@ -4656,45 +4797,67 @@ mod tests {
         );
     }
 
-    /// A v2 LZ4 record of `block` as its one chunk, claiming `unc` bytes.
+    /// A v2 record of `stream` as its one `format` chunk, claiming `unc`
+    /// bytes.
     #[cfg(feature = "__test_utils")]
-    fn single_lz4_chunk(block: &[u8], unc: i64) -> Vec<u8> {
-        single_chunk_framing_as((TEST_V2_TAG, 4096), Some(5), block, unc)
+    fn single_v2_chunk(format: ChunkFormat, stream: &[u8], unc: i64) -> Vec<u8> {
+        chunks_framing_as(
+            (TEST_V2_TAG, 4096),
+            Some(format_byte(format)),
+            &[(stream, unc)],
+        )
     }
 
     #[cfg(feature = "__test_utils")]
     #[test]
-    fn chunked_zlib_v2_lz4_format_round_trips_within_its_claim_plus_one() {
+    fn chunked_zlib_v2_lz4_and_gzip_round_trip_within_their_claim_plus_one() {
         let payload = four_chunk_payload();
-        let framed = frame_v2(&payload, 32_768, ChunkFormat::Lz4);
-        // The output grows past the up-front reservation of the input's
-        // length.
-        assert!(framed.len() < payload.len(), "{}", framed.len());
-        let out = decompress_zlib(&framed, 100_000, "test.uasset").expect("v2 LZ4");
-        assert_eq!(out, payload);
-        assert!(out.capacity() <= 100_001, "capacity {}", out.capacity());
+        for format in [ChunkFormat::Lz4, ChunkFormat::Gzip] {
+            let framed = frame_v2(&payload, 32_768, format);
+            // The output grows past the up-front reservation of the input's
+            // length.
+            assert!(framed.len() < payload.len(), "{format:?}: {}", framed.len());
+            let out = decompress_zlib(&framed, 100_000, "test.uasset")
+                .unwrap_or_else(|e| panic!("{format:?}: {e}"));
+            assert_eq!(out, payload, "{format:?}");
+            assert!(
+                out.capacity() <= 100_001,
+                "{format:?}: capacity {}",
+                out.capacity()
+            );
+        }
     }
 
-    /// An LZ4 record's chunks grow its output by doubling, so the growths
-    /// are logarithmic in the chunk count: from an input under 16 KiB,
-    /// sixty-four 32 KiB chunks grow it at chunks 0, 1, 2, 4, 8, 16 and 32,
-    /// to 32 KiB and then by doubling to the 2 MiB claim.
+    /// From an input under 16 KiB, seven of sixty-four 32 KiB LZ4 or Gzip
+    /// chunks grow the output, since each growth doubles it toward the
+    /// record's claim plus one.
     #[cfg(feature = "__test_utils")]
     #[test]
-    fn chunked_zlib_v2_lz4_chunks_grow_the_output_by_doubling() {
+    fn chunked_zlib_v2_lz4_and_gzip_chunks_grow_the_output_by_doubling() {
         let payload = b"paksmith".repeat(262_144);
-        let framed = frame_v2(&payload, 32_768, ChunkFormat::Lz4);
-        assert!(framed.len() < 16_384, "{}", framed.len());
-        let before = LZ4_OUTPUT_GROWTHS.with(std::cell::Cell::get);
-        let out = decompress_zlib(&framed, 2_097_152, "test.uasset").expect("v2 LZ4");
-        assert_eq!(LZ4_OUTPUT_GROWTHS.with(std::cell::Cell::get) - before, 7);
-        assert_eq!(out, payload);
+        for format in [ChunkFormat::Lz4, ChunkFormat::Gzip] {
+            let framed = frame_v2(&payload, 32_768, format);
+            assert!(framed.len() < 16_384, "{format:?}: {}", framed.len());
+            let before = CHUNK_OUTPUT_GROWTHS.with(std::cell::Cell::get);
+            let out = decompress_zlib(&framed, 2_097_152, "test.uasset")
+                .unwrap_or_else(|e| panic!("{format:?}: {e}"));
+            assert_eq!(
+                CHUNK_OUTPUT_GROWTHS.with(std::cell::Cell::get) - before,
+                7,
+                "{format:?}"
+            );
+            assert_eq!(out, payload, "{format:?}");
+        }
     }
 
     #[cfg(feature = "__test_utils")]
     #[test]
     fn chunked_zlib_v2_lz4_chunk_short_output_is_decode_failed() {
-        let framed = single_lz4_chunk(&lz4_flex::block::compress(b"01234567"), 16);
+        let framed = single_v2_chunk(
+            ChunkFormat::Lz4,
+            &lz4_flex::block::compress(b"01234567"),
+            16,
+        );
         expect_decode_failed_as(
             decompress_zlib(&framed, 16, "test.uasset"),
             "LZ4",
@@ -4708,7 +4871,11 @@ mod tests {
     #[cfg(feature = "__test_utils")]
     #[test]
     fn chunked_zlib_v2_lz4_chunk_over_expansion_is_refused_without_large_reservation() {
-        let framed = single_lz4_chunk(&lz4_flex::block::compress(b"0123456789ABCDEFGHIJ"), 16);
+        let framed = single_v2_chunk(
+            ChunkFormat::Lz4,
+            &lz4_flex::block::compress(b"0123456789ABCDEFGHIJ"),
+            16,
+        );
         let site =
             crate::seams::SeamSite::Asset(crate::seams::AssetSeam::DecompressedBulkDataBytes);
         for (skip, expected) in [(0, 17), (1, 16)] {
@@ -4738,7 +4905,7 @@ mod tests {
     fn chunked_zlib_v2_lz4_chunk_with_bytes_after_its_block_is_refused() {
         let block = lz4_flex::block::compress(b"0123456789ABCDEFGHIJ");
         for after in [&[0x00][..], &[0x01, 0x00], &block] {
-            let framed = single_lz4_chunk(&[&block, after].concat(), 20);
+            let framed = single_v2_chunk(ChunkFormat::Lz4, &[&block, after].concat(), 20);
             expect_decode_failed_as(
                 decompress_zlib(&framed, 20, "test.uasset"),
                 "LZ4",
@@ -4747,29 +4914,166 @@ mod tests {
         }
     }
 
-    /// A zlib or LZ4 chunk claiming 0 bytes decodes when its stream
-    /// decodes to nothing, as an empty zlib stream and the one-byte LZ4
-    /// block `00` do.
+    /// Gzip chunks share no history: chunk 1 is a member around the
+    /// deflate block of `shared_history_probe`'s second stream, whose one
+    /// match copies 3 bytes from 32 KiB before it. A decoder that kept
+    /// chunk 0's window would decode it and pass its CRC-32.
+    #[cfg(feature = "__test_utils")]
+    #[test]
+    fn chunked_zlib_v2_gzip_chunk_members_share_no_history() {
+        let (first, second) = shared_history_probe();
+        let copied = &first[first.len() - 32_768..][..3];
+        let mut crc = flate2::Crc::new();
+        crc.update(copied);
+        let mut member = vec![0x1F, 0x8B, 0x08, 0, 0, 0, 0, 0, 0, 0xFF];
+        member.extend_from_slice(&second[2..7]);
+        member.extend_from_slice(&crc.sum().to_le_bytes());
+        member.extend_from_slice(&3u32.to_le_bytes());
+        let framed = chunks_framing_as(
+            (TEST_V2_TAG, TEST_CHUNK_128K),
+            Some(format_byte(ChunkFormat::Gzip)),
+            &[(&gzip_stream(&first), 131_072), (&member, 3)],
+        );
+        expect_decode_failed_exactly(
+            decompress_zlib(&framed, 131_075, "test.uasset"),
+            "Gzip",
+            "chunk 1: corrupt gzip stream does not have a matching checksum",
+        );
+    }
+
+    /// The exact faults a Gzip chunk raises for its length and for bytes
+    /// after its member. A short member followed by another fails on its
+    /// length, the first check; a member that fills its claim fails on
+    /// whatever follows it, a further member included.
+    #[cfg(feature = "__test_utils")]
+    #[test]
+    fn chunked_zlib_v2_gzip_chunk_faults_display_exactly() {
+        let member = gzip_stream(b"0123456789");
+        let then = |tail: &[u8]| [member.as_slice(), tail].concat();
+        let second = gzip_stream(b"a second member");
+        let after_second = format!("chunk 0: {} byte(s) after its gzip member", second.len());
+        for (stream, claim, reason) in [
+            (
+                member.clone(),
+                11,
+                "chunk 0 decompressed to 10 bytes, expected 11",
+            ),
+            (
+                gzip_stream(b"0123456789A"),
+                10,
+                "chunk 0 decompressed to 11 bytes, expected 10",
+            ),
+            (
+                [gzip_stream(b"01234"), gzip_stream(b"56789")].concat(),
+                10,
+                "chunk 0 decompressed to 5 bytes, expected 10",
+            ),
+            (
+                then(&[0x00]),
+                10,
+                "chunk 0: 1 byte(s) after its gzip member",
+            ),
+            (
+                then(&[0x1F, 0x8B]),
+                10,
+                "chunk 0: 2 byte(s) after its gzip member",
+            ),
+            (then(&second), 10, after_second.as_str()),
+        ] {
+            expect_decode_failed_exactly(
+                decompress_zlib(
+                    &single_v2_chunk(ChunkFormat::Gzip, &stream, claim),
+                    claim,
+                    "test.uasset",
+                ),
+                "Gzip",
+                reason,
+            );
+        }
+    }
+
+    /// A member flate2 refuses fails as a decode error of its chunk: a bad
+    /// CRC-32, and an empty chunk, which holds no member, whether a fresh
+    /// decoder or a reset one reads it.
+    #[cfg(feature = "__test_utils")]
+    #[test]
+    fn chunked_zlib_v2_gzip_corrupt_member_is_decode_failed() {
+        let mut bad_crc = gzip_stream(b"0123456789");
+        let at = bad_crc.len() - 8;
+        bad_crc[at] ^= 0x01;
+        expect_decode_failed_as(
+            decompress_zlib(
+                &single_v2_chunk(ChunkFormat::Gzip, &bad_crc, 10),
+                10,
+                "test.uasset",
+            ),
+            "Gzip",
+            "chunk 0: ",
+        );
+        let member = gzip_stream(&varied_payload(32_769));
+        for (chunks, needle) in [
+            ([(&[][..], 0), (&member[..], 32_769)], "chunk 0: "),
+            ([(&member[..], 32_769), (&[][..], 0)], "chunk 1: "),
+        ] {
+            let framed = chunks_framing_as(
+                (TEST_V2_TAG, 32_768),
+                Some(format_byte(ChunkFormat::Gzip)),
+                &chunks,
+            );
+            expect_decode_failed_as(
+                decompress_zlib(&framed, 32_769, "test.uasset"),
+                "Gzip",
+                needle,
+            );
+        }
+    }
+
+    /// A member that decodes past its claim fails on its length, and the
+    /// record reserves no more than the claim plus one: 17 bytes up front,
+    /// and nothing after, since the read stops a byte past the claim.
+    #[cfg(feature = "__test_utils")]
+    #[test]
+    fn chunked_zlib_v2_gzip_chunk_past_its_claim_reserves_at_most_its_claim_plus_one() {
+        let framed = single_v2_chunk(ChunkFormat::Gzip, &gzip_stream(b"0123456789ABCDEFGHIJ"), 16);
+        let site =
+            crate::seams::SeamSite::Asset(crate::seams::AssetSeam::DecompressedBulkDataBytes);
+        let guard = crate::testing::oom::arm_at(site, 0);
+        match decompress_zlib(&framed, 16, "test.uasset") {
+            Err(crate::PaksmithError::AssetParse {
+                fault: crate::error::AssetParseFault::AllocationFailed { requested, .. },
+                ..
+            }) => assert_eq!(requested, 17),
+            other => panic!("expected AllocationFailed, got {other:?}"),
+        }
+        drop(guard);
+        let _guard = crate::testing::oom::arm_at(site, 1);
+        expect_decode_failed_as(
+            decompress_zlib(&framed, 16, "test.uasset"),
+            "Gzip",
+            "chunk 0 decompressed to 17 bytes, expected 16",
+        );
+    }
+
+    /// A zlib, LZ4 or Gzip chunk claiming 0 bytes decodes when its stream
+    /// decodes to nothing, as an empty zlib stream, the one-byte LZ4 block
+    /// `00` and an empty gzip member do.
     #[cfg(feature = "__test_utils")]
     #[test]
     fn chunked_zlib_v2_zero_claim_chunk_decodes_when_its_stream_decodes_to_nothing() {
         let payload = varied_payload(32_769);
-        for (byte, chunk_0, chunk_1) in [
-            (3u8, zlib_stream(&payload), zlib_stream(b"")),
-            (5, lz4_flex::block::compress(&payload), vec![0x00]),
+        for (format, chunk_1) in [
+            (ChunkFormat::Zlib, zlib_stream(b"")),
+            (ChunkFormat::Lz4, vec![0x00]),
+            (ChunkFormat::Gzip, gzip_stream(b"")),
         ] {
-            let len_0 = i64::try_from(chunk_0.len()).unwrap();
-            let len_1 = i64::try_from(chunk_1.len()).unwrap();
-            let framed = zlib_framing(
+            let framed = chunks_framing_as(
                 (TEST_V2_TAG, 32_768),
-                Some(byte),
-                (len_0 + len_1, 32_769),
-                &[(len_0, 32_769), (len_1, 0)],
-                &[chunk_0, chunk_1].concat(),
+                Some(format_byte(format)),
+                &[(&chunk_encoder(format)(&payload), 32_769), (&chunk_1, 0)],
             );
             let out = decompress_zlib(&framed, 32_769, "test.uasset")
-                .unwrap_or_else(|e| panic!("format byte {byte}: {e}"));
-            assert_eq!(out, payload, "format byte {byte}");
+                .unwrap_or_else(|e| panic!("{format:?}: {e}"));
+            assert_eq!(out, payload, "{format:?}");
         }
     }
 
@@ -5223,30 +5527,6 @@ mod tests {
         assert_eq!(out, payload);
     }
 
-    #[cfg(feature = "__test_utils")]
-    #[test]
-    fn chunked_zlib_rejects_chunk_decompressing_to_wrong_length() {
-        // A chunk stream that inflates to FEWER bytes than its table
-        // entry claims (10 real vs 11 claimed)...
-        let under = single_chunk_framing(4096, &zlib_stream(b"0123456789"), 11);
-        expect_decode_failed(
-            decompress_zlib(&under, 11, "test.uasset"),
-            "decompressed to",
-        );
-        // ...and one that inflates to MORE (11 real vs 10 claimed).
-        let over = single_chunk_framing(4096, &zlib_stream(b"0123456789A"), 10);
-        expect_decode_failed(decompress_zlib(&over, 10, "test.uasset"), "decompressed to");
-        // A short stream followed by a byte fails this check and the
-        // bytes-after-the-stream check; this one runs first and reports.
-        let mut streams = zlib_stream(b"0123456789");
-        streams.push(0xAA);
-        let short_then_byte = single_chunk_framing(4096, &streams, 11);
-        expect_decode_failed(
-            decompress_zlib(&short_then_byte, 11, "test.uasset"),
-            "decompressed to",
-        );
-    }
-
     /// A chunk whose stream yields one byte more than its claim, then more
     /// than 32 KiB of empty blocks and a bad block, fails with the
     /// inflater's error: each read hands the inflater the rest of the
@@ -5289,25 +5569,77 @@ mod tests {
         );
     }
 
-    /// The zlib decoders `decompress_zlib` builds for `framed` on this
+    /// The exact faults a zlib chunk raises: its inflater's error, a length
+    /// other than its claim, and bytes after its stream. A short stream
+    /// followed by a byte fails on its length, the first check.
+    #[cfg(feature = "__test_utils")]
+    #[test]
+    fn chunked_zlib_chunk_faults_display_exactly() {
+        let mut then_byte = zlib_stream(b"0123456789");
+        then_byte.push(0xAA);
+        for (streams, claim, reason) in [
+            (
+                zlib_stream_corrupt_after(0),
+                11,
+                "chunk 0: corrupt deflate stream",
+            ),
+            (
+                zlib_stream(b"0123456789"),
+                11,
+                "chunk 0 decompressed to 10 bytes, expected 11",
+            ),
+            (
+                zlib_stream(b"0123456789A"),
+                10,
+                "chunk 0 decompressed to 11 bytes, expected 10",
+            ),
+            (
+                then_byte.clone(),
+                11,
+                "chunk 0 decompressed to 10 bytes, expected 11",
+            ),
+            (then_byte, 10, "chunk 0: 1 byte(s) after its zlib stream"),
+        ] {
+            let framed = single_chunk_framing(4096, &streams, claim);
+            expect_decode_failed_exactly(
+                decompress_zlib(&framed, claim, "test.uasset"),
+                "zlib",
+                reason,
+            );
+        }
+    }
+
+    /// The chunk decoders `decompress_zlib` builds for `framed` on this
     /// thread.
     #[cfg(feature = "__test_utils")]
     fn decoders_built(framed: &[u8], claim: i64) -> u64 {
-        let before = ZLIB_DECODERS_BUILT.with(std::cell::Cell::get);
+        let before = CHUNK_DECODERS_BUILT.with(std::cell::Cell::get);
         let _ = decompress_zlib(framed, claim, "test.uasset").expect("framing decodes");
-        ZLIB_DECODERS_BUILT.with(std::cell::Cell::get) - before
+        CHUNK_DECODERS_BUILT.with(std::cell::Cell::get) - before
     }
 
-    /// A record's chunks share one decoder, and a record without chunks
-    /// builds none (#846).
+    /// A zlib or Gzip record's chunks share one decoder, and a record
+    /// without chunks builds none (#846).
     #[cfg(feature = "__test_utils")]
     #[test]
-    fn chunked_zlib_builds_one_decoder_per_record() {
+    fn chunked_zlib_and_gzip_build_one_decoder_per_record() {
         let payload: Vec<u8> = (0..300_000u32).map(|i| (i % 241) as u8).collect();
-        let three_chunks = frame_zlib(&payload, 131_072, (TEST_V1_TAG, TEST_CHUNK_128K), None);
-        assert_eq!(decoders_built(&three_chunks, 300_000), 1);
-        let no_chunks = frame_zlib(&[], 131_072, (TEST_V1_TAG, TEST_CHUNK_128K), None);
-        assert_eq!(decoders_built(&no_chunks, 0), 0);
+        let v1 = (TEST_V1_TAG, TEST_CHUNK_128K);
+        for (format, chunks, no_chunks) in [
+            (
+                "zlib",
+                frame_zlib(&payload, 131_072, v1, None),
+                frame_zlib(&[], 131_072, v1, None),
+            ),
+            (
+                "Gzip",
+                frame_v2(&payload, 32_768, ChunkFormat::Gzip),
+                frame_v2(&[], 32_768, ChunkFormat::Gzip),
+            ),
+        ] {
+            assert_eq!(decoders_built(&chunks, 300_000), 1, "{format}");
+            assert_eq!(decoders_built(&no_chunks, 0), 0, "{format}");
+        }
     }
 
     /// An empty chunk is not a zlib stream, whether it comes first or
@@ -5342,15 +5674,10 @@ mod tests {
     #[test]
     fn chunked_zlib_chunk_streams_share_no_history() {
         let (first, second) = shared_history_probe();
-        let mut streams = zlib_stream(&first);
-        let first_len = i64::try_from(streams.len()).unwrap();
-        streams.extend_from_slice(&second);
-        let framed = zlib_framing(
+        let framed = chunks_framing_as(
             (TEST_V1_TAG, TEST_CHUNK_128K),
             None,
-            (first_len + 11, 131_075),
-            &[(first_len, 131_072), (11, 3)],
-            &streams,
+            &[(&zlib_stream(&first), 131_072), (&second, 3)],
         );
         expect_decode_failed(decompress_zlib(&framed, 131_075, "test.uasset"), "chunk 1:");
     }
