@@ -90,9 +90,10 @@ The load-bearing library. All format knowledge, parsing logic, and data models l
   compressed block's output to a caller's buffer, making every output
   reservation through the caller. LZ4, Zstd and Gzip decode through it;
   zlib keeps its own streaming decoder in `container/pak`.
-- `fallible_read.rs` — crate-private `read_to_end_within`: `read_to_end`
-  for buffers sized by untrusted input, whose every growth is a fallible
-  exact reservation, doubling up to a caller's ceiling.
+- `fallible_read.rs` — crate-private `read_to_end_within` and its growth
+  step `grow_within`: `read_to_end` for buffers sized by untrusted input,
+  whose every growth is a fallible exact reservation, doubling up to a
+  caller's ceiling.
 - `hex.rs` — crate-private `parse_hex_bytes`, `strip_0x_prefix`, `decode_pair`
   and `to_hex_lower`. Each caller picks its prefix rule, length and error type.
 - `build_info.rs` — `version_text`, for the CLI and the GUI: a frontend's
