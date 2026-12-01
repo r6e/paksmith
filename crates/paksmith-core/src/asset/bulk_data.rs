@@ -1794,8 +1794,9 @@ fn read_chunk_info(buf: &[u8], pos: &mut usize) -> Option<(i64, i64)> {
 /// bytes after either); a None chunk must store exactly its
 /// uncompressed size; a zlib, LZ4 or Gzip chunk claiming 0 bytes
 /// decodes when its stream decodes to nothing, where CUE4Parse fails a
-/// decode that writes no bytes; v2 Oodle surfaces
-/// `UnsupportedBulkCompression`.
+/// decode that writes no bytes; an LZ4 chunk decodes even when its block
+/// breaks LZ4's end-of-block condition 2 or 3, which CUE4Parse rejects in
+/// most cases; v2 Oodle surfaces `UnsupportedBulkCompression`.
 ///
 /// SECURITY invariants (Phase 3 audit F1 discipline):
 /// - `expected_size` (the decompressed claim) is capped at
@@ -2376,6 +2377,8 @@ thread_local! {
 mod tests {
     use super::*;
     use crate::asset::property::test_utils::make_ctx;
+    #[cfg(feature = "__test_utils")]
+    use crate::codec::LZ4_END_CONDITION_BREAKS;
     #[cfg(feature = "__test_utils")]
     use crate::testing::bench::{
         EMPTY_STORED_BLOCK, FOUR_EMPTY_DYNAMIC_BLOCKS, FOUR_EMPTY_FIXED_BLOCKS,
@@ -4911,6 +4914,19 @@ mod tests {
                 "LZ4",
                 "chunk 0: ",
             );
+        }
+    }
+
+    /// A chunk whose block breaks LZ4's end-of-block condition 2 or 3
+    /// decodes, where CUE4Parse rejects most such blocks.
+    #[cfg(feature = "__test_utils")]
+    #[test]
+    fn chunked_zlib_v2_lz4_chunk_breaking_an_end_condition_decodes() {
+        for (block, expected) in LZ4_END_CONDITION_BREAKS {
+            let claim = i64::try_from(expected.len()).unwrap();
+            let framed = single_v2_chunk(ChunkFormat::Lz4, block, claim);
+            let out = decompress_zlib(&framed, claim, "test.uasset").expect("decodes");
+            assert_eq!(out, expected);
         }
     }
 

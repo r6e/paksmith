@@ -54,13 +54,34 @@ sequence := token(1) [lit-len-ext...] literals [match-offset(2 LE) [match-len-ex
 - **literals** — copied verbatim to the output.
 - **match offset** — u16 little-endian back-reference into the
   already-produced output window (offset 0 is invalid).
-- The final sequence ends after its literals (no match part).
+- The final sequence ends after its literals (no match part); see
+  [End-of-block conditions](#end-of-block-conditions).
 
 There is **no length header and no checksum** in the block; a
 corrupted literal byte decodes "successfully" into wrong output.
 Integrity for pak entries therefore rests entirely on the entry's
 SHA1 (computed over the on-disk *compressed* block bytes — see
 `verify_entry`).
+
+### End-of-block conditions
+
+The block format fixes how a block ends:[^3]
+
+1. The last sequence holds only literals, and the block ends right
+   after them, with no match offset. The low nibble of its token is
+   unused; decoders ignore it.
+2. The last 5 bytes of output are literals, so the last sequence holds
+   at least 5 literals. A block that decodes to fewer than 5 bytes is
+   one literals-only sequence, and an empty block can be written as
+   the single byte `0x00`.
+3. The last match starts at least 12 bytes before the end of the
+   block. That match belongs to the penultimate sequence, so its
+   length plus the last sequence's literal count is at least 12.
+
+A decoder may reject a block that breaks these conditions. lz4_flex
+0.12.2, the version paksmith's `Cargo.lock` resolves for repak, meets
+them: it searches for no match past 12 bytes before the end of its
+input and ends every match at least 6 bytes before it.[^4]
 
 ### Per-block decompressed size derivation
 
@@ -123,15 +144,21 @@ both directions — under-production at the post-decode exact-size
 check (`NonFinalBlockSizeMismatch`), over-production earlier,
 inside the decoder (`OutputTooSmall` against the
 `min(remaining, block_size)` buffer → `Lz4DecodeError`; pinned by
-`read_lz4_entry_over_producing_non_final_block_rejected`). One
-further strict-direction mechanism
-difference: trailing junk after a valid stream WITHIN one block is
-ignored by zlib (the decoder stops at stream end) but rejected by
-LZ4 (`decompress_into` parses the whole input) — fail-closed, so
-not a compatibility risk. Whether real UE 4.26+ encoded-entry archives
-emit a truncated single-block `compression_block_size` (and would
-thus need the references' normalization on the encoded-parse path)
-is unconfirmed and tracked in issue #685.
+`read_lz4_entry_over_producing_non_final_block_rejected`). Bytes
+after a block's final literals, inside its recorded compressed
+extent, are a further strict-direction difference from zlib, whose
+decoder stops at its stream's end and leaves them unread. A raw LZ4
+block has no end marker: lz4_flex reads such bytes as the final
+sequence's match offset and length, and then as further sequences.
+paksmith's output buffer is never larger than the block's expected
+output, and against it that decode fails: the input runs out, the
+offset is zero, or a match runs past the buffer. With a larger buffer
+lz4_flex can instead decode the bytes into extra output. Pinned by
+`read_lz4_entry_trailing_bytes_after_block_rejected`. Whether real
+UE 4.26+ encoded-entry archives emit a truncated single-block
+`compression_block_size` (and would thus need the references'
+normalization on the encoded-parse path) is unconfirmed and tracked
+in issue #685.
 
 ## Variants
 
@@ -229,7 +256,9 @@ v3-v9, or v10+ non-encoded) decodes (matching repak) where
 CUE4Parse's legacy reader rejects it. (3) An inline multi-block
 record whose FINAL block carries the excess decodes
 (lenient, consistent with paksmith's own zlib path) where both
-references reject it.
+references reject it. Separately, paksmith does not enforce
+end-of-block conditions 2 and 3 (see
+[End-of-block handling](#end-of-block-handling)).
 
 `stream_block_codec_to` in `crates/paksmith-core/src/container/pak/mod.rs`,
 through `decode_block` in `crates/paksmith-core/src/codec/mod.rs`
@@ -269,7 +298,42 @@ through `decode_block` in `crates/paksmith-core/src/codec/mod.rs`
 - Encrypted LZ4 entries are decrypted, then decoded through the same
   streamer; see `crypto/aes-pak.md`.
 
+### End-of-block handling
+
+lz4_flex's decoder enforces end-of-block condition 1 only. It
+finishes after a sequence's literals once its input is used up, so a
+block that ends on a match fails, and it never decodes a match length
+from the final token, whose low nibble therefore never changes the
+result. Conditions 2 and 3 appear only in its encoder.[^4] paksmith
+adds no check of its own, so it accepts a block that breaks
+condition 2 or 3 when the block decodes to its expected size. Pinned
+by `lz4_blocks_breaking_end_conditions_2_and_3_decode`.
+
+CUE4Parse's pak and bulk-data readers decode through
+K4os.Compression.LZ4 1.3.8 into a buffer of exactly the declared
+output size. Against such a buffer, K4os and liblz4's
+`LZ4_decompress_safe` behave as follows:[^5]
+
+- **Condition 1, and bytes after the final literals**: both reject,
+  as paksmith does.
+- **Condition 3**: both reject.
+- **Condition 2**: both reject a violation on their generic match
+  path, and accept one when the sequence before the last takes their
+  two-stage shortcut, which copies the match without an end check.
+  The shortcut applies when the literal and match nibbles are under
+  15, the offset is at least 8, and enough input and output remain.
+- **One-byte blocks `0x00`-`0x0F`** decode to nothing. paksmith
+  accepts them where no output is expected. Given a zero-byte buffer,
+  liblz4 accepts only `0x00`, and CUE4Parse fails every decode that
+  produces nothing, `0x00` included.
+- **Offset 0**: paksmith rejects it (`0 is not a valid match offset`).
+  liblz4 fills the match with zero bytes, and K4os has no offset-0
+  check.
+
 ## References
 
-[^1]: Decode-side oracle: `FabianFG/CUE4Parse/CUE4Parse/Compression/Compression.cs@c7e78422ec4858036c9bba5d9d3c55eb197f93c9` (routes `CompressionMethod.LZ4` to the K4os raw-block `LZ4Codec.Decode`). Write-side oracle: `trumank/repak/repak/src/data.rs@e215472c51db69328b1ce77be2db24d24c1d646b` (`lz4_flex::block::compress`) and `trumank/repak/repak/src/entry.rs@e215472c51db69328b1ce77be2db24d24c1d646b` (`lz4_flex::block::decompress_into` with `chunks_mut(chunk_size)`, where `chunk_size` is the entry's `uncompressed` size for single-block entries and `compression_block_size` otherwise — see "Per-block decompressed size derivation" for how that maps onto the formula this doc specifies). Block-format specification: the LZ4 project's `lz4_Block_format.md` (`lz4/lz4` on GitHub).
+[^1]: Decode-side oracle: `FabianFG/CUE4Parse/CUE4Parse/Compression/Compression.cs@c7e78422ec4858036c9bba5d9d3c55eb197f93c9` (routes `CompressionMethod.LZ4` to the K4os raw-block `LZ4Codec.Decode`). Write-side oracle: `trumank/repak/repak/src/data.rs@e215472c51db69328b1ce77be2db24d24c1d646b` (`lz4_flex::block::compress`) and `trumank/repak/repak/src/entry.rs@e215472c51db69328b1ce77be2db24d24c1d646b` (`lz4_flex::block::decompress_into` with `chunks_mut(chunk_size)`, where `chunk_size` is the entry's `uncompressed` size for single-block entries and `compression_block_size` otherwise — see "Per-block decompressed size derivation" for how that maps onto the formula this doc specifies). Block-format specification: see [^3].
 [^2]: `FabianFG/CUE4Parse/CUE4Parse/UE4/Pak/PakFileReader.cs@c7e78422ec4858036c9bba5d9d3c55eb197f93c9` — `Mount` (L251-L269) sends a v10+ index to `ReadIndexUpdated` (game-specific readers aside), a frozen one to `ReadFrozenIndex` and any other to `ReadIndexLegacy`. L326 (`ReadIndexLegacy`) and L398 (a v10+ index's non-encoded records) build entries with the `FPakEntry(PakFileReader, string, FArchive)` constructor, and L570 (`ReadFrozenIndex`) with `FPakEntry(PakFileReader, FMemoryImageArchive)`. At the same revision, `CUE4Parse/UE4/Pak/Objects/FPakEntry.cs` L39 and L272 declare those two constructors, which read `CompressionBlockSize` as stored (L119 and L280), and L228-L230 set an encoded single-block entry's `CompressionBlockSize` to its `UncompressedSize`.
+[^3]: LZ4 Block Format, `lz4/lz4/doc/lz4_Block_format.md@ebb370ca83af193212df4dcbadcc5d87bc0de2f0` (v1.10.0): L110-L129 (end-of-block conditions), L131-L132 ("a conformant decoder is allowed to reject the block as incorrect") and L216-L223 (offset 0 is invalid). The unused low nibble of the final token is stated in the same file at `aa4647fad575d01a874aaaadcdbe8e6a40e072f5` (v1.11.1), L119-L120.
+[^4]: `pseitz/lz4_flex@1bffdcbbf906a234b913937cb2f57c0245915038` (lz4_flex 0.14.0), `src/block/decompress_safe.rs`: L124-L126 (token read), L206-L210 (the one successful exit, reached before the offset is read or a match length is decoded) and L63-L64 (offset 0). `src/block/mod.rs` L47-L56 defines `MFLIMIT`, `LAST_LITERALS` and `END_OFFSET`, which `src/block/decompress_safe.rs` never reads. `pseitz/lz4_flex@ac05d183abd7524e98bffdea2e43825640e069e0` (lz4_flex 0.12.2, which paksmith's `Cargo.lock` resolves for repak `e215472c51db69328b1ce77be2db24d24c1d646b`): `src/block/compress.rs` L349 and L380-L384 (no match search past `len - MFLIMIT`), and L107-L109 and L156-L157 (matches stop `END_OFFSET` = 6 bytes before the end).
+[^5]: K4os: `MiloszKrajewski/K4os.Compression.LZ4@f5a25b7d72e2e41550fe20662597169ff11c3b60` (tag 1.3.8), `src/K4os.Compression.LZ4/Engine/x64/LL64.dec.cs` L191-L219 (two-stage shortcut), L246-L249 and L291 (final-run gate and exact-input check), L427-L433 (last-5-bytes check, generic match path only) and L338-L339 (its only offset check: a match that starts before the buffer). CUE4Parse: `FabianFG/CUE4Parse/CUE4Parse/Compression/Compression.cs@c7e78422ec4858036c9bba5d9d3c55eb197f93c9` L26-L27, L70, L80-L81 and L109-L111; `CUE4Parse/UE4/Pak/PakFileReader.cs` at the same commit, L153-L154 (each block's buffer is `Math.Min(compressionBlockSize, UncompressedSize - blockIndex * compressionBlockSize)` bytes); `CUE4Parse/UE4/Readers/FArchive.cs` L681 (each bulk chunk is decoded into its own `UncompressedSize` bytes); `Directory.Packages.props` pins `K4os.Compression.LZ4.Streams` 1.3.8 (L13), whose 1.3.8 package depends on `K4os.Compression.LZ4` 1.3.8. liblz4: `lz4/lz4/lib/lz4.c@ebb370ca83af193212df4dcbadcc5d87bc0de2f0` L2051-L2052 and L2230-L2256 (shortcut), L2064-L2068 (zero-byte buffer), L2279 and L2312 (final-run gate and exact-input check), L2406-L2414 (offset 0 filled with zero bytes) and L2421-L2423 (last-5-bytes check). K4os was read and modeled, not run. liblz4 1.10.0 was read; liblz4 1.11.1 (`aa4647fad575d01a874aaaadcdbe8e6a40e072f5`) was probed through its C API and agrees on these shapes.

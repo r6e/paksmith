@@ -11,6 +11,11 @@
 //! whose streams each hold one fixed-Huffman block, ending in a corrupt
 //! chunk; the same flood with stored blocks; and one chunk of empty
 //! fixed-Huffman blocks, or of empty dynamic-Huffman blocks.
+//!
+//! Two 8 MiB v2 records of 128 KiB LZ4 chunks time the LZ4 chunk decode:
+//! one of about a million short sequences, most of them two literals and a
+//! six-byte match, and one of noise in which lz4_flex finds no match, each
+//! chunk one literal run.
 
 #![allow(unused_results, missing_docs)]
 
@@ -19,28 +24,33 @@ use std::hint::black_box;
 use criterion::{Criterion, SamplingMode, Throughput, criterion_group, criterion_main};
 use paksmith_bench::{PADDED_BLOCKS, PADDING_GROUPS};
 use paksmith_core::testing::bench::{
-    FOUR_EMPTY_DYNAMIC_BLOCKS, FOUR_EMPTY_FIXED_BLOCKS, zlib_compress_framed, zlib_decompress,
-    zlib_framing, zlib_padded_stream, zlib_stream,
+    FOUR_EMPTY_DYNAMIC_BLOCKS, FOUR_EMPTY_FIXED_BLOCKS, compress_framed_with, lz4_block,
+    zlib_compress_framed, zlib_decompress, zlib_framing, zlib_padded_stream, zlib_stream,
 };
 
 const UNCOMPRESSED: usize = 8 * 1024 * 1024;
+
+/// The next state of a deterministic xorshift32 noise source.
+fn xorshift(s: &mut u32) -> u32 {
+    *s ^= *s << 13;
+    *s ^= *s >> 17;
+    *s ^= *s << 5;
+    *s
+}
+
+/// `len` noise bytes, each masked to `mask`.
+fn noise(len: usize, mask: u8) -> Vec<u8> {
+    let mut s: u32 = 0x1234_5678;
+    (0..len)
+        .map(|_| xorshift(&mut s).to_le_bytes()[0] & mask)
+        .collect()
+}
 
 fn make_payload() -> (Vec<u8>, i64) {
     // Semi-compressible: deterministic xorshift noise masked to 6 bits, so the
     // stream is neither trivially compressible nor incompressible — representative
     // of a cooked-texture mip.
-    let mut data = vec![0u8; UNCOMPRESSED];
-    let mut s: u32 = 0x1234_5678;
-    for b in &mut data {
-        s ^= s << 13;
-        s ^= s >> 17;
-        s ^= s << 5;
-        #[allow(clippy::cast_possible_truncation)]
-        {
-            *b = (s & 0x3F) as u8;
-        }
-    }
-    let compressed = zlib_compress_framed(&data);
+    let compressed = zlib_compress_framed(&noise(UNCOMPRESSED, 0x3F));
     (compressed, i64::try_from(UNCOMPRESSED).expect("fits i64"))
 }
 
@@ -61,6 +71,90 @@ fn bulk_decompress_zlib_8mib(c: &mut Criterion) {
 
 const CHUNK_128K: i64 = 131_072;
 const FLOOD_CHUNKS: usize = 16_384;
+
+/// `ARCHIVE_V2_HEADER_TAG`, whose record carries a compression-format byte.
+const V2_TAG: i64 = 0x2222_2222_9E2A_83C1;
+/// The v2 compression-format byte for LZ4.
+const FORMAT_LZ4: u8 = 5;
+/// A v2 record's tag record, format byte and summary record.
+const V2_HEADER_BYTES: usize = 16 + 1 + 16;
+/// One chunk-table row.
+const TABLE_ROW_BYTES: usize = 16;
+
+/// `payload` in a v2 record of 128 KiB LZ4 chunks.
+fn lz4_framed(payload: &[u8]) -> Vec<u8> {
+    let chunk = usize::try_from(CHUNK_128K).expect("fits usize");
+    compress_framed_with(
+        payload,
+        chunk,
+        (V2_TAG, CHUNK_128K),
+        Some(FORMAT_LZ4),
+        lz4_block,
+    )
+}
+
+/// The size of [`lz4_framed`]'s record over `payload` when each chunk is
+/// one literal run: a token, the 255-continued bytes extending its literal
+/// count past 15, and the literals.
+fn literal_run_framed_len(payload: &[u8]) -> usize {
+    let chunk = usize::try_from(CHUNK_128K).expect("fits usize");
+    let chunks: usize = payload
+        .chunks(chunk)
+        .map(|c| TABLE_ROW_BYTES + 1 + (c.len() - 15) / 255 + 1 + c.len())
+        .sum();
+    V2_HEADER_BYTES + chunks
+}
+
+/// Times decoding `payload`'s v2 LZ4 record, whose size `framed_size`
+/// checks, reporting throughput over the decompressed bytes.
+fn lz4_group(c: &mut Criterion, name: &str, payload: &[u8], framed_size: impl Fn(usize) -> bool) {
+    let framed = lz4_framed(payload);
+    assert!(framed_size(framed.len()), "{name}: {} bytes", framed.len());
+    let expected = i64::try_from(payload.len()).expect("fits i64");
+    let out = zlib_decompress(&framed, expected).expect("lz4 record");
+    assert_eq!(out, payload, "{name}");
+    let mut group = c.benchmark_group(name);
+    group.throughput(Throughput::Bytes(
+        u64::try_from(payload.len()).expect("fits u64"),
+    ));
+    group.bench_function("decompress", |b| {
+        b.iter(|| black_box(zlib_decompress(black_box(&framed), expected)));
+    });
+    group.finish();
+}
+
+/// Each 8 bytes are two noise bytes and then one of 16 six-byte words, so
+/// lz4_flex encodes most of them as one sequence of two literals and a
+/// match, about 5 bytes each.
+fn bulk_decompress_lz4_sequence_dense_8mib(c: &mut Criterion) {
+    let pool = noise(96, 0xFF);
+    let words: Vec<&[u8]> = pool.chunks(6).collect();
+    let mut s: u32 = 0x9E37_79B9;
+    let payload: Vec<u8> = (0..UNCOMPRESSED / 8)
+        .flat_map(|_| {
+            let [a, b, pick, _] = xorshift(&mut s).to_le_bytes();
+            [&[a, b][..], words[usize::from(pick % 16)]].concat()
+        })
+        .collect();
+    lz4_group(
+        c,
+        "bulk_decompress_lz4_sequence_dense_8mib",
+        &payload,
+        |len| (UNCOMPRESSED / 2..UNCOMPRESSED * 3 / 4).contains(&len),
+    );
+}
+
+/// Noise in which lz4_flex finds no match, so each chunk is one literal run.
+fn bulk_decompress_lz4_literal_heavy_8mib(c: &mut Criterion) {
+    let payload = noise(UNCOMPRESSED, 0xFF);
+    let one_run_each = literal_run_framed_len(&payload);
+    lz4_group(
+        c,
+        "bulk_decompress_lz4_literal_heavy_8mib",
+        &payload,
+        |len| len == one_run_each,
+    );
+}
 
 /// A framing at 128 KiB chunks over `table` and its `streams`, whose summary
 /// claims `claim` uncompressed bytes.
@@ -149,6 +243,8 @@ criterion_group!(
     bulk_decompress_zlib_chunk_flood,
     bulk_decompress_zlib_stored_chunk_flood,
     bulk_decompress_zlib_empty_fixed_blocks,
-    bulk_decompress_zlib_empty_dynamic_blocks
+    bulk_decompress_zlib_empty_dynamic_blocks,
+    bulk_decompress_lz4_sequence_dense_8mib,
+    bulk_decompress_lz4_literal_heavy_8mib
 );
 criterion_main!(benches);
