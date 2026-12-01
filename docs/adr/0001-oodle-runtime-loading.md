@@ -113,9 +113,14 @@ every crate opts in with `[lints] workspace = true`.
    to decode Oodle. libloading unloads a `Library` on drop, and its Safety
    text says termination routines may run on unload,[^6] so paksmith holds
    the library for the process's lifetime.
-7. **Call.** paksmith calls `OodleLZ_Decompress` with the 14-argument ABI
-   that repak and Oodle.NET (which CUE4Parse calls through) share,
-   declared `extern "system"` as repak declares it.[^3][^4] Arguments:
+7. **Call.** paksmith calls `OodleLZ_Decompress` with the 14 parameters
+   that repak and Oodle.NET (which CUE4Parse calls through) both declare,
+   `extern "system"` as repak declares it.[^3][^4] The two declarations
+   differ in width on 32-bit targets: repak types the decode-buffer base,
+   the callback and the callback's user data as `u64`, where Oodle.NET
+   uses pointers. The allowlist (Decision 3) includes repak's 32-bit ARM
+   Linux library, so paksmith declares those three as pointers, as
+   Oodle.NET does. Arguments:
    - fuzzSafe = 1, as both pass;
    - checkCRC = 0, as Oodle.NET and so CUE4Parse pass (repak passes 1);
    - verbosity = 0;
@@ -291,8 +296,8 @@ bulk-data, .usmap, settings and GUI PRs define their own.
 
 [^1]: `4sval/FModel@0b91b3ee7f8cb266fa022533170cc62e6a43900c`: `FModel/MainWindow.xaml.cs` L89 and L107-L112 (the `Loaded` handler awaits `InitOodle`); `FModel/ViewModels/ApplicationViewModel.cs` L286-L298 (`InitOodle`: the AVX2 gate, the `.data` path, the call to `OodleHelper.InitializeAsync`); `FModel/Settings/UserSettings.cs` L100 (`CacheDirectory`). Its CUE4Parse submodule, `FabianFG/CUE4Parse@c95dd9b587a6fb8cbf030d6b84d37cd0c7512b7d`, has an `OodleHelper.cs` that differs from the `c7e78422` copy only by a removed `using` line and an added whitespace-only line.
 [^2]: `FabianFG/CUE4Parse@c7e78422ec4858036c9bba5d9d3c55eb197f93c9`: `CUE4Parse/Compression/OodleHelper.cs` L27-L29 (the pinned release and its x64 zips), L41-L55 (the CUE4Parse-Natives branch, then download and load), L103-L136 (download only when no file exists, with no hash check); `CUE4Parse/Compression/Compression.cs` L24-L25 and L47-L54 (OodleSharp by default, replaced through `UseNativeOodle`), L109-L112 (the exact-length check); `Directory.Packages.props` L17-L18 (OodleSharp 0.0.1, Oodle.NET 2.2.0).
-[^3]: `NotOfficer/Oodle.NET@6a6b78bc3c145eddd6a3ae139fd95d6678049e12`: `src/Oodle.NET/Oodle.Decompress.cs` L14 (the 14-parameter function pointer) and L17-L26 (the arguments the span overload passes); `src/Oodle.NET/Enums.cs` L24 (fuzzSafe `Yes` = 1), L7 (verbosity `None` = 0), L28-L36 (checkCRC `No` = 0) and L46-L48 (threadPhase `Unthreaded` = 3).
-[^4]: `trumank/repak@355b5f62f51959c7cc6dd5a51708646ef483065d`: `oodle_loader/src/lib.rs` L75-L91 (`OodleLZ_Decompress` as an `unsafe extern "system" fn` of 14 parameters), L97, L215 and L218 (`OodleCore_Plugins_SetPrintf`: its type, its lookup and the call with null), L100 (version 2.9.10), L101 and L144-L149 (the download URL), L109-L142 (the five per-platform file names and SHA-256 digests), L188-L197 (download, hash check, unchecked existing file), L253-L272 (the arguments passed), L282-L309 (a process-global `OnceLock`, never unloaded); `repak/src/entry.rs` L427-L440 (only a result of 0 is rejected); `repak_cli/Cargo.toml` L20-L22 (`oodle` on by default).
+[^3]: `NotOfficer/Oodle.NET@6a6b78bc3c145eddd6a3ae139fd95d6678049e12`: `src/Oodle.NET/Oodle.Decompress.cs` L14 (the 14-parameter function pointer, with `void*` for the decode-buffer base, the callback and its user data) and L17-L26 (the arguments the span overload passes); `src/Oodle.NET/Enums.cs` L24 (fuzzSafe `Yes` = 1), L7 (verbosity `None` = 0), L28-L36 (checkCRC `No` = 0) and L46-L48 (threadPhase `Unthreaded` = 3).
+[^4]: `trumank/repak@355b5f62f51959c7cc6dd5a51708646ef483065d`: `oodle_loader/src/lib.rs` L75-L91 (`OodleLZ_Decompress` as an `unsafe extern "system" fn` of 14 parameters, with `u64` for the decode-buffer base, the callback and its user data), L97, L215 and L218 (`OodleCore_Plugins_SetPrintf`: its type, its lookup and the call with null), L100 (version 2.9.10), L101 and L144-L149 (the download URL), L109-L142 (the five per-platform file names and SHA-256 digests), L188-L197 (download, hash check, unchecked existing file), L253-L272 (the arguments passed), L282-L309 (a process-global `OnceLock`, never unloaded); `repak/src/entry.rs` L427-L440 (only a result of 0 is rejected); `repak_cli/Cargo.toml` L20-L22 (`oodle` on by default).
 [^5]: `WorkingRobot/OodleUE@5e38cb6c99c588b51cde0cae4a6420d6bc865605`: `README.md` L21 (distributable binaries only up to 2.9.10), L35-L38 (EULA notice), L40 (may be taken down); `.github/workflows/build.yml` L83-L114 (the build matrix, with no macOS runner). Release `2026-06-04-1357` (GitHub release API, queried 2026-12-01): 14 zips, none for macOS, each listed with a SHA-256 digest.
 [^6]: libloading 0.8.9 as published on crates.io (its archive's SHA-256 matches paksmith's `Cargo.lock`; tag 0.8.9 is `nagisa/rust_libloading@f4ec9e702de2d0778bccff8525dc44e4cacac2d1`), line numbers from the published crate: `src/safe.rs` L27-L36 (Safety: initialisers run on load, termination routines may run on unload); `src/os/unix/mod.rs` L113-L136 (`Library::new`, `RTLD_LAZY | RTLD_LOCAL`), L163-L208 (`Library::open`), L342-L378 (drop calls `dlclose`); `src/os/windows/mod.rs` L144-L187 (`load_with_flags`), L301-L333 (drop calls `FreeLibrary`), L537-L554 (`LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR`, `LOAD_LIBRARY_SEARCH_SYSTEM32`).
 [^7]: `rust-lang/rust@ded5c06cf21d2b93bffd5d884aa6e96934ee4234` (1.92.0, the MSRV): `library/std/src/sys/fs/unix.rs` L2305-L2364 (Apple `copy`: `fclonefileat`, falling back to `fcopyfile` with `COPYFILE_ALL` when the destination is a regular file).
