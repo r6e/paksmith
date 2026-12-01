@@ -16,9 +16,10 @@ Alternatives considered.
 
 An ADR's status is Proposed, Accepted, Rejected, Superseded by NNNN or
 Partly superseded by NNNN. An accepted ADR may be amended in place, with
-a dated note, to record a decision it deferred or the answer to one of
-its open questions. Changing a decision it states needs a new ADR, which
-names the decisions it replaces.
+a dated note beside the decision or open question it settles, to record
+a decision it deferred or the answer to one of its open questions.
+Changing a decision it states needs a new ADR, which names the decisions
+it replaces.
 
 | ADR | Title | Status |
 |-----|-------|--------|

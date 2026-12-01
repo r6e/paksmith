@@ -63,7 +63,8 @@ every crate opts in with `[lints] workspace = true`.
    `paksmith-core` depends on it, and the CLI and GUI still depend only on
    core. Only its `ffi` module and its `[[example]]` test stub allow
    `unsafe_code`. It uses libloading 0.8.9, the one version `Cargo.lock`
-   resolves today, which only the GUI's dependencies pull in now.
+   resolves today, which only the GUI's dependencies pull in now. It is a
+   default member and shares the workspace version.
 3. **Trust.** A library loads only if its SHA-256 is on the built-in
    allowlist or the user pinned it; either suffices, and a pin never
    narrows the allowlist. The allowlist is
@@ -147,7 +148,8 @@ every crate opts in with `[lints] workspace = true`.
 9. **Settings.** Settings live in `<config_dir>/paksmith/oodle.toml`,
    written through `StagedReplace` with mode 0600. For the library path, a
    flag overrides the environment, which overrides the file; how pins from
-   several layers combine is decided with the settings PR.
+   several layers combine, and which pin applies to which library path,
+   are decided with the settings PR.
 10. **Output cap.** `MAX_OODLE_BLOCK_OUTPUT_BYTES` bounds each block's
     output and is checked before any reservation. Its value is derived
     from evidence (the largest `compression_block_size` across community
@@ -267,9 +269,10 @@ statements need checking, by the change that can make them false:
 | The macOS 2.9.10 dylib's architectures. repak pins one digest for every Mac; paksmith releases only `aarch64-apple-darwin`, and all code in a process shares an architecture,[^11] so it loads the dylib only if the dylib has an arm64 slice. | Inspect the file before macOS support is documented. |
 | Whether dlopen of a quarantined dylib is blocked for an ad-hoc-signed app without the hardened runtime. No Apple document found says. | A manual load on macOS before the quarantine hint ships. |
 | Windows on ARM64 with the x64 DLL. repak's Windows entry has no architecture condition, and CUE4Parse fetches x64 zips only. | Test on ARM64 hardware before any claim of support. |
-| The DLL's own dependencies under the search flags: whether the flags govern loads the DLL makes from its initialisation, and whether API sets, SxS manifests and Known DLLs still apply. | Load an allowlisted DLL on Windows; the test stub is not that DLL. |
+| The DLL's own dependencies under the search flags: whether the flags govern loads the DLL makes from its initialisation or after the load returns, and whether API sets, SxS manifests and Known DLLs still apply. | Load an allowlisted DLL on Windows; the test stub is not that DLL. |
 | Whether the Windows handle held without write or delete sharing blocks the load itself. | The test stub's run on Windows CI. |
 | Who can write `<config_dir>/paksmith/oodle/`: on Windows, where Decision 4's flags make it the first directory searched for the DLL's dependencies,[^8] and on any OS when the directory already exists or `PAKSMITH_CONFIG_DIR` puts it under a parent another account controls. | Decided with the private-copy PR. |
+| Who can write `<config_dir>/paksmith/oodle.toml`, which holds the library path and the pins, when it already exists or `PAKSMITH_CONFIG_DIR` puts it under a parent another account controls. | Decided with the settings PR. |
 | rawLen semantics: short returns, writes past rawLen, and how much slack is needed. | paksmith's handling is pinned against the test stub; the library's own behaviour needs a local run against a real one. |
 | What fuzzSafe = 1 guarantees on a crafted stream. | No source available here settles it; the threat model assumes nothing from it. |
 | Whether concurrent calls with null decoder memory are safe. paksmith's CLI extract decodes entries on rayon workers. | Settle before Oodle decoding ships; the no-lock decision depends on it. |
@@ -287,7 +290,7 @@ bulk-data, .usmap, settings and GUI PRs define their own.
 | Path policy | `relative_path_is_refused`, `bare_name_is_refused`, `interior_nul_is_refused`, `directory_is_refused`, `missing_file_is_typed_io`, `absolute_regular_file_is_accepted`, `relative_config_base_is_refused_for_the_copy` |
 | Trust | `unlisted_file_without_pin_is_unrecognized_and_names_its_digest`, `wrong_pin_is_mismatch`, `user_pinned_file_is_accepted`, `allowlisted_digest_is_accepted`, `allowlist_contains_exactly_the_cited_digests`, `allowlisted_file_with_a_different_pin_is_accepted` |
 | Private copy | `copy_bytes_hash_to_the_pin`, `copy_dir_is_0700` (Unix), `tampered_copy_is_refused`, `existing_copy_with_wrong_bytes_is_replaced_or_refused`; the `cfg(unix)` and `cfg(windows)` arms flip-checked on CI |
-| FFI | `call_passes_fuzz_safe_and_unthreaded_phase` (asserts every argument), `zero_short_and_long_returns_are_distinct_errors`, `canary_overwrite_is_detected`, `unverified_file_is_never_opened`, `non_library_file_is_load_failed_without_panic` |
+| FFI | `call_passes_fuzz_safe_and_unthreaded_phase` (asserts every argument), `zero_short_and_long_returns_are_distinct_errors`, `canary_overwrite_is_detected`, `unverified_file_is_never_loaded`, `load_flags_match_decision_4`, `non_library_file_is_load_failed_without_panic` |
 | Test stub, on three OSes | `stub_round_trips_an_xor_block_byte_exact`, `short_marker_is_size_mismatch`, `zero_marker_is_decode_failed`, `slack_write_is_canary_overwritten`, `no_symbol_variant_is_symbol_missing`, `tampered_stub_copy_is_refused_before_load`; removing the stub's export must turn the round trip red |
 | Availability | `oodle_entry_without_codecs_is_decoder_unavailable_and_uncharged`, `relative_oodle_source_surfaces_invalid_path_on_read`, `open_with_codecs_reports_them_applied`, a Display pin |
 | Pak decode | `read_v8b_oodle_entry_decodes_through_the_fake`, `read_v5_numeric_oodle_entry_decodes`, `read_v4_oodle_entry_is_unsupported_version`, `oodle_budget_over_cap_is_refused_before_reserving`, `fake_short_return_is_block_decode_failed_naming_its_block`, a stub-backed read in `paksmith-core-tests` |
