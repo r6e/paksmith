@@ -269,8 +269,19 @@ fn zstd_v1_frames(mut stream: &[u8]) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Blocks that break LZ4's end-of-block condition 2 (a 12-byte match,
+/// then 4 literals) and condition 3 (a 4-byte match, then 7 literals),
+/// each with its output.
+#[cfg(test)]
+pub(crate) const LZ4_END_CONDITION_BREAKS: [(&[u8], &[u8]); 2] = [
+    (b"\x88abcdefgh\x08\x00\x40WXYZ", b"abcdefghabcdefghabcdWXYZ"),
+    (b"\x80abcdefgh\x08\x00\x70TUVWXYZ", b"abcdefghabcdTUVWXYZ"),
+];
+
 #[cfg(test)]
 mod tests {
+    use lz4_flex::block::DecompressError;
+
     use super::*;
 
     /// Output already in `out` when a block is decoded onto it.
@@ -304,7 +315,6 @@ mod tests {
     }
 
     /// The message a failed decode carries.
-    #[cfg(feature = "__test_utils")]
     fn decode_message(decoded: &Result<(), CodecError>) -> Option<&str> {
         match decoded {
             Err(CodecError::Decode(message)) => Some(message),
@@ -312,15 +322,36 @@ mod tests {
         }
     }
 
+    /// Assert that `src` decodes to `expected` within a budget of exactly
+    /// `expected`'s length and within `u64::MAX`.
+    #[track_caller]
+    fn assert_lz4_decodes_to(src: &[u8], expected: &[u8]) {
+        for budget in [expected.len() as u64, u64::MAX] {
+            let (decoded, out, _) = decode_lz4(src, budget);
+            assert!(decoded.is_ok(), "budget {budget}: {decoded:?}");
+            assert_eq!(out, [EARLIER, expected].concat(), "budget {budget}");
+        }
+    }
+
+    /// Assert that `src` fails with exactly `message` within a budget of
+    /// `len` and within `u64::MAX`, and leaves the output as it was.
+    #[track_caller]
+    fn assert_lz4_fails_with(src: &[u8], len: u64, message: &str) {
+        for budget in [len, u64::MAX] {
+            let (decoded, out, _) = decode_lz4(src, budget);
+            assert_eq!(
+                decode_message(&decoded),
+                Some(message),
+                "budget {budget}: {decoded:?}"
+            );
+            assert_eq!(out, EARLIER, "budget {budget}");
+        }
+    }
+
     #[test]
     fn lz4_decode_block_known_answer() {
         let plaintext = plaintext();
-        let src = lz4_flex::block::compress(&plaintext);
-        for budget in [plaintext.len() as u64, u64::MAX] {
-            let (decoded, out, _) = decode_lz4(&src, budget);
-            assert!(decoded.is_ok(), "budget {budget}: {decoded:?}");
-            assert_eq!(out, [EARLIER, &plaintext].concat(), "budget {budget}");
-        }
+        assert_lz4_decodes_to(&lz4_flex::block::compress(&plaintext), &plaintext);
     }
 
     #[test]
@@ -354,6 +385,78 @@ mod tests {
         let (decoded, out, _) = decode_lz4(&src, plaintext.len() as u64 - 1);
         assert!(matches!(decoded, Err(CodecError::Decode(_))), "{decoded:?}");
         assert_eq!(out, EARLIER);
+    }
+
+    /// Pins today's acceptance of `LZ4_END_CONDITION_BREAKS`, so a decoder
+    /// change that starts rejecting them is noticed.
+    #[test]
+    fn lz4_blocks_breaking_end_conditions_2_and_3_decode() {
+        for (src, expected) in LZ4_END_CONDITION_BREAKS {
+            assert_lz4_decodes_to(src, expected);
+        }
+    }
+
+    /// A block of one literals-only sequence decodes, whatever its token's
+    /// unused low nibble.
+    #[test]
+    fn lz4_literal_only_blocks_decode() {
+        for (src, expected) in [
+            (&b"\x00"[..], &b""[..]),
+            (b"\x0F", b""),
+            (b"\x5FHELLO", b"HELLO"),
+            (b"\x30abc", b"abc"),
+        ] {
+            assert_lz4_decodes_to(src, expected);
+        }
+    }
+
+    /// A block that ends on a match, with room for it, fails reading the
+    /// next token.
+    #[test]
+    fn lz4_block_ending_on_a_match_fails() {
+        assert_lz4_fails_with(
+            b"\xF0\x05ABCDEFGHIJKLMNOPQRST\x01\x00",
+            24,
+            &DecompressError::ExpectedAnotherByte.to_string(),
+        );
+    }
+
+    /// A match offset of 0 fails.
+    #[test]
+    fn lz4_offset_zero_fails() {
+        assert_lz4_fails_with(
+            b"\x04\x00\x00\x50hello",
+            13,
+            &DecompressError::OffsetZero.to_string(),
+        );
+    }
+
+    /// Bytes after a block's last literals fail within a budget of exactly
+    /// the block's output.
+    #[test]
+    fn lz4_bytes_after_a_block_fail_within_its_exact_budget() {
+        let plaintext = plaintext();
+        let block = lz4_flex::block::compress(&plaintext);
+        for after in [&[0x00][..], &[0x01, 0x00], &[0x01, 0x00, 0x00], &block] {
+            let src = [&block, after].concat();
+            let (decoded, out, _) = decode_lz4(&src, plaintext.len() as u64);
+            assert!(
+                matches!(decoded, Err(CodecError::Decode(_))),
+                "{after:02X?}: {decoded:?}"
+            );
+            assert_eq!(out, EARLIER);
+        }
+    }
+
+    /// Bytes after a block's last literals can decode as extra output within
+    /// a larger budget: here a 4-byte match at offset 1, then an empty last
+    /// sequence.
+    #[test]
+    fn lz4_bytes_after_a_block_decode_within_a_larger_budget() {
+        assert_lz4_decodes_to(
+            b"\xF0\x050123456789ABCDEFGHIJ\x01\x00\x00",
+            b"0123456789ABCDEFGHIJJJJJ",
+        );
     }
 
     /// A well-formed LZ4 block: a 64 KiB output derived from ~300

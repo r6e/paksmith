@@ -2377,6 +2377,8 @@ mod tests {
     use super::*;
     use crate::asset::property::test_utils::make_ctx;
     #[cfg(feature = "__test_utils")]
+    use crate::codec::LZ4_END_CONDITION_BREAKS;
+    #[cfg(feature = "__test_utils")]
     use crate::testing::bench::{
         EMPTY_STORED_BLOCK, FOUR_EMPTY_DYNAMIC_BLOCKS, FOUR_EMPTY_FIXED_BLOCKS,
         PRESET_DICTIONARY_HEADER, compress_framed_with, gzip_stream, shared_history_probe,
@@ -4911,6 +4913,19 @@ mod tests {
                 "LZ4",
                 "chunk 0: ",
             );
+        }
+    }
+
+    /// A chunk whose block breaks LZ4's end-of-block condition 2 or 3
+    /// decodes, where CUE4Parse rejects most such blocks.
+    #[cfg(feature = "__test_utils")]
+    #[test]
+    fn chunked_zlib_v2_lz4_chunk_breaking_an_end_condition_decodes() {
+        for (block, expected) in LZ4_END_CONDITION_BREAKS {
+            let claim = i64::try_from(expected.len()).unwrap();
+            let framed = single_v2_chunk(ChunkFormat::Lz4, block, claim);
+            let out = decompress_zlib(&framed, claim, "test.uasset").expect("decodes");
+            assert_eq!(out, expected);
         }
     }
 
