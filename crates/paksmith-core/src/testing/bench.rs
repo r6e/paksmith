@@ -240,6 +240,13 @@ pub fn gzip_stream(payload: &[u8]) -> Vec<u8> {
     enc.finish().expect("in-memory gzip finish")
 }
 
+/// One raw LZ4 block over `payload`, with no size prefix: a pak
+/// compression block, or one LZ4 chunk of a v2 bulk record.
+#[must_use]
+pub fn lz4_block(payload: &[u8]) -> Vec<u8> {
+    lz4_flex::block::compress(payload)
+}
+
 /// One empty non-final stored block (BFINAL 0, BTYPE 00, LEN 0, NLEN !0),
 /// a padding group for [`zlib_padded_stream`].
 pub const EMPTY_STORED_BLOCK: [u8; 5] = [0x00, 0x00, 0x00, 0xFF, 0xFF];
@@ -646,6 +653,16 @@ mod tests {
             .read_to_end(&mut out)
             .unwrap();
         assert_eq!(out, payload);
+    }
+
+    #[test]
+    fn lz4_block_decodes_to_its_payload() {
+        let payload = b"paksmith lz4 block ".repeat(8);
+        let block = lz4_block(&payload);
+        assert_eq!(
+            lz4_flex::block::decompress(&block, payload.len()).unwrap(),
+            payload
+        );
     }
 
     #[test]
