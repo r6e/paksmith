@@ -3314,8 +3314,8 @@ fn stream_block_codec_to<R: Read + Seek>(
         // decode against its 0-byte bound (`Lz4DecodeError` or
         // `BlockDecodeFailed`), a zero-output non-final extra dies at
         // the block-size check below (0 != block_size), and while a
-        // single TRAILING zero-output block (LZ4's 1-byte `0x00` "empty
-        // last sequence" block, or an empty zstd frame) does decode Ok
+        // single TRAILING zero-output block (such as a one-byte LZ4
+        // block `0x00`-`0x0F` or an empty zstd frame) does decode Ok
         // into an empty buffer, it produces no bytes — output stays exactly
         // the declared `uncompressed_size` via
         // `check_cumulative_size`.

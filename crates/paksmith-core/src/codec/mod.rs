@@ -92,6 +92,11 @@ pub(crate) enum CodecError {
 /// to `out`. On success the bytes `out` gained are exactly the block's
 /// output; on error `out` is left as it was.
 ///
+/// Every caller passes a `budget` no larger than the block's expected
+/// output. A raw LZ4 block has no end marker, and against a larger
+/// budget lz4_flex can decode bytes after the block's final literals
+/// as extra output.
+///
 /// Each output reservation is one `try_reserve_exact`, handed to `reserve`
 /// with the bytes it requests; `reserve` must fail when the reservation
 /// did.

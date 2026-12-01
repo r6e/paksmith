@@ -303,6 +303,10 @@ deviations:
   there nor that no bytes follow it, and it decodes a further member
   when the first falls short (see
   [`gzip.md`](../compression/gzip.md#members-per-block)).
+- **LZ4 chunks**: a chunk decodes even when its block breaks LZ4's
+  end-of-block condition 2 or 3. CUE4Parse rejects every condition-3
+  break and most condition-2 breaks (see
+  [`lz4.md`](../compression/lz4.md#end-of-block-handling)).
 - **Exact totals**: the summary's uncompressed total must equal
   `ElementCount` exactly (the reference decoder tolerates `<=`),
   chunk-table sums must equal the summary, each chunk must inflate
