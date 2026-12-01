@@ -36,18 +36,14 @@ intentionally NOT documented here (see Wire layout §*Per-block
 stream layout* for the rationale). A parser implementer can
 detect Oodle-compressed V8+ entries from this doc; V3-V7 entries also
 take per-game knowledge (see Wire layout §*Detection layer*).
-Actually decoding the per-block payload requires the licensed Oodle
-SDK.
 
 **Paksmith parser status: `partial`.** Paksmith detects Oodle
 archives at parse time (the entry's `CompressionMethod` resolves to
 `CompressionMethod::Oodle`) but rejects decompression with
 `PaksmithError::Decompression { path, offset, fault: DecompressionFault::UnsupportedMethod { method: CompressionMethod::Oodle } }`.
 The codec is **not bundled** with paksmith because Oodle requires a
-RAD/Epic license. A future runtime-loaded shared-library integration
-will let consumers who have a licensed Oodle SDK installed enable
-decompression at runtime; the integration shape is sketched below
-under Variants.
+RAD/Epic license. Planned support loads a library the user supplies
+([ADR 0001](../../adr/0001-oodle-runtime-loading.md)).
 
 ## Versions
 
@@ -99,9 +95,7 @@ codec.
 Inside each Oodle-compressed block, the on-wire stream opens with a
 2-byte header whose high nibble selects the encoder family. The
 remaining low-nibble bits and the rest of the per-block payload are
-encoder-specific and documented only in the licensed Oodle SDK
-(`oodle2.h` / `OodleLZ.h` headers shipped with each Oodle Data SDK
-release).
+encoder-specific and documented only in the licensed Oodle SDK.
 
 | offset (within block) | size | name | semantics |
 |----------------------|------|------|-----------|
@@ -112,16 +106,10 @@ Paksmith does not reproduce the per-encoder byte layout because:
 
 1. Reverse-engineered byte-level documentation would distribute
    information Epic / RAD treats as proprietary.
-2. paksmith does not need it — the future integration calls into
-   the licensed shared library, which accepts a compressed buffer
-   and writes the decompressed output; no parsing of the
-   Oodle-internal layout happens on the paksmith side.
-
-A future paksmith Oodle implementation depending on byte-level
-documentation should cite CUE4Parse's `Compression/OodleHelper.cs`
-for its loader-integration code and rely on RAD's documentation for
-the format details, with no reverse-engineered content shipped in
-this repo.
+2. paksmith does not need it: the planned integration calls a
+   library the user supplies, which takes a compressed buffer and
+   writes the decompressed output; no parsing of the Oodle-internal
+   layout happens on the paksmith side.
 
 ### Worked example — V3-V7 entry dispatch (4 bytes)
 
@@ -169,29 +157,6 @@ performance budget; cooked content within one game typically picks
 one encoder for all assets. The decoder dispatches on the header
 byte; consumers don't need to know the encoder in advance.
 
-### Future runtime-loaded SDK integration
-
-When implemented, the shape paksmith expects to use:
-
-1. **No build-time dependency.** Paksmith builds and tests run
-   without the Oodle SDK; the codec is opt-in at runtime.
-2. **Runtime `dlopen`/`LoadLibrary` of `liboo2corelinux64.so` /
-   `oo2core_win64.dll` / `liboo2coremac64.dylib`.** The library
-   path is configurable via an environment variable or a future
-   `[oodle]` section in a profile config.
-3. **`OodleLZ_Decompress` is the only entry point called.** Its C
-   signature is `intptr_t OodleLZ_Decompress(const u8* in, intptr_t in_size, u8* out, intptr_t out_size, int fuzz_safe, int check_crc, int verbosity, void* dec_buf, intptr_t dec_buf_size, void* fp_callback, void* user_data, void* scratch, intptr_t scratch_size, int thread_phase)`.
-   `fuzz_safe = 1` is required (it's the option that makes Oodle
-   reject malformed streams instead of crashing).
-4. **Decompression cap layering matches zlib.** The Oodle output
-   buffer is bounded by the same per-block budget the zlib path
-   uses; Oodle's own bounds-checking serves as a second layer.
-
-This integration is **deferred work** — not yet in any phase plan.
-A natural insertion point is a Phase 3+ task that adds support for
-Oodle-compressed asset bulk-data (which is the most common
-shipping-cooked-game blocker on paksmith adoption today).
-
 ## Caps & limits
 
 ### Format-defined limits (wire-imposed)
@@ -210,19 +175,19 @@ length beyond what the pak-block-framing layer publishes (see
 
 ### Implementation hardening (recommended for any parser)
 
-When SDK integration lands, an Oodle decompressor MUST:
+An Oodle decompressor MUST:
 
 - **Inherit the pak entry-level cap** (`MAX_UNCOMPRESSED_ENTRY_BYTES = 8 GiB`)
   on the final decompressed output.
 - **Inherit per-block budgets** from the pak-block framing layer
   (see [`pak-block-framing.md`](pak-block-framing.md)).
-- **Pass `fuzz_safe = 1` to `OodleLZ_Decompress`** so the Oodle
-  library itself rejects malformed streams rather than crashing.
-- **Pass an explicit `out_size` bound** to `OodleLZ_Decompress`;
-  the library enforces this as a defense-in-depth layer on top of
-  the pak-block cap.
+- **Pass `fuzzSafe = 1` to `OodleLZ_Decompress`**, as repak[^5] and
+  Oodle.NET[^6] (which CUE4Parse calls through) do.
+- **Pass the block's expected size as `rawLen`** to
+  `OodleLZ_Decompress`, and treat a result other than `rawLen` as an
+  error (see [ADR 0001](../../adr/0001-oodle-runtime-loading.md)).
 
-Independent of the SDK, a pak parser MUST NOT read a V8+ entry as Oodle
+Whether or not it decodes Oodle, a pak parser MUST NOT read a V8+ entry as Oodle
 unless its compression index resolves to a slot named `"Oodle"`. It
 MUST report a nonzero V8+ index that reaches no codec as an error, not
 as uncompressed bytes, and the same for a nonzero V3-V7 value it cannot
@@ -243,8 +208,8 @@ See `docs/security/allocation-caps.md` for the broader policy.
   licensed Oodle SDK; the V3-V7 one identifies Oodle only with
   per-game knowledge. A
   decompression-end fixture would require either a licensed Oodle
-  SDK in the test environment or a Kraken/Mermaid/etc. encoder; both
-  are deferred until the runtime-loaded SDK integration lands.
+  SDK in the test environment or a Kraken/Mermaid/etc. encoder, and
+  paksmith's tests have neither.
 - **Hex anchor commands:**
   ```
   # Synthesize the V3-V7 entry-header compression_method = 4 (COMPRESS_Custom) field:
@@ -254,14 +219,16 @@ See `docs/security/allocation-caps.md` for the broader policy.
   ```
   A conformant pak parser fed these bytes at the matching offsets
   MUST dispatch them as the Worked examples above require.
-- **Cross-validation oracle:** CUE4Parse[^1] for the loader-
-  integration code; CUE4Parse[^2] and repak[^3] for the V3-V7 values;
+- **Cross-validation oracle:** CUE4Parse[^2] and repak[^3] for the
+  V3-V7 values;
   CUE4Parse[^4] and [`pak.md`](../container/pak.md) for the V8+
   compression-method table. The licensed Oodle SDK is the
   authoritative reference for the per-block stream layout itself.
 - **Known divergences:**
-  - **Decompression unimplemented.** CUE4Parse offers a `dlopen`-style
-    runtime SDK load; paksmith currently rejects.
+  - **Decompression unimplemented.** CUE4Parse decodes Oodle, with its
+    managed OodleSharp decoder or a native library it loads or
+    downloads.[^1] paksmith rejects Oodle until it implements
+    [ADR 0001](../../adr/0001-oodle-runtime-loading.md).
   - **V3-V7 compression values.** All three read `0` as no
     compression. Paksmith matches any other value exactly: `1` is
     zlib, `2` gzip, `4` Oodle, and anything else an unknown method.
@@ -312,18 +279,19 @@ with `UnsupportedVersion`.
 
 **Error variants:**
 - `PaksmithError::Decompression { path, offset, fault: DecompressionFault::UnsupportedMethod { method: CompressionMethod::Oodle } }` — current rejection.
-- Future: `DecompressionFault::OodleLibraryNotFound`,
-  `OodleStreamError { … }`, etc. when the SDK integration lands.
+- The decoder-unavailable variants the integration adds are named in
+  [ADR 0001](../../adr/0001-oodle-runtime-loading.md).
 
 **Cap constants:** none yet.
 
-**Phase plan:** not yet in a phase plan. A Phase 3+ insertion is the
-likely path — texture / audio / mesh bulk-data work is the dominant
-use case for Oodle-compressed entries.
+**Phase plan:** tracked in #1082; the design is in
+[ADR 0001](../../adr/0001-oodle-runtime-loading.md).
 
 ## References
 
-[^1]: `FabianFG/CUE4Parse/CUE4Parse/Compression/OodleHelper.cs@ecc4878950336126f125af0747190edf474b2a21` — primary oracle for the loader-integration shape. Covers the `dlopen`-equivalent runtime load and the `OodleLZ_Decompress` call signature.
+[^1]: `FabianFG/CUE4Parse/CUE4Parse/Compression/OodleHelper.cs@c7e78422ec4858036c9bba5d9d3c55eb197f93c9` — L41-L55 and L103-L136: loads a native Oodle library, downloading one when no file exists at its path. At the same revision, `CUE4Parse/Compression/Compression.cs` decodes Oodle with the managed OodleSharp (L24-L25) until a native library is set up (L47-L54).
 [^2]: `FabianFG/CUE4Parse/CUE4Parse/UE4/Pak/Objects/FPakEntry.cs@ecc4878950336126f125af0747190edf474b2a21` — the pre-V8 switch from a compression value to an index, and the V8+ reads of an entry's index (a `u8` in V8A, an `int` from V8B, 6 bits in an encoded entry), into the method list `CUE4Parse/UE4/Pak/Objects/FPakInfo.cs` builds. `CUE4Parse/UE4/Objects/Core/Misc/ECompressionFlags.cs` at the same revision gives the flag values.
 [^3]: `trumank/repak/repak/src/footer.rs@355b5f62f51959c7cc6dd5a51708646ef483065d` — `Footer::read` builds the pre-V8 `[Zlib, Gzip, Oodle]` list. At the same revision, `repak/src/entry.rs` decodes `N` as `N - 1` in `Entry::read` and indexes the list in `Entry::read_file`.
 [^4]: `FabianFG/CUE4Parse/CUE4Parse/UE4/Pak/Objects/FPakInfo.cs@ecc4878950336126f125af0747190edf474b2a21` — builds the compression-method list: a fixed one before V8; from V8, no-method followed by the footer's named slots.
+[^5]: `trumank/repak/oodle_loader/src/lib.rs@355b5f62f51959c7cc6dd5a51708646ef483065d` — L253-L272: `decompress` passes `1` as `OodleLZ_Decompress`'s fifth argument, `fuzzSafe` (parameter names at L75-L91).
+[^6]: `NotOfficer/Oodle.NET/src/Oodle.NET/Oodle.Decompress.cs@6a6b78bc3c145eddd6a3ae139fd95d6678049e12` — L17-L26: the span overload, which CUE4Parse's `CUE4Parse/Compression/Compression.cs` calls at `FabianFG/CUE4Parse@c7e78422ec4858036c9bba5d9d3c55eb197f93c9`, passes `OodleFuzzSafe.Yes`; `src/Oodle.NET/Enums.cs` L24 at the same revision gives it the value `1`.

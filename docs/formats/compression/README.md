@@ -19,6 +19,7 @@ located them.
   CRC-32 and length and ignoring bytes after the member.
 - **`oodle.md`** — Oodle Data (Kraken, Mermaid, Selkie, Leviathan).
   Notes on licensing: the Oodle decompressor is not redistributable;
-  if paksmith adds Oodle support in the future, it would link against
-  a system-provided shared library at runtime; until then, Oodle-compressed
-  entries are detected but rejected — see `oodle.md`.
+  paksmith's planned Oodle support loads a library the user supplies at
+  runtime ([ADR 0001](../../adr/0001-oodle-runtime-loading.md)); until
+  it lands, Oodle-compressed entries are detected but rejected — see
+  `oodle.md`.
