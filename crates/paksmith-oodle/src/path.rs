@@ -16,7 +16,7 @@ impl LibraryPath {
     /// Accepts `path` if it is absolute, has no NUL byte and names a file
     /// (see [`LoadError::NotAFile`]).
     pub fn new(path: &Path) -> Result<Self, LoadError> {
-        if path.as_os_str().as_encoded_bytes().contains(&0) {
+        if contains_nul(path) {
             return Err(LoadError::InteriorNul);
         }
         if !path.is_absolute() {
@@ -36,6 +36,11 @@ impl LibraryPath {
     pub fn as_path(&self) -> &Path {
         &self.0
     }
+}
+
+/// Whether `path` contains a NUL byte.
+pub(crate) fn contains_nul(path: &Path) -> bool {
+    path.as_os_str().as_encoded_bytes().contains(&0)
 }
 
 #[cfg(test)]
