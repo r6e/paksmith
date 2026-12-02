@@ -129,7 +129,7 @@ exclude_re = [
     # refresh button pushed in both branches), so the bare entry below
     # silences more than the styling math it was written for. Mechanism,
     # stated exactly: the workflow's `changes` filter gates which PRs RUN it
-    # (core/core-tests paths, root Cargo.toml, Cargo.lock, and mutants.yml
+    # (core/core-tests/oodle paths, root Cargo.toml, Cargo.lock, mutants.yml
     # itself); a qualifying PR's shards then mutate the FULL in-diff surface
     # of the workspace default-members — gui included; #633's run scored 93
     # gui mutants. A gui-only PR like this one matches no filter entry, so

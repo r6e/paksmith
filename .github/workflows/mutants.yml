@@ -3,7 +3,7 @@ name: Mutation Testing
 # Runs on every PR, as a four-stage graph:
 # `changes` -> `enumerate` -> `shard` (x N matrix) -> `mutants`.
 #
-# `changes` decides whether the diff touches parsing-relevant code;
+# `changes` decides whether the diff touches a path its filter lists;
 # non-matching PRs skip-as-success so this can safely become a
 # required check without deadlocking docs-only PRs. (Bare `paths:`
 # filters produce no run at all, leaving required checks pending
@@ -33,10 +33,11 @@ permissions:
   contents: read
 
 jobs:
-  # Keep this filter in sync with the parser surface — a missing entry
-  # silently skips mutation testing for that path. The scope is narrower
-  # than ci.yml's `code` filter (parser crates only, not the full
-  # workspace), but the gating mechanism is identical.
+  # Keep this filter in sync with the crates whose changes should start a
+  # mutation run — a missing entry silently skips mutation testing for
+  # that path. The scope is narrower than ci.yml's `code` filter (the
+  # crates listed below, not the full workspace), but the gating
+  # mechanism is identical.
   changes:
     name: Detect changes
     runs-on: ubuntu-latest
@@ -52,8 +53,9 @@ jobs:
             parser:
               - 'crates/paksmith-core/**'
               - 'crates/paksmith-core-tests/**'
-              # Workspace root manifest only — per-crate manifests for
-              # paksmith-core* are already covered by the globs above;
+              - 'crates/paksmith-oodle/**'
+              # Workspace root manifest only — per-crate manifests of the
+              # crates listed above are covered by their globs;
               # cli/gui/fixture-gen manifest edits shouldn't burn a
               # cargo-mutants baseline build.
               - 'Cargo.toml'

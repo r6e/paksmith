@@ -23,12 +23,12 @@ members = ["crates/*"]
 #     binaries are invoked manually as `cargo run -p paksmith-doc-lint
 #     -- <subcommand> <path>`.
 # CI uses `--workspace` in all four cases.
-default-members = ["crates/paksmith-core", "crates/paksmith-cli", "crates/paksmith-gui"]
+default-members = ["crates/paksmith-core", "crates/paksmith-cli", "crates/paksmith-gui", "crates/paksmith-oodle"]
 
 [workspace.package]
-# The one version of the released crates (core, cli, gui), which
-# inherit it with `version.workspace = true`. release-please rewrites
-# this line and the `paksmith-core` requirement below.
+# The one version of the crates that inherit it with
+# `version.workspace = true` (core, cli, gui, oodle). release-please
+# rewrites this line and the `paksmith-core` requirement below.
 version = "0.1.0"
 edition = "2024"
 license = "MIT"

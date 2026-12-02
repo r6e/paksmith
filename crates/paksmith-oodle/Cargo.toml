@@ -1,0 +1,16 @@
+[package]
+name = "paksmith-oodle"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Runtime loader for a user-supplied Oodle library, for paksmith"
+
+[dependencies]
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
