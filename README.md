@@ -36,7 +36,7 @@ for the phased plan.
 ## Building
 
 ```sh
-cargo build      # builds the default workspace members (core, cli, gui)
+cargo build      # builds the default workspace members (core, cli, gui, oodle)
 cargo test       # default-member tests (`cargo test --workspace` adds the
                  # crates excluded below; CI runs the workspace suite with
                  # `--all-features`)

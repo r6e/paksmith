@@ -4,7 +4,7 @@
 
 **Goal:** Full-featured cross-platform Unreal Engine asset explorer and extractor, achieving FModel parity incrementally.
 
-**Architecture:** Cargo workspace — `paksmith-core` (library), `paksmith-cli` (binary), `paksmith-gui` (binary); plus four crates excluded from `default-members`: `paksmith-fixture-gen` (cross-validation fixture generator), `paksmith-core-tests` (integration suite), `paksmith-bench` (criterion benchmarks), `paksmith-doc-lint` (docs/formats linter). Core does all heavy lifting; frontends are thin presentation layers.
+**Architecture:** Cargo workspace — `paksmith-core` (library), `paksmith-cli` (binary), `paksmith-gui` (binary), `paksmith-oodle` (library: the Oodle library loader of [ADR 0001](../adr/0001-oodle-runtime-loading.md)); plus four crates excluded from `default-members`: `paksmith-fixture-gen` (cross-validation fixture generator), `paksmith-core-tests` (integration suite), `paksmith-bench` (criterion benchmarks), `paksmith-doc-lint` (docs/formats linter). Core does all heavy lifting; frontends are thin presentation layers.
 
 **Tech Stack:** Rust 1.92+, Iced (GUI, planned), wgpu (rendering, planned), clap (CLI), thiserror, tracing, serde, byteorder, sha1, flate2. Async runtime (tokio or otherwise) deferred until Phase 5 introduces network fetch — no async deps in Phase 1.
 

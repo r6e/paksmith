@@ -1,6 +1,6 @@
 # Architecture
 
-Paksmith is a Cargo workspace of seven crates, following a core-library + thin-frontends pattern.
+Paksmith is a Cargo workspace of eight crates, following a core-library + thin-frontends pattern.
 
 Architecture decision records, which give the reasons behind significant
 design decisions, live in [`docs/adr/`](docs/adr/README.md).
@@ -16,11 +16,13 @@ paksmith-core-tests   ──▶ paksmith-core (heavyweight integration suite, __
 paksmith-bench        ──▶ paksmith-core (criterion benchmark harness)
 paksmith-fixture-gen  ──▶ paksmith-core (+ trumank/repak as a cross-parser oracle)
 paksmith-doc-lint     (standalone — validates docs/formats/ structure)
+paksmith-oodle        (standalone — the Oodle library loader of ADR 0001)
 ```
 
 CLI and GUI depend exclusively on core. They never share code directly.
-`default-members` is `paksmith-core`, `paksmith-cli`, and `paksmith-gui`; the
-other four crates are excluded so a routine `cargo build` stays lean:
+`default-members` is `paksmith-core`, `paksmith-cli`, `paksmith-gui`, and
+`paksmith-oodle`; the other four crates are excluded so a routine
+`cargo build` stays lean:
 
 - `paksmith-fixture-gen` — emits synthetic pak archives for the test suite and
   cross-validates them against `trumank/repak`; excluded so the main library
@@ -145,6 +147,11 @@ Iced-based GUI using the Elm architecture (state + messages + update/view
 cycle). Currently a `not yet implemented` stub; full implementation lands in
 Phase 6. Custom widgets for file trees, texture viewing, property inspection.
 Heavy work dispatched to background tasks; the UI thread never blocks.
+
+## paksmith-oodle
+
+The crate [ADR 0001](docs/adr/0001-oodle-runtime-loading.md) creates to load a
+user-supplied Oodle library at runtime.
 
 ## paksmith-fixture-gen
 

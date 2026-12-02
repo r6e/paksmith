@@ -4,8 +4,8 @@ Cross-platform Rust rewrite of FModel for exploring and extracting Unreal Engine
 
 ## Build
 
-- `cargo build` — build default-members (core, cli, gui)
-- `cargo test` — run default-members tests (paksmith-core unit + cli + gui). Skips the `paksmith-core-tests` integration suite. Note: paksmith-core's `__test_utils`-gated in-source tests DO run here (paksmith-gui's dev-dependency enables the feature; core's `Cargo.toml` lists every crate that does). `cargo test -p paksmith-core`, which CI's compile-guard step checks, compiles core's tests without it.
+- `cargo build` — build default-members (core, cli, gui, oodle)
+- `cargo test` — run default-members tests (paksmith-core unit + cli + gui + oodle). Skips the `paksmith-core-tests` integration suite. Note: paksmith-core's `__test_utils`-gated in-source tests DO run here (paksmith-gui's dev-dependency enables the feature; core's `Cargo.toml` lists every crate that does). `cargo test -p paksmith-core`, which CI's compile-guard step checks, compiles core's tests without it.
 - `cargo test --workspace --all-features` — run the full suite (matches CI). Adds the members excluded from default-members, including the heavyweight `paksmith-core-tests` integration suite.
 - `cargo run -p paksmith-cli -- <args>` — run the CLI
 - `cargo clippy --workspace --all-targets --all-features -- -D warnings` — lint (mirrors CI; without `--all-targets` the workspace invocation misses test, example and bench targets, including the integration tests, see MEMORY)
@@ -14,11 +14,12 @@ Cross-platform Rust rewrite of FModel for exploring and extracting Unreal Engine
 
 ## Architecture
 
-Cargo workspace with seven crates:
+Cargo workspace with eight crates:
 
 - `paksmith-core` — library: container I/O, asset parsing, format handlers (export pipeline), game profiles (planned)
 - `paksmith-cli` — binary: command-line interface (`paksmith`)
 - `paksmith-gui` — binary: Iced-based GUI (Phase 6 stub)
+- `paksmith-oodle` — library: runtime loading of a user-supplied Oodle library, as `docs/adr/0001-oodle-runtime-loading.md` decides. Depends on no other workspace crate.
 - `paksmith-fixture-gen` — internal dev tool: generates synthetic pak fixtures, cross-validates against `trumank/repak`. Excluded from `default-members`.
 - `paksmith-core-tests` — heavyweight integration tests for paksmith-core that require the `__test_utils` feature. Excluded from `default-members` so routine `cargo build` skips the test compile; CI uses `cargo test --workspace`.
 - `paksmith-bench` — criterion-based benchmark harness for paksmith-core hot paths. Excluded from `default-members`.
