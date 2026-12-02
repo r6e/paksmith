@@ -84,6 +84,7 @@ lz4_flex = { version = "0.14.0", default-features = false, features = [
     "safe-decode",
 ] }
 sha1 = "0.11"
+sha2 = { version = "0.11", default-features = false }
 tempfile = "3"
 # `#[traced_test]` event capture (paksmith-core, paksmith-cli dev-deps).
 # 0.2.5 floor: an older tracing-test paired with the newest
