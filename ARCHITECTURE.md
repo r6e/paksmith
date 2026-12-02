@@ -2,6 +2,9 @@
 
 Paksmith is a Cargo workspace of seven crates, following a core-library + thin-frontends pattern.
 
+Architecture decision records, which give the reasons behind significant
+design decisions, live in [`docs/adr/`](docs/adr/README.md).
+
 ## Crate Dependency Graph
 
 ```plaintext

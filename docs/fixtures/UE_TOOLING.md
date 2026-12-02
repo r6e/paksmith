@@ -103,9 +103,10 @@ Paksmith follows the same posture as [CUE4Parse][cue4parse] and
   with UE 4.27+ for use by licensees. Redistribution of the Oodle
   shared library outside an Epic-licensed pipeline is restricted;
   paksmith **must not** vendor `oo2core_*.dll` /
-  `liboo2corelinux64.so.9` / equivalent. Phase 8's IoStore reader
-  should expect users to supply the library at runtime (see
-  [#245][issue-245] audit; FModel uses the same posture). [^oodle-licensing]
+  `liboo2corelinux64.so.9` / equivalent. Here paksmith departs from
+  CUE4Parse and repak, which download a library when none is present:
+  its planned Oodle support loads one the user supplies
+  ([ADR 0001](../adr/0001-oodle-runtime-loading.md)). [^oodle-licensing]
 - **Crypto keys in fixtures.** Test fixtures use **synthetic test
   keys generated for paksmith** (all-zeros, all-ones, or a documented
   hand-picked 32-byte pattern — see [Encryption](#encryption)). Never
@@ -1300,7 +1301,6 @@ In-tree references:
 - [^src-asset-version]: `crates/paksmith-core/src/asset/version.rs` — `AssetVersion`, `VER_UE4_*` and `VER_UE5_*` constants, paksmith's accepted version range.
 - [^src-asset-summary]: `crates/paksmith-core/src/asset/summary.rs` — `FIRST_UNSUPPORTED_UE5_VERSION = 1014` and summary-field gating.
 - [^src-roadmap]: `docs/plans/ROADMAP.md` — phase definitions.
-- [^issue-245]: paksmith issue #245 (legal/licensing audit) — synthetic-fixture posture.
 
 External references:
 
@@ -1338,7 +1338,6 @@ External references:
 [src-asset-version]: ../../crates/paksmith-core/src/asset/version.rs
 [src-asset-summary]: ../../crates/paksmith-core/src/asset/summary.rs
 [src-roadmap]: ../plans/ROADMAP.md
-[issue-245]: https://github.com/r6e/paksmith/issues/245
 [repak]: https://github.com/trumank/repak
 [retoc]: https://github.com/trumank/retoc
 [cue4parse]: https://github.com/FabianFG/CUE4Parse

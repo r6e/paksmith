@@ -206,8 +206,8 @@ BitWindow is a deprecated, inert non-codec).
   entries, already extracted byte-exact, or `UAk*` plugin assets;
   see `docs/formats/audio/audio-codecs.md` §WEM). Proprietary
   codecs (BINKA/XMA2/AT9/OPUSNX)
-  surface as raw passthrough via `RawSoundHandler` (full decode ships
-  in Phase 8 via the SDK loader). (`phase-3f-audio-export.md`)
+  surface as raw passthrough via `RawSoundHandler` (full decode is
+  planned for Phase 8). (`phase-3f-audio-export.md`)
 - **3g** — `UStaticMesh` → glTF 2.0 export. Classic LOD path;
   Nanite parsing in scope, Nanite-specific export is a 3g follow-up.
   May split into 3g1 (parse) + 3g2 (glTF lower) at kickoff.
@@ -514,17 +514,17 @@ paksmith-gui/src/
 
 ## Phase 8: IoStore Support
 
-**Goal:** Read UE5's IoStore container format (.utoc/.ucas) — the modern replacement for .pak files used by most current-gen games. It also introduces a runtime shared-library loader for licensed SDKs (Oodle for .ucas; reused by the proprietary audio-codec decoders below).
+**Goal:** Read UE5's IoStore container format (.utoc/.ucas) — the modern replacement for .pak files used by most current-gen games. Its Oodle-compressed .ucas chunks decode through the Oodle loader that [ADR 0001](../adr/0001-oodle-runtime-loading.md) records.
 
 **Key deliverables:**
 
 - IoStoreReader implementing ContainerReader trait
 - .utoc parser (table of contents: chunk IDs, offsets, sizes, compression)
 - .ucas reader (content addressable storage: reads chunks by ID)
-- Compression support: Zlib, LZ4, Oodle (Oodle via system library or bundled)
+- Compression support: Zlib, LZ4, Oodle (through a user-supplied library loaded at runtime)
 - Partition support (IoStore splits across multiple .ucas files)
 - Seamless integration: CLI and GUI work with IoStore exactly as they do with .pak (trait polymorphism)
-- Proprietary audio codec decode (BINKA/XMA2/AT9/OPUSNX): licensed SDKs via the same runtime shared-library loader as Oodle; Phase 3f passes these through raw (`RawSoundHandler`), full decode deferred per `phase-3-export-pipeline.md` §Scope
+- Proprietary audio codec decode (BINKA/XMA2/AT9/OPUSNX): licensed SDKs loaded at runtime, as ADR 0001 records for Oodle; Phase 3f passes these through raw (`RawSoundHandler`), full decode deferred per `phase-3-export-pipeline.md` §Scope
 
 **Architecture:**
 
@@ -543,7 +543,7 @@ paksmith-core/src/container/
 **Key design decisions:**
 
 - IoStore is chunk-based, not file-based. The .utoc maps logical paths → chunk IDs → physical offsets in .ucas files. The ContainerReader trait's `list_entries`/`read_entry` interface maps cleanly: entries are logical paths, reading an entry resolves through the chunk table.
-- Oodle decompression is the main challenge. Oodle is proprietary (RAD Game Tools). Options: (a) load the system's oodle DLL/dylib at runtime if present, (b) require users to provide it, (c) pure-Rust reimplementation (legally risky). FModel uses option (a). We should too.
+- Oodle decompression is the main challenge. Oodle is proprietary (RAD Game Tools). Options: (a) load the system's oodle DLL/dylib at runtime if present, (b) require users to provide it, (c) pure-Rust reimplementation (legally risky). paksmith takes (b) ([ADR 0001](../adr/0001-oodle-runtime-loading.md)).
 - Compression is per-chunk. A single entry may span multiple compressed chunks that must be decompressed and concatenated.
 - Partitions: large games split .ucas into multiple numbered files. The .utoc references partition indices.
 
