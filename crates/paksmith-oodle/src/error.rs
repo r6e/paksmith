@@ -28,6 +28,13 @@ pub enum LoadError {
         /// Display string of the underlying error.
         message: String,
     },
+    /// The paksmith config directory is relative, so the private copy's
+    /// path would be too (ADR 0001, Decision 4).
+    #[error("the paksmith config directory is not absolute")]
+    ConfigDirNotAbsolute,
+    /// The paksmith config directory contains a NUL byte.
+    #[error("the paksmith config directory contains a NUL byte")]
+    ConfigDirInteriorNul,
 }
 
 #[cfg(test)]
@@ -56,6 +63,14 @@ mod tests {
                 },
                 "cannot read the Oodle library path's metadata: \
                  No such file or directory (os error 2)",
+            ),
+            (
+                LoadError::ConfigDirNotAbsolute,
+                "the paksmith config directory is not absolute",
+            ),
+            (
+                LoadError::ConfigDirInteriorNul,
+                "the paksmith config directory contains a NUL byte",
             ),
         ];
         for (err, expected) in cases {

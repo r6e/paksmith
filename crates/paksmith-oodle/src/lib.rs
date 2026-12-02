@@ -4,10 +4,12 @@
 
 #![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
 
+mod copy;
 mod digest;
 mod error;
 mod path;
 
+pub use copy::CopyDir;
 pub use digest::{DigestParseError, Sha256Digest};
 pub use error::LoadError;
 pub use path::LibraryPath;
