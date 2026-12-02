@@ -22,6 +22,7 @@
         "crates/paksmith-core/tests",
         "crates/paksmith-doc-lint",
         "crates/paksmith-fixture-gen",
+        "crates/paksmith-oodle",
         "docs",
         "fuzz",
         "scripts",
@@ -42,7 +43,7 @@
         {
           "type": "toml",
           "path": "Cargo.lock",
-          "jsonpath": "$.package[?(!@.source && (@.name.value=='paksmith-core' || @.name.value=='paksmith-cli' || @.name.value=='paksmith-gui'))].version"
+          "jsonpath": "$.package[?(!@.source && (@.name.value=='paksmith-core' || @.name.value=='paksmith-cli' || @.name.value=='paksmith-gui' || @.name.value=='paksmith-oodle'))].version"
         },
         {
           "type": "toml",
