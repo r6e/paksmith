@@ -8,6 +8,7 @@ Paksmith reads and parses binary archive files from potentially untrusted source
 - AES decryption key handling
 - Network requests to community registries
 - File system writes during extraction
+- `paksmith-oodle`'s FFI to a user-supplied native Oodle library (ADR 0001's threat model)
 
 ## Reporting a Vulnerability
 
@@ -25,7 +26,7 @@ Only the latest release on `main` is actively supported with security fixes.
 
 ## Security Practices
 
-- `unsafe` code is denied workspace-wide via lint configuration.
+- `unsafe` code is denied workspace-wide via lint configuration, except in `paksmith-oodle`'s `ffi` module and its `[[example]]` test stubs (ADR 0001, Decision 2).
 - The root workspace's dependencies are subject to `cargo audit`, which the `Security Audit` workflow (`.github/workflows/audit.yml`) runs daily and on every push that changes a `Cargo.toml` or `Cargo.lock`. The `fuzz/` workspace's advisories are checked by `cargo deny` in `.github/workflows/deny.yml`.
 - Fuzz targets for the parsers and decoders (`fuzz/fuzz_targets/`) run nightly in `.github/workflows/fuzz.yml`.
 - AES keys are never logged. Tracing spans for decryption operations omit key material.

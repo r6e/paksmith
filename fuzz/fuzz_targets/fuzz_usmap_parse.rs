@@ -1,6 +1,5 @@
 // Coverage-guided fuzzing of the `.usmap` mappings parser. Memory-
-// safety scope and rationale are documented in `fuzz_pak_open.rs`;
-// the same `unsafe_code = "deny"` policy applies workspace-wide.
+// safety scope and rationale are documented in `fuzz_pak_open.rs`.
 //
 // Target-specific arms this exercises:
 //   - `MAX_USMAP_*` wire caps (name count, schema count, decompressed

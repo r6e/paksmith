@@ -9,9 +9,11 @@
 //     `-timeout=60` flag in the workflow surfaces these).
 //
 // What this does NOT primarily catch: memory-corruption findings of
-// the classical ASan kind. The workspace declares `unsafe_code = "deny"`,
-// so memory-safety bugs would have to come from a compiler bug or a
-// dependency's unsafe block — vanishingly unlikely.
+// the classical ASan kind. The paksmith workspace denies `unsafe_code`
+// except in `paksmith-oodle`'s `ffi` module and its `[[example]]` test
+// stubs, which this target does not reach, so memory-safety bugs would
+// have to come from a compiler bug or a dependency's unsafe block —
+// vanishingly unlikely.
 //
 // Seed corpus lives at `fuzz/corpus/fuzz_pak_open/` and is populated
 // by the CI workflow from `tests/fixtures/*.pak` so the fuzzer starts

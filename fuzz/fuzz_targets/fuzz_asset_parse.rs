@@ -1,7 +1,6 @@
 // Coverage-guided fuzzing of `Package::read_from` (uasset parser).
 // Memory-safety scope and rationale are documented in
-// `fuzz_pak_open.rs`; the same `unsafe_code = "deny"` policy applies
-// workspace-wide.
+// `fuzz_pak_open.rs`.
 //
 // Target-specific arms this exercises:
 //   - Asset summary header parsing + version dispatch.

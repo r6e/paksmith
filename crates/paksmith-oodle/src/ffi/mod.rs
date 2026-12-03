@@ -1,0 +1,150 @@
+//! The boundary to a user-supplied Oodle library (ADR 0001, Decisions 2 and 7).
+#![cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the decoder calls Entry::call from the next PR")
+)]
+
+use std::ffi::c_void;
+use std::ptr;
+
+/// `OodleLZ_Decompress` with the 14 parameters repak and Oodle.NET both
+/// declare, `extern "system"` as repak declares it (ADR 0001, Decision 7).
+/// The three slots repak types as `u64` are pointers, as in Oodle.NET.
+type DecompressFn = unsafe extern "system" fn(
+    comp_buf: *const u8,
+    comp_buf_size: usize,
+    raw_buf: *mut u8,
+    raw_len: usize,
+    fuzz_safe: u32,
+    check_crc: u32,
+    verbosity: u32,
+    dec_buf_base: *mut c_void,
+    dec_buf_size: usize,
+    fp_callback: *mut c_void,
+    callback_user_data: *mut c_void,
+    decoder_memory: *mut c_void,
+    decoder_memory_size: usize,
+    thread_phase: u32,
+) -> isize;
+
+const FUZZ_SAFE_YES: u32 = 1;
+const CHECK_CRC_NO: u32 = 0;
+const VERBOSITY_NONE: u32 = 0;
+const THREAD_PHASE_UNTHREADED: u32 = 3;
+
+/// An `OodleLZ_Decompress` that stays callable for the rest of the process.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Entry(DecompressFn);
+
+impl Entry {
+    /// Calls the library with ADR 0001 Decision 7's fixed arguments, asking
+    /// it to decode `src` into the first `raw_len` bytes of `region`, and
+    /// returns what it returns. Returns `None`, without calling, when
+    /// `raw_len` is longer than `region`.
+    pub(crate) fn call(self, src: &[u8], region: &mut [u8], raw_len: usize) -> Option<isize> {
+        if raw_len > region.len() {
+            return None;
+        }
+        // SAFETY: `self.0` is a `DecompressFn` that only `Entry`'s
+        // constructors produce, and in this crate those are the test fakes,
+        // `'static` fn items. `src` is a live shared slice, readable for
+        // `src.len()` bytes. `raw_buf` is the start of `region`, a live,
+        // exclusive, initialised slice of at least `raw_len` bytes (checked
+        // above), and every `u8` value is valid, so whatever the callee writes
+        // within `region` is sound. Every other pointer is null and every other
+        // size 0, and threadPhase is 3, Oodle.NET's `Unthreaded`, as both
+        // Oodle.NET and repak pass it. Slice lengths are at most `isize::MAX`,
+        // so they read the same in Oodle.NET's signed `nint` size parameters.
+        // Not covered: a write past `region` or a read past `src` (ADR 0001,
+        // Threat model (b) and (c)); what fuzzSafe guarantees and whether
+        // concurrent calls are safe, both open questions (Decision 7 takes no
+        // lock); and an unwind out of the callee, which `extern "system"` makes
+        // undefined behaviour.
+        Some(unsafe {
+            (self.0)(
+                src.as_ptr(),
+                src.len(),
+                region.as_mut_ptr(),
+                raw_len,
+                FUZZ_SAFE_YES,
+                CHECK_CRC_NO,
+                VERBOSITY_NONE,
+                ptr::null_mut(),
+                0,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                0,
+                THREAD_PHASE_UNTHREADED,
+            )
+        })
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod recording;
+
+#[cfg(test)]
+mod tests {
+    use super::recording::{self, Call, RECORDED_RESULT};
+    use super::*;
+
+    /// The call `Entry::call` should make: Decision 7's fixed arguments,
+    /// written out rather than read from the constants under test.
+    fn expected_call(src: &[u8], raw_buf: *mut u8, raw_len: usize) -> Call {
+        Call {
+            comp_buf: src.as_ptr(),
+            comp_buf_size: src.len(),
+            raw_buf,
+            raw_len,
+            fuzz_safe: 1,
+            check_crc: 0,
+            verbosity: 0,
+            dec_buf_base: ptr::null_mut(),
+            dec_buf_size: 0,
+            fp_callback: ptr::null_mut(),
+            callback_user_data: ptr::null_mut(),
+            decoder_memory: ptr::null_mut(),
+            decoder_memory_size: 0,
+            thread_phase: 3,
+        }
+    }
+
+    #[test]
+    fn call_passes_fuzz_safe_and_unthreaded_phase() {
+        let src: &[u8] = b"compressed bytes!";
+        let mut region = [0_u8; 32];
+        let raw_buf = region.as_mut_ptr();
+        let _ = recording::take_last_call();
+
+        assert_eq!(
+            recording::entry().call(src, &mut region, 16),
+            Some(RECORDED_RESULT)
+        );
+
+        assert_eq!(
+            recording::take_last_call(),
+            Some(expected_call(src, raw_buf, 16))
+        );
+    }
+
+    #[test]
+    fn call_refuses_raw_len_past_the_region() {
+        let src: &[u8] = b"compressed bytes!";
+        let mut region = [0_u8; 32];
+        let raw_buf = region.as_mut_ptr();
+
+        let _ = recording::take_last_call();
+        assert_eq!(recording::entry().call(src, &mut region, 33), None);
+        assert_eq!(recording::take_last_call(), None);
+
+        assert_eq!(
+            recording::entry().call(src, &mut region, 32),
+            Some(RECORDED_RESULT)
+        );
+        assert_eq!(
+            recording::take_last_call(),
+            Some(expected_call(src, raw_buf, 32))
+        );
+    }
+}
