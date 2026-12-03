@@ -98,6 +98,9 @@ every crate opts in with `[lints] workspace = true`.
    and how the quarantine attribute below is read, are decided with the
    private-copy PR.
 
+   **Settled 2026-12-02:** a copy whose name already holds other bytes is
+   refused, not replaced.
+
    On Unix, dlopen opens the copy again by its path,[^6] so the held
    handle does not bind what is mapped. A 0700 directory that paksmith
    creates keeps other accounts out; a process of the same user is
