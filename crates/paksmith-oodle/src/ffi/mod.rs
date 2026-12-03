@@ -28,6 +28,11 @@ const CHECK_CRC_NO: u32 = 0;
 const VERBOSITY_NONE: u32 = 0;
 const THREAD_PHASE_UNTHREADED: u32 = 3;
 
+/// Bytes of slack that [`Decoder::decompress`](crate::Decoder::decompress)
+/// needs after a block's decoded length: ADR 0001 Decision 7's canary slack.
+/// How much slack a real Oodle library needs is an open question in the ADR.
+pub const SLACK_LEN: usize = 64;
+
 /// An `OodleLZ_Decompress` that stays callable for the rest of the process.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Entry(DecompressFn);
@@ -36,26 +41,29 @@ impl Entry {
     /// Calls the library with ADR 0001 Decision 7's fixed arguments, asking
     /// it to decode `src` into the first `raw_len` bytes of `region`, and
     /// returns what it returns. Returns `None`, without calling, when
-    /// `raw_len` is longer than `region`.
+    /// `region` is shorter than `raw_len` plus [`SLACK_LEN`].
     pub(crate) fn call(self, src: &[u8], region: &mut [u8], raw_len: usize) -> Option<isize> {
-        if raw_len > region.len() {
+        if raw_len
+            .checked_add(SLACK_LEN)
+            .is_none_or(|need| need > region.len())
+        {
             return None;
         }
         // SAFETY: `self.0` is a `DecompressFn` that only `Entry`'s
         // constructors produce, and in this crate those are the test fakes,
         // `'static` fn items. `src` is a live shared slice, readable for
         // `src.len()` bytes. `raw_buf` is the start of `region`, a live,
-        // exclusive, initialised slice of at least `raw_len` bytes (checked
-        // above), and every `u8` value is valid, so whatever the callee writes
-        // within `region` is sound. Every other pointer is null and every other
-        // size 0, and threadPhase is 3, Oodle.NET's `Unthreaded`, as both
-        // Oodle.NET and repak pass it. Slice lengths are at most `isize::MAX`,
-        // so they read the same in Oodle.NET's signed `nint` size parameters.
-        // Not covered: a write past `region` or a read past `src` (ADR 0001,
-        // Threat model (b) and (c)); what fuzzSafe guarantees and whether
-        // concurrent calls are safe, both open questions (Decision 7 takes no
-        // lock); and an unwind out of the callee, which `extern "system"` makes
-        // undefined behaviour.
+        // exclusive, initialised slice of at least `raw_len` plus `SLACK_LEN`
+        // bytes (checked above), and every `u8` value is valid, so whatever
+        // the callee writes within `region` is sound. Every other pointer is
+        // null and every other size 0, and threadPhase is 3, Oodle.NET's
+        // `Unthreaded`, as both Oodle.NET and repak pass it. Slice lengths are
+        // at most `isize::MAX`, so they read the same in Oodle.NET's signed
+        // `nint` size parameters. Not covered: a write past `region` or a read
+        // past `src` (ADR 0001, Threat model (b) and (c)); what fuzzSafe
+        // guarantees and whether concurrent calls are safe, both open
+        // questions (Decision 7 takes no lock); and an unwind out of the
+        // callee, which `extern "system"` makes undefined behaviour.
         Some(unsafe {
             (self.0)(
                 src.as_ptr(),
@@ -82,6 +90,9 @@ mod marker;
 #[cfg(test)]
 pub(crate) mod recording;
 
+#[cfg(test)]
+const _: () = assert!(marker::SLACK_LEN == crate::SLACK_LEN);
+
 /// An [`Entry`] that calls [`marker::decompress`], kept here because
 /// marker.rs names nothing in this crate.
 #[cfg(test)]
@@ -91,7 +102,9 @@ pub(crate) fn marker_entry() -> Entry {
 
 #[cfg(test)]
 mod tests {
+    use std::array;
     use std::iter;
+    use std::ops::Range;
 
     use super::recording::{self, Call, RECORDED_RESULT};
     use super::*;
@@ -120,7 +133,7 @@ mod tests {
     #[test]
     fn call_passes_fuzz_safe_and_unthreaded_phase() {
         let src: &[u8] = b"compressed bytes!";
-        let mut region = [0_u8; 32];
+        let mut region = [0_u8; 32 + SLACK_LEN];
         let raw_buf = region.as_mut_ptr();
         let _ = recording::take_last_call();
 
@@ -136,14 +149,17 @@ mod tests {
     }
 
     #[test]
-    fn call_refuses_raw_len_past_the_region() {
+    fn call_refuses_a_region_without_the_slack() {
         let src: &[u8] = b"compressed bytes!";
-        let mut region = [0_u8; 32];
+        let mut region = [0_u8; 32 + SLACK_LEN];
         let raw_buf = region.as_mut_ptr();
 
         let _ = recording::take_last_call();
-        assert_eq!(recording::entry().call(src, &mut region, 33), None);
-        assert_eq!(recording::take_last_call(), None);
+        for raw_len in [33, usize::MAX] {
+            let returned = recording::entry().call(src, &mut region, raw_len);
+            assert_eq!(returned, None, "raw_len {raw_len}");
+            assert_eq!(recording::take_last_call(), None, "raw_len {raw_len}");
+        }
 
         assert_eq!(
             recording::entry().call(src, &mut region, 32),
@@ -158,7 +174,7 @@ mod tests {
     #[test]
     fn marker_refuses_any_other_fixed_argument() {
         let src: &[u8] = b"Xabcd";
-        let mut region = [0_u8; 4];
+        let mut region = [0_u8; 4 + SLACK_LEN];
         let good = expected_call(src, region.as_mut_ptr(), 4);
         let changes: [fn(&mut Call); 10] = [
             |c| c.fuzz_safe = 0,
@@ -180,9 +196,10 @@ mod tests {
 
         for (c, expected) in iter::once((good, 4)).chain(refused) {
             // SAFETY: every call has `comp_buf` and `comp_buf_size` from the
-            // live `src`, and `raw_buf` and `raw_len` from the live `region`,
-            // which is disjoint from `src`. The marker dereferences no other
-            // pointer argument.
+            // live `src`, and `raw_buf` from the live `region`, which is
+            // disjoint from `src` and holds `raw_len` plus `SLACK_LEN`
+            // initialised bytes, as the marker's `# Safety` requires. The
+            // marker dereferences no other pointer argument.
             let returned = unsafe {
                 marker::decompress(
                     c.comp_buf,
@@ -202,6 +219,30 @@ mod tests {
                 )
             };
             assert_eq!(returned, expected, "{c:?}");
+        }
+    }
+
+    #[test]
+    fn marker_flips_only_within_the_slack() {
+        let cases: [(&[u8], isize, Range<usize>); 4] = [
+            (&[b'W', 63], 4, 4..4 + 64),
+            (&[b'W', 64], 0, 0..0),
+            (&[b'V', 0], 0, 4..5),
+            (b"W", 0, 0..0),
+        ];
+        for (src, expected, flipped) in cases {
+            let mut region: [u8; 4 + SLACK_LEN + 1] = array::from_fn(|i| u8::try_from(i).unwrap());
+            let mut want = region;
+            for byte in &mut want[flipped] {
+                *byte = !*byte;
+            }
+
+            assert_eq!(
+                marker_entry().call(src, &mut region, 4),
+                Some(expected),
+                "{src:?}"
+            );
+            assert_eq!(region, want, "{src:?}");
         }
     }
 }

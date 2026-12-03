@@ -9,23 +9,31 @@ const WRONG_FIXED_ARGUMENT: isize = -2;
 const UNREPRESENTABLE: isize = -3;
 const XOR_KEY: u8 = 0x5A;
 
+/// The slack length. It must equal the crate's `SLACK_LEN`, which this file cannot name.
+pub(crate) const SLACK_LEN: usize = 64;
+
 /// Returns -2 if any fixed argument is not Decision 7's. Otherwise answers
-/// by the source's first byte, and only `X` writes:
+/// by the source's first byte, and only `X`, `W` and `V` write:
 /// - `X`: if exactly `raw_len` bytes follow, writes each XOR 0x5A and
 ///   returns `raw_len`; otherwise writes nothing and returns 0;
+/// - `W`: flips (bitwise NOT) each byte from `raw_len` through `k` bytes
+///   past it, where `k` is the source's second byte, and returns `raw_len`;
+/// - `V`: makes the same flips and returns 0;
 /// - `S`: returns `raw_len - 1`;
 /// - `L`: returns `raw_len + 1`;
 /// - `N`: returns `-raw_len`;
 /// - `Z`, any other byte or an empty source: returns 0.
 ///
-/// A result that does not fit in an `isize` is returned as -3.
+/// `W` and `V` write nothing and return 0 when there is no second byte or
+/// `k` is not below [`SLACK_LEN`]. A result that does not fit in an `isize`,
+/// or a flip offset that does not fit in a `usize`, is returned as -3.
 ///
 /// # Safety
 ///
 /// `comp_buf` is null, or valid for reads of `comp_buf_size` initialised
-/// bytes that nothing writes during the call. `raw_buf` is valid for writes
-/// of `raw_len` bytes that nothing else accesses during the call. The two
-/// ranges do not overlap.
+/// bytes that nothing writes during the call. `raw_buf` is valid for reads
+/// and writes of `raw_len + SLACK_LEN` initialised bytes that nothing else
+/// accesses during the call. The two ranges do not overlap.
 pub(crate) unsafe extern "system" fn decompress(
     comp_buf: *const u8,
     comp_buf_size: usize,
@@ -70,12 +78,40 @@ pub(crate) unsafe extern "system" fn decompress(
                 return 0;
             }
             for (offset, byte) in payload.iter().enumerate() {
-                // SAFETY: `offset < payload.len() == raw_len`, and the caller
-                // guarantees `raw_buf` is valid for writes of `raw_len` bytes
-                // that nothing else accesses during the call.
+                // SAFETY: `offset < payload.len() == raw_len`, and by this
+                // fn's `# Safety` `raw_buf` is valid for reads and writes of
+                // `raw_len + SLACK_LEN` initialised bytes that nothing else
+                // accesses during the call.
                 unsafe { raw_buf.add(offset).write(byte ^ XOR_KEY) };
             }
             raw_len_plus(raw_len, 0)
+        }
+        Some((first @ (b'W' | b'V'), rest)) => {
+            let Some(&k) = rest.first() else {
+                return 0;
+            };
+            let k = usize::from(k);
+            if k >= SLACK_LEN {
+                return 0;
+            }
+            let Some(last) = raw_len.checked_add(k) else {
+                return UNREPRESENTABLE;
+            };
+            // SAFETY: `k < SLACK_LEN`, so every offset in `raw_len..=last` is
+            // below `raw_len + SLACK_LEN`, and by this fn's `# Safety`
+            // `raw_buf` is valid for reads and writes of that many initialised
+            // bytes, which nothing else accesses during the call.
+            unsafe {
+                for offset in raw_len..=last {
+                    let byte = raw_buf.add(offset);
+                    byte.write(!byte.read());
+                }
+            }
+            if *first == b'W' {
+                raw_len_plus(raw_len, 0)
+            } else {
+                0
+            }
         }
         Some((b'S', _)) => raw_len_plus(raw_len, -1),
         Some((b'L', _)) => raw_len_plus(raw_len, 1),

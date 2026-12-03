@@ -89,7 +89,10 @@ pub enum LoadError {
 pub enum DecodeError {
     /// The output buffer is not exactly the block's decoded length plus
     /// [`SLACK_LEN`](crate::SLACK_LEN), so the library was not called.
-    #[error("the Oodle output buffer is {len} bytes, not {raw_len} plus the canary slack")]
+    #[error(
+        "the Oodle output buffer is {len} bytes, not {raw_len} plus {} bytes of canary slack",
+        crate::SLACK_LEN
+    )]
     OutputLen {
         /// The block's decoded length.
         raw_len: usize,
@@ -107,6 +110,14 @@ pub enum DecodeError {
         expected: usize,
         /// What the library returned.
         returned: isize,
+    },
+    /// The library changed a byte of the canary slack past the block.
+    #[error("the Oodle library wrote into the canary slack, at least as far as slack byte {reach}")]
+    CanaryOverwritten {
+        /// How far past the block the furthest changed slack byte lies,
+        /// counting the first slack byte as 1. A write beyond the slack is
+        /// not seen, so it is at most `SLACK_LEN`.
+        reach: usize,
     },
 }
 
@@ -196,7 +207,7 @@ mod tests {
                     raw_len: 37,
                     len: 100,
                 },
-                "the Oodle output buffer is 100 bytes, not 37 plus the canary slack",
+                "the Oodle output buffer is 100 bytes, not 37 plus 64 bytes of canary slack",
             ),
             (
                 DecodeError::DecodeFailed,
@@ -208,6 +219,10 @@ mod tests {
                     returned: -1,
                 },
                 "the Oodle library returned -1 for a block of 256 bytes",
+            ),
+            (
+                DecodeError::CanaryOverwritten { reach: 64 },
+                "the Oodle library wrote into the canary slack, at least as far as slack byte 64",
             ),
         ];
         for (err, expected) in cases {
