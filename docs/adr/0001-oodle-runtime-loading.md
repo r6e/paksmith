@@ -103,10 +103,8 @@ every crate opts in with `[lints] workspace = true`.
    creates keeps other accounts out; a process of the same user is
    outside this gate, as in Threat model (a).
 
-   **Note 2026-12-02:** it keeps them out by mode bits only. On macOS an
-   access entry the directory inherits from its parent can still let
-   another account write it; see the Open questions row on who can write
-   `oodle/`.
+   **Note 2026-12-02:** it keeps them out by mode bits only; the Open
+   questions row on who can write `oodle/` says what that leaves open.
 
    On macOS a copy made with std's `fs::copy` keeps any quarantine
    attribute the source had. On Apple targets `fs::copy` calls
@@ -276,7 +274,7 @@ statements need checking, by the change that can make them false:
 | Windows on ARM64 with the x64 DLL. repak's Windows entry has no architecture condition, and CUE4Parse fetches x64 zips only. | Test on ARM64 hardware before any claim of support. |
 | The DLL's own dependencies under the search flags: whether the flags govern loads the DLL makes from its initialisation or after the load returns, and whether API sets, SxS manifests and Known DLLs still apply. | Load an allowlisted DLL on Windows; the test stub is not that DLL. |
 | Whether the Windows handle held without write or delete sharing blocks the load itself. | The test stub's run on Windows CI. |
-| Who can write `<config_dir>/paksmith/oodle/`: on Windows, where Decision 4's flags make it the first directory searched for the DLL's dependencies,[^8] and on any OS when the directory already exists or `PAKSMITH_CONFIG_DIR` puts it under a parent another account controls. | Decided with the private-copy PR. **Settled 2026-12-02:** on Unix paksmith creates `oodle/` with mode 0700, and any missing parent with the default mode. It refuses an existing `oodle/` that is a symlink, a junction or not a directory, or on Unix one whose mode grants group or others any access, and never changes that mode. It checks no ACL, owner or ancestor on any OS, because SECURITY.md's threat model excludes an untrusted operator on the same machine. So an account that can write a parent of `oodle/` can replace it, and on macOS an access entry `oodle/` inherits from its parent can let another account write it. On Windows std passes no security attributes, so `oodle\` inherits its parent's ACLs where the file system supports ACLs,[^13][^14] and any account they let write `oodle\` can place the DLL's dependencies there. |
+| Who can write `<config_dir>/paksmith/oodle/`: on Windows, where Decision 4's flags make it the first directory searched for the DLL's dependencies,[^8] and on any OS when the directory already exists or `PAKSMITH_CONFIG_DIR` puts it under a parent another account controls. | Decided with the private-copy PR. **Settled 2026-12-02:** paksmith creates `oodle/`, asking for mode 0700 on Unix, and any missing parent with the default mode. It refuses an `oodle/` that is a symlink, a junction or not a directory, or on Unix one whose permission bits are not exactly 0700, such as one the umask narrowed, and never changes that mode. It checks no ACL, owner or ancestor on any OS, because SECURITY.md's threat model excludes an untrusted operator on the same machine. So an account that can write a parent of `oodle/` can replace it, and on macOS an access entry `oodle/` inherits from its parent can let another account write it. On Windows std passes no security attributes, so `oodle\` inherits its parent's ACLs where the file system supports ACLs,[^13][^14] and any account they let write `oodle\` can place the DLL's dependencies there. |
 | Who can write `<config_dir>/paksmith/oodle.toml`, which holds the library path and the pins, when it already exists or `PAKSMITH_CONFIG_DIR` puts it under a parent another account controls. | Decided with the settings PR. |
 | rawLen semantics: short returns, writes past rawLen, and how much slack is needed. | paksmith's handling is pinned against the test stub; the library's own behaviour needs a local run against a real one. |
 | What fuzzSafe = 1 guarantees on a crafted stream. | No source available here settles it; the threat model assumes nothing from it. |
