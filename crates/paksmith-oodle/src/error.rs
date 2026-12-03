@@ -35,6 +35,28 @@ pub enum LoadError {
     /// The paksmith config directory contains a NUL byte.
     #[error("the paksmith config directory contains a NUL byte")]
     ConfigDirInteriorNul,
+    /// Creating the private copy directory or a missing parent, or reading
+    /// the directory's metadata, failed.
+    #[error("cannot prepare the Oodle library's private copy directory: {message}")]
+    CopyDirIo {
+        /// Kind of the underlying [`io::Error`].
+        kind: io::ErrorKind,
+        /// Display string of the underlying error.
+        message: String,
+    },
+    /// The private copy directory is a symlink, a junction or not a
+    /// directory.
+    #[error(
+        "the Oodle library's private copy directory is a symlink, a junction or not a directory"
+    )]
+    CopyDirNotADirectory,
+    /// The private copy directory's permission bits are not exactly 0700.
+    /// Only Unix raises it.
+    #[error("the Oodle library's private copy directory has mode {mode:03o}, not 700")]
+    CopyDirWrongMode {
+        /// Its permission bits.
+        mode: u32,
+    },
 }
 
 #[cfg(test)]
@@ -71,6 +93,22 @@ mod tests {
             (
                 LoadError::ConfigDirInteriorNul,
                 "the paksmith config directory contains a NUL byte",
+            ),
+            (
+                LoadError::CopyDirIo {
+                    kind: io::ErrorKind::PermissionDenied,
+                    message: "Permission denied (os error 13)".to_owned(),
+                },
+                "cannot prepare the Oodle library's private copy directory: \
+                 Permission denied (os error 13)",
+            ),
+            (
+                LoadError::CopyDirNotADirectory,
+                "the Oodle library's private copy directory is a symlink, a junction or not a directory",
+            ),
+            (
+                LoadError::CopyDirWrongMode { mode: 0o057 },
+                "the Oodle library's private copy directory has mode 057, not 700",
             ),
         ];
         for (err, expected) in cases {
