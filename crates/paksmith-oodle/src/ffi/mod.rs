@@ -1,8 +1,4 @@
 //! The boundary to a user-supplied Oodle library (ADR 0001, Decisions 2 and 7).
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the decoder calls Entry::call from the next PR")
-)]
 
 use std::ffi::c_void;
 use std::ptr;
@@ -82,10 +78,21 @@ impl Entry {
 }
 
 #[cfg(test)]
+pub(crate) mod marker;
+#[cfg(test)]
 pub(crate) mod recording;
+
+/// An [`Entry`] that calls [`marker::decompress`], kept here because
+/// marker.rs names nothing in this crate.
+#[cfg(test)]
+pub(crate) fn marker_entry() -> Entry {
+    Entry(marker::decompress)
+}
 
 #[cfg(test)]
 mod tests {
+    use std::iter;
+
     use super::recording::{self, Call, RECORDED_RESULT};
     use super::*;
 
@@ -146,5 +153,55 @@ mod tests {
             recording::take_last_call(),
             Some(expected_call(src, raw_buf, 32))
         );
+    }
+
+    #[test]
+    fn marker_refuses_any_other_fixed_argument() {
+        let src: &[u8] = b"Xabcd";
+        let mut region = [0_u8; 4];
+        let good = expected_call(src, region.as_mut_ptr(), 4);
+        let changes: [fn(&mut Call); 10] = [
+            |c| c.fuzz_safe = 0,
+            |c| c.check_crc = 1,
+            |c| c.verbosity = 1,
+            |c| c.dec_buf_base = ptr::dangling_mut(),
+            |c| c.dec_buf_size = 1,
+            |c| c.fp_callback = ptr::dangling_mut(),
+            |c| c.callback_user_data = ptr::dangling_mut(),
+            |c| c.decoder_memory = ptr::dangling_mut(),
+            |c| c.decoder_memory_size = 1,
+            |c| c.thread_phase = 0,
+        ];
+        let refused = changes.map(|change| {
+            let mut call = good;
+            change(&mut call);
+            (call, -2)
+        });
+
+        for (c, expected) in iter::once((good, 4)).chain(refused) {
+            // SAFETY: every call has `comp_buf` and `comp_buf_size` from the
+            // live `src`, and `raw_buf` and `raw_len` from the live `region`,
+            // which is disjoint from `src`. The marker dereferences no other
+            // pointer argument.
+            let returned = unsafe {
+                marker::decompress(
+                    c.comp_buf,
+                    c.comp_buf_size,
+                    c.raw_buf,
+                    c.raw_len,
+                    c.fuzz_safe,
+                    c.check_crc,
+                    c.verbosity,
+                    c.dec_buf_base,
+                    c.dec_buf_size,
+                    c.fp_callback,
+                    c.callback_user_data,
+                    c.decoder_memory,
+                    c.decoder_memory_size,
+                    c.thread_phase,
+                )
+            };
+            assert_eq!(returned, expected, "{c:?}");
+        }
     }
 }

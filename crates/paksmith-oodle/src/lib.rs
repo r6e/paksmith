@@ -5,6 +5,7 @@
 #![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
 
 mod copy;
+mod decoder;
 mod digest;
 mod error;
 #[allow(
@@ -15,6 +16,7 @@ mod ffi;
 mod path;
 
 pub use copy::{CopyDir, VerifiedCopy};
+pub use decoder::{Decoder, SLACK_LEN};
 pub use digest::{DigestParseError, Sha256Digest};
-pub use error::LoadError;
+pub use error::{DecodeError, LoadError};
 pub use path::LibraryPath;

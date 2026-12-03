@@ -81,6 +81,35 @@ pub enum LoadError {
     CopyNotAFile,
 }
 
+/// Why paksmith cannot decode an Oodle block.
+///
+/// It is exhaustive, so a `match` with no wildcard arm stops compiling
+/// when a variant is added. No variant carries a path or output bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum DecodeError {
+    /// The output buffer is not exactly the block's decoded length plus
+    /// [`SLACK_LEN`](crate::SLACK_LEN), so the library was not called.
+    #[error("the Oodle output buffer is {len} bytes, not {raw_len} plus the canary slack")]
+    OutputLen {
+        /// The block's decoded length.
+        raw_len: usize,
+        /// The output buffer's length.
+        len: usize,
+    },
+    /// The library returned 0.
+    #[error("the Oodle library failed to decode the block")]
+    DecodeFailed,
+    /// The library returned something other than 0 or the block's decoded
+    /// length.
+    #[error("the Oodle library returned {returned} for a block of {expected} bytes")]
+    SizeMismatch {
+        /// The block's decoded length.
+        expected: usize,
+        /// What the library returned.
+        returned: isize,
+    },
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -152,6 +181,33 @@ mod tests {
             (
                 LoadError::CopyNotAFile,
                 "the Oodle library's private copy is not a regular file",
+            ),
+        ];
+        for (err, expected) in cases {
+            assert_eq!(err.to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn decode_error_display_is_wire_stable() {
+        let cases = [
+            (
+                DecodeError::OutputLen {
+                    raw_len: 37,
+                    len: 100,
+                },
+                "the Oodle output buffer is 100 bytes, not 37 plus the canary slack",
+            ),
+            (
+                DecodeError::DecodeFailed,
+                "the Oodle library failed to decode the block",
+            ),
+            (
+                DecodeError::SizeMismatch {
+                    expected: 256,
+                    returned: -1,
+                },
+                "the Oodle library returned -1 for a block of 256 bytes",
             ),
         ];
         for (err, expected) in cases {
