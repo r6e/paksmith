@@ -1,5 +1,5 @@
 use std::env::consts::DLL_SUFFIX;
-use std::fs::{self, DirBuilder};
+use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -72,6 +72,77 @@ impl CopyDir {
         }
         Ok(())
     }
+
+    /// Opens the copy named for `digest` and hashes it through the handle,
+    /// which a [`VerifiedCopy`] keeps if the bytes match. A file check before
+    /// the open stops a FIFO already at the name from blocking the open, but
+    /// on Unix a FIFO swapped in after that check still blocks it. On Windows
+    /// the open does not follow a symlink, so a symlink to a file is refused.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "CopyDir::verified_copy calls it from the next slice"
+        )
+    )]
+    fn open_verified(&self, digest: Sha256Digest) -> Result<VerifiedCopy, LoadError> {
+        let path = self.copy_path(digest);
+        if !fs::metadata(&path).map_err(copy_io)?.is_file() {
+            return Err(LoadError::CopyNotAFile);
+        }
+        let mut options = OpenOptions::new();
+        let _ = options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // Windows SDK values; std does not export them.
+            const FILE_SHARE_READ: u32 = 0x1;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            let _ = options.share_mode(FILE_SHARE_READ);
+            let _ = options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        let mut handle = options.open(&path).map_err(copy_io)?;
+        if !handle.metadata().map_err(copy_io)?.is_file() {
+            return Err(LoadError::CopyNotAFile);
+        }
+        let found = Sha256Digest::of_reader(&mut handle).map_err(copy_io)?;
+        if found != digest {
+            return Err(LoadError::CopyMismatch {
+                expected: digest,
+                found,
+            });
+        }
+        Ok(VerifiedCopy {
+            _handle: handle,
+            path,
+            digest,
+        })
+    }
+}
+
+/// A private copy whose bytes hashed to the expected digest through the
+/// handle this value holds. On Windows that handle is on the file at the
+/// copy's name and shares only read access, so while it is held, opens that
+/// ask for write or delete access to that file fail. On Unix it does not bind
+/// what a later open by path maps (ADR 0001, Decision 5).
+#[derive(Debug)]
+#[must_use = "dropping it releases the handle the copy was verified through"]
+pub struct VerifiedCopy {
+    _handle: File,
+    path: PathBuf,
+    digest: Sha256Digest,
+}
+
+impl VerifiedCopy {
+    /// The copy's path, as [`CopyDir::copy_path`] names it.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// SHA-256 of the bytes read through the held handle.
+    pub fn digest(&self) -> Sha256Digest {
+        self.digest
+    }
 }
 
 #[allow(clippy::needless_pass_by_value)] // by value so callers write `map_err(copy_dir_io)`
@@ -82,9 +153,19 @@ fn copy_dir_io(e: io::Error) -> LoadError {
     }
 }
 
+#[allow(clippy::needless_pass_by_value)] // by value so callers write `map_err(copy_io)`
+fn copy_io(e: io::Error) -> LoadError {
+    LoadError::CopyIo {
+        kind: e.kind(),
+        message: e.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const LIBRARY: &[u8] = b"library bytes";
 
     /// A [`CopyDir`] under `<tempdir>/cfg/paksmith`, whose parents are
     /// missing.
@@ -107,6 +188,41 @@ mod tests {
     #[cfg(unix)]
     fn set_mode(path: &Path, mode: u32) {
         fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn digest_of(bytes: &[u8]) -> Sha256Digest {
+        Sha256Digest::of_reader(&mut &bytes[..]).unwrap()
+    }
+
+    /// An ensured [`CopyDir`] under `tempdir`, with the digest of [`LIBRARY`].
+    fn ensured_dir_in(tempdir: &Path) -> (CopyDir, Sha256Digest) {
+        let dir = copy_dir_in(tempdir);
+        dir.ensure().unwrap();
+        (dir, digest_of(LIBRARY))
+    }
+
+    /// [`ensured_dir_in`], with [`LIBRARY`] written as the copy named for its digest.
+    fn planted_in(tempdir: &Path) -> (CopyDir, Sha256Digest) {
+        let (dir, digest) = ensured_dir_in(tempdir);
+        fs::write(dir.copy_path(digest), LIBRARY).unwrap();
+        (dir, digest)
+    }
+
+    fn assert_missing(dir: &CopyDir, digest: Sha256Digest) {
+        let message = fs::metadata(dir.copy_path(digest)).unwrap_err().to_string();
+        assert_eq!(
+            dir.open_verified(digest).unwrap_err(),
+            LoadError::CopyIo {
+                kind: io::ErrorKind::NotFound,
+                message,
+            }
+        );
+    }
+
+    fn assert_verified(dir: &CopyDir, digest: Sha256Digest) {
+        let verified = dir.open_verified(digest).unwrap();
+        assert_eq!(verified.path(), dir.copy_path(digest));
+        assert_eq!(verified.digest(), digest);
     }
 
     #[test]
@@ -313,5 +429,188 @@ mod tests {
                 message: expected.to_string(),
             })
         );
+    }
+
+    #[test]
+    fn matching_copy_verifies_through_its_handle() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let (dir, digest) = planted_in(tempdir.path());
+
+        assert_verified(&dir, digest);
+    }
+
+    #[test]
+    fn tampered_copy_is_refused() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let (dir, digest) = planted_in(tempdir.path());
+        drop(dir.open_verified(digest).unwrap());
+        let path = dir.copy_path(digest);
+        fs::write(&path, b"tampered").unwrap();
+
+        assert_eq!(
+            dir.open_verified(digest).unwrap_err(),
+            LoadError::CopyMismatch {
+                expected: digest,
+                found: digest_of(b"tampered"),
+            }
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"tampered");
+    }
+
+    #[test]
+    fn missing_copy_is_copy_io_not_found() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let (dir, digest) = ensured_dir_in(tempdir.path());
+
+        assert_missing(&dir, digest);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_symlink_at_the_copy_name_reads_as_missing() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let (dir, digest) = ensured_dir_in(tempdir.path());
+        let path = dir.copy_path(digest);
+        std::os::unix::fs::symlink(tempdir.path().join("missing"), &path).unwrap();
+
+        assert_missing(&dir, digest);
+        assert!(fs::symlink_metadata(&path).unwrap().is_symlink());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_to_a_matching_copy_is_followed() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let (dir, digest) = ensured_dir_in(tempdir.path());
+        let real = tempdir.path().join("real");
+        fs::write(&real, LIBRARY).unwrap();
+        std::os::unix::fs::symlink(&real, dir.copy_path(digest)).unwrap();
+
+        assert_verified(&dir, digest);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_copy_is_copy_io_permission_denied() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let (dir, digest) = planted_in(tempdir.path());
+        let path = dir.copy_path(digest);
+        set_mode(&path, 0o000);
+
+        let expected = File::open(&path).unwrap_err();
+        assert_eq!(expected.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            dir.open_verified(digest).unwrap_err(),
+            LoadError::CopyIo {
+                kind: expected.kind(),
+                message: expected.to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn directory_at_the_copy_name_is_not_a_file() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let (dir, digest) = ensured_dir_in(tempdir.path());
+        let path = dir.copy_path(digest);
+        fs::create_dir(&path).unwrap();
+
+        assert_eq!(
+            dir.open_verified(digest).unwrap_err(),
+            LoadError::CopyNotAFile
+        );
+        assert!(fs::symlink_metadata(&path).unwrap().is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn device_at_the_copy_name_is_not_a_file() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let (dir, digest) = ensured_dir_in(tempdir.path());
+        std::os::unix::fs::symlink("/dev/null", dir.copy_path(digest)).unwrap();
+
+        assert_eq!(
+            dir.open_verified(digest).unwrap_err(),
+            LoadError::CopyNotAFile
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_at_the_copy_name_is_not_a_file() {
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::Duration;
+
+        const DEADLINE: Duration = Duration::from_secs(10);
+        let tempdir = tempfile::tempdir().unwrap();
+        let (dir, digest) = ensured_dir_in(tempdir.path());
+        let path = dir.copy_path(digest);
+        let status = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo: {status}");
+
+        let (sender, receiver) = mpsc::channel();
+        let _ = thread::spawn(move || {
+            let _ = sender.send(dir.open_verified(digest).map(|copy| copy.digest()));
+        });
+        assert_eq!(
+            receiver.recv_timeout(DEADLINE),
+            Ok(Err(LoadError::CopyNotAFile))
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn symlink_at_the_copy_name_is_refused() {
+        const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
+        let tempdir = tempfile::tempdir().unwrap();
+        let (dir, digest) = ensured_dir_in(tempdir.path());
+        let real = tempdir.path().join("real");
+        fs::write(&real, LIBRARY).unwrap();
+        let path = dir.copy_path(digest);
+        if let Err(e) = std::os::windows::fs::symlink_file(&real, &path) {
+            assert_eq!(e.raw_os_error(), Some(ERROR_PRIVILEGE_NOT_HELD), "{e}");
+            eprintln!("skipped: this account may not create symlinks ({e})");
+            return;
+        }
+
+        assert_eq!(
+            dir.open_verified(digest).unwrap_err(),
+            LoadError::CopyNotAFile
+        );
+        assert!(fs::symlink_metadata(&path).unwrap().is_symlink());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn held_copy_admits_readers_only() {
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        let tempdir = tempfile::tempdir().unwrap();
+        let (dir, digest) = planted_in(tempdir.path());
+        let path = dir.copy_path(digest);
+        let other = path.with_extension("other");
+
+        let held = dir.open_verified(digest).unwrap();
+        let write = OpenOptions::new().write(true).open(&path).unwrap_err();
+        assert_eq!(write.raw_os_error(), Some(ERROR_SHARING_VIOLATION));
+        assert!(fs::remove_file(&path).is_err());
+        assert!(fs::rename(&path, path.with_extension("moved")).is_err());
+        fs::write(&other, b"other").unwrap();
+        assert!(fs::rename(&other, &path).is_err());
+        drop(dir.open_verified(digest).unwrap());
+        drop(held);
+
+        assert_eq!(fs::read(&other).unwrap(), b"other");
+        drop(OpenOptions::new().write(true).open(&path).unwrap());
+        fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn verified_copy_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<VerifiedCopy>();
     }
 }

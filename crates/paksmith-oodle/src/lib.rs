@@ -9,7 +9,7 @@ mod digest;
 mod error;
 mod path;
 
-pub use copy::CopyDir;
+pub use copy::{CopyDir, VerifiedCopy};
 pub use digest::{DigestParseError, Sha256Digest};
 pub use error::LoadError;
 pub use path::LibraryPath;

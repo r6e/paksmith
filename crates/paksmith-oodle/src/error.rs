@@ -1,5 +1,7 @@
 use std::io;
 
+use crate::Sha256Digest;
+
 /// Why paksmith cannot use an Oodle library.
 ///
 /// It is exhaustive, so a `match` with no wildcard arm stops compiling
@@ -57,6 +59,26 @@ pub enum LoadError {
         /// Its permission bits.
         mode: u32,
     },
+    /// Reading the private copy's metadata, opening it or reading it
+    /// failed. A missing copy is kind NotFound.
+    #[error("I/O error on the Oodle library's private copy: {message}")]
+    CopyIo {
+        /// Kind of the underlying [`io::Error`].
+        kind: io::ErrorKind,
+        /// Display string of the underlying error.
+        message: String,
+    },
+    /// The private copy's bytes do not hash to the digest it is named for.
+    #[error("the Oodle library's private copy has SHA-256 {found}, not {expected}")]
+    CopyMismatch {
+        /// The digest the copy is named for.
+        expected: Sha256Digest,
+        /// SHA-256 of the copy's bytes.
+        found: Sha256Digest,
+    },
+    /// What is at the private copy's name is not a regular file.
+    #[error("the Oodle library's private copy is not a regular file")]
+    CopyNotAFile,
 }
 
 #[cfg(test)]
@@ -109,6 +131,27 @@ mod tests {
             (
                 LoadError::CopyDirWrongMode { mode: 0o057 },
                 "the Oodle library's private copy directory has mode 057, not 700",
+            ),
+            (
+                LoadError::CopyIo {
+                    kind: io::ErrorKind::NotFound,
+                    message: "No such file or directory (os error 2)".to_owned(),
+                },
+                "I/O error on the Oodle library's private copy: \
+                 No such file or directory (os error 2)",
+            ),
+            (
+                LoadError::CopyMismatch {
+                    expected: "22".repeat(32).parse().unwrap(),
+                    found: "11".repeat(32).parse().unwrap(),
+                },
+                "the Oodle library's private copy has SHA-256 \
+                 1111111111111111111111111111111111111111111111111111111111111111, \
+                 not 2222222222222222222222222222222222222222222222222222222222222222",
+            ),
+            (
+                LoadError::CopyNotAFile,
+                "the Oodle library's private copy is not a regular file",
             ),
         ];
         for (err, expected) in cases {
