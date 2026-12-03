@@ -4,7 +4,8 @@ use crate::DecodeError;
 use crate::ffi::Entry;
 
 /// Bytes of slack that [`Decoder::decompress`] needs after a block's decoded
-/// length: ADR 0001 Decision 7's canary slack.
+/// length: ADR 0001 Decision 7's canary slack, which nothing checks yet. How
+/// much slack a real Oodle library needs is an open question in the ADR.
 pub const SLACK_LEN: usize = 64;
 
 /// Decodes Oodle blocks through `OodleLZ_Decompress`. paksmith takes no lock
