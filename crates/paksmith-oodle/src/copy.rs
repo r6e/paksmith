@@ -10,8 +10,6 @@ use crate::{LoadError, Sha256Digest};
 
 #[cfg(unix)]
 const OWNER_ONLY: u32 = 0o700;
-#[cfg(unix)]
-const GROUP_AND_OTHER: u32 = 0o077;
 
 /// `<config_dir>/paksmith/oodle`, the directory that holds paksmith's
 /// private copies of Oodle libraries (ADR 0001, Decision 5).
@@ -44,11 +42,11 @@ impl CopyDir {
         self.0.join(format!("{digest}{DLL_SUFFIX}"))
     }
 
-    /// Creates [`Self::path`] if it is absent, with mode 0700 on Unix, and any
-    /// missing parent with the default mode, then checks it: it must be a
-    /// directory, not a symlink or junction, and on Unix have no group or
-    /// other permission bits. ACLs are not checked. An existing directory is
-    /// never changed.
+    /// Creates [`Self::path`] if it is absent, asking for mode 0700 on Unix,
+    /// and any missing parent with the default mode, then checks it: it must
+    /// be a directory, not a symlink or junction, and on Unix have permission
+    /// bits exactly 0700, so one the umask narrowed is refused. ACLs and the
+    /// owner are not checked, and no directory's mode is ever changed.
     pub fn ensure(&self) -> Result<(), LoadError> {
         if let Some(parent) = self.0.parent() {
             fs::create_dir_all(parent).map_err(copy_dir_io)?;
@@ -68,8 +66,8 @@ impl CopyDir {
         #[cfg(unix)]
         {
             let mode = metadata.permissions().mode() & 0o777;
-            if mode & GROUP_AND_OTHER != 0 {
-                return Err(LoadError::CopyDirNotOwnerOnly { mode });
+            if mode != OWNER_ONLY {
+                return Err(LoadError::CopyDirWrongMode { mode });
             }
         }
         Ok(())
@@ -174,19 +172,38 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn copy_dir_open_to_group_or_others_is_refused_unchanged() {
-        for mode in [0o740, 0o720, 0o710, 0o704, 0o702, 0o701, 0o777] {
-            let tempdir = tempfile::tempdir().unwrap();
-            let dir = copy_dir_in(tempdir.path());
-            fs::create_dir_all(dir.path()).unwrap();
+    fn copy_dir_with_another_mode_is_refused_unchanged() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let dir = copy_dir_in(tempdir.path());
+        fs::create_dir_all(dir.path()).unwrap();
+        for mode in [
+            0o740, 0o720, 0o710, 0o704, 0o702, 0o701, 0o777, 0o600, 0o500, 0o300,
+        ] {
             fs::set_permissions(dir.path(), fs::Permissions::from_mode(mode)).unwrap();
             assert_eq!(
                 dir.ensure(),
-                Err(LoadError::CopyDirNotOwnerOnly { mode }),
+                Err(LoadError::CopyDirWrongMode { mode }),
                 "mode {mode:03o}"
             );
             assert_eq!(mode_of(dir.path()), mode, "mode {mode:03o}");
         }
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn special_bits_beside_0700_are_ignored() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let dir = copy_dir_in(tempdir.path());
+        fs::create_dir_all(dir.path()).unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o1700)).unwrap();
+
+        assert_eq!(dir.ensure(), Ok(()));
+        let mode = fs::symlink_metadata(dir.path())
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o7777, 0o1700, "mode {mode:o}");
     }
 
     #[cfg(unix)]

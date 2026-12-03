@@ -50,13 +50,10 @@ pub enum LoadError {
         "the Oodle library's private copy directory is a symlink, a junction or not a directory"
     )]
     CopyDirNotADirectory,
-    /// The private copy directory grants group or others some access. Only
-    /// Unix raises it.
-    #[error(
-        "the Oodle library's private copy directory has mode {mode:03o}, \
-         which grants access beyond its owner"
-    )]
-    CopyDirNotOwnerOnly {
+    /// The private copy directory's permission bits are not exactly 0700.
+    /// Only Unix raises it.
+    #[error("the Oodle library's private copy directory has mode {mode:03o}, not 700")]
+    CopyDirWrongMode {
         /// Its permission bits.
         mode: u32,
     },
@@ -110,9 +107,8 @@ mod tests {
                 "the Oodle library's private copy directory is a symlink, a junction or not a directory",
             ),
             (
-                LoadError::CopyDirNotOwnerOnly { mode: 0o057 },
-                "the Oodle library's private copy directory has mode 057, \
-                 which grants access beyond its owner",
+                LoadError::CopyDirWrongMode { mode: 0o057 },
+                "the Oodle library's private copy directory has mode 057, not 700",
             ),
         ];
         for (err, expected) in cases {
