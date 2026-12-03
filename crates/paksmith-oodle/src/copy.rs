@@ -208,15 +208,17 @@ mod tests {
     fn junction_copy_dir_is_refused() {
         let tempdir = tempfile::tempdir().unwrap();
         let dir = copy_dir_with_parent(tempdir.path());
-        let target = tempdir.path().join("elsewhere");
-        fs::create_dir(&target).unwrap();
+        let parent = dir.path().parent().unwrap();
+        fs::create_dir(parent.join("elsewhere")).unwrap();
+        // Relative names keep the temp path, which cmd would parse, off its command line.
         let status = std::process::Command::new("cmd")
-            .args(["/C", "mklink", "/J"])
-            .arg(dir.path())
-            .arg(&target)
+            .args(["/C", "mklink", "/J", "oodle", "elsewhere"])
+            .current_dir(parent)
             .status()
             .unwrap();
         assert!(status.success(), "mklink /J failed: {status}");
+        assert!(fs::symlink_metadata(dir.path()).unwrap().is_symlink());
+        assert!(fs::metadata(dir.path()).unwrap().is_dir());
 
         assert_eq!(dir.ensure(), Err(LoadError::CopyDirNotADirectory));
     }
