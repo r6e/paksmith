@@ -104,6 +104,11 @@ mod tests {
         fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777
     }
 
+    #[cfg(unix)]
+    fn set_mode(path: &Path, mode: u32) {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
     #[test]
     fn relative_config_base_is_refused_for_the_copy() {
         for path in ["", "paksmith", "cfg/paksmith"] {
@@ -179,7 +184,7 @@ mod tests {
         for mode in [
             0o740, 0o720, 0o710, 0o704, 0o702, 0o701, 0o777, 0o600, 0o500, 0o300,
         ] {
-            fs::set_permissions(dir.path(), fs::Permissions::from_mode(mode)).unwrap();
+            set_mode(dir.path(), mode);
             assert_eq!(
                 dir.ensure(),
                 Err(LoadError::CopyDirWrongMode { mode }),
@@ -187,7 +192,7 @@ mod tests {
             );
             assert_eq!(mode_of(dir.path()), mode, "mode {mode:03o}");
         }
-        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        set_mode(dir.path(), 0o700);
     }
 
     #[cfg(unix)]
@@ -196,7 +201,7 @@ mod tests {
         let tempdir = tempfile::tempdir().unwrap();
         let dir = copy_dir_in(tempdir.path());
         fs::create_dir_all(dir.path()).unwrap();
-        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o1700)).unwrap();
+        set_mode(dir.path(), 0o1700);
 
         assert_eq!(dir.ensure(), Ok(()));
         let mode = fs::symlink_metadata(dir.path())
@@ -213,7 +218,7 @@ mod tests {
         let dir = copy_dir_with_parent(tempdir.path());
         let target = tempdir.path().join("elsewhere");
         fs::create_dir(&target).unwrap();
-        fs::set_permissions(&target, fs::Permissions::from_mode(OWNER_ONLY)).unwrap();
+        set_mode(&target, OWNER_ONLY);
         std::os::unix::fs::symlink(&target, dir.path()).unwrap();
 
         assert_eq!(dir.ensure(), Err(LoadError::CopyDirNotADirectory));
@@ -256,11 +261,11 @@ mod tests {
         let tempdir = tempfile::tempdir().unwrap();
         let dir = copy_dir_with_parent(tempdir.path());
         let base = dir.path().parent().unwrap();
-        fs::set_permissions(base, fs::Permissions::from_mode(0o500)).unwrap();
+        set_mode(base, 0o500);
 
         let probe = fs::create_dir(dir.path());
         let result = dir.ensure();
-        fs::set_permissions(base, fs::Permissions::from_mode(0o700)).unwrap();
+        set_mode(base, 0o700);
 
         let expected = probe.unwrap_err();
         assert_eq!(expected.kind(), io::ErrorKind::PermissionDenied);
