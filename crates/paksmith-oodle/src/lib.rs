@@ -7,6 +7,11 @@
 mod copy;
 mod digest;
 mod error;
+#[allow(
+    unsafe_code,
+    reason = "ADR 0001, Decision 2: the FFI is this crate's only unsafe code"
+)]
+mod ffi;
 mod path;
 
 pub use copy::{CopyDir, VerifiedCopy};
