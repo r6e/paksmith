@@ -196,6 +196,44 @@ mod tests {
     }
 
     #[cfg(unix)]
+    const UMASK_CHILD_BASE: &str = "PAKSMITH_OODLE_TEST_UMASK_CHILD_BASE";
+
+    #[cfg(unix)]
+    #[test]
+    fn created_copy_dir_narrowed_by_the_umask_is_refused() {
+        // The child this test starts below, under umask 0200, takes this branch.
+        if let Some(base) = std::env::var_os(UMASK_CHILD_BASE) {
+            let dir = CopyDir::new(Path::new(&base)).unwrap();
+            assert_eq!(
+                dir.ensure(),
+                Err(LoadError::CopyDirWrongMode { mode: 0o500 })
+            );
+            return;
+        }
+        let tempdir = tempfile::tempdir().unwrap();
+        let dir = copy_dir_with_parent(tempdir.path());
+        let output = std::process::Command::new("sh")
+            .args([
+                "-c",
+                "umask 0200 && exec \"$0\" --exact \
+                 copy::tests::created_copy_dir_narrowed_by_the_umask_is_refused",
+            ])
+            .arg(std::env::current_exe().unwrap())
+            .env(UMASK_CHILD_BASE, dir.path().parent().unwrap())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "child: {}\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        // Only a child that ran ensure can have made the directory.
+        assert_eq!(mode_of(dir.path()), 0o500);
+    }
+
+    #[cfg(unix)]
     #[test]
     fn special_bits_beside_0700_are_ignored() {
         let tempdir = tempfile::tempdir().unwrap();
@@ -265,7 +303,6 @@ mod tests {
 
         let probe = fs::create_dir(dir.path());
         let result = dir.ensure();
-        set_mode(base, 0o700);
 
         let expected = probe.unwrap_err();
         assert_eq!(expected.kind(), io::ErrorKind::PermissionDenied);
