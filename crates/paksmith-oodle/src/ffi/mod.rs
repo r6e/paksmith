@@ -104,7 +104,6 @@ pub(crate) fn marker_entry() -> Entry {
 mod tests {
     use std::array;
     use std::iter;
-    use std::ops::Range;
 
     use super::recording::{self, Call, RECORDED_RESULT};
     use super::*;
@@ -224,17 +223,17 @@ mod tests {
 
     #[test]
     fn marker_flips_only_within_the_slack() {
-        let cases: [(&[u8], isize, Range<usize>); 4] = [
-            (&[b'W', 63], 4, 4..4 + 64),
-            (&[b'W', 64], 0, 0..0),
-            (&[b'V', 0], 0, 4..5),
-            (b"W", 0, 0..0),
+        let cases: [(&[u8], isize, &[usize]); 4] = [
+            (&[b'W', 0, 63], 4, &[4, 67]),
+            (&[b'W', 0, 64], 0, &[]),
+            (&[b'V', 0], 0, &[4]),
+            (b"W", 0, &[]),
         ];
         for (src, expected, flipped) in cases {
             let mut region: [u8; 4 + SLACK_LEN + 1] = array::from_fn(|i| u8::try_from(i).unwrap());
             let mut want = region;
-            for byte in &mut want[flipped] {
-                *byte = !*byte;
+            for &i in flipped {
+                want[i] = !want[i];
             }
 
             assert_eq!(

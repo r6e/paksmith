@@ -16,17 +16,17 @@ pub(crate) const SLACK_LEN: usize = 64;
 /// by the source's first byte, and only `X`, `W` and `V` write:
 /// - `X`: if exactly `raw_len` bytes follow, writes each XOR 0x5A and
 ///   returns `raw_len`; otherwise writes nothing and returns 0;
-/// - `W`: flips (bitwise NOT) each byte from `raw_len` through `k` bytes
-///   past it, where `k` is the source's second byte, and returns `raw_len`;
+/// - `W`: flips (bitwise NOT) the byte `k` bytes past `raw_len` for each
+///   later source byte `k`, and returns `raw_len`;
 /// - `V`: makes the same flips and returns 0;
 /// - `S`: returns `raw_len - 1`;
 /// - `L`: returns `raw_len + 1`;
 /// - `N`: returns `-raw_len`;
 /// - `Z`, any other byte or an empty source: returns 0.
 ///
-/// `W` and `V` write nothing and return 0 when there is no second byte or
-/// `k` is not below [`SLACK_LEN`]. A result that does not fit in an `isize`,
-/// or a flip offset that does not fit in a `usize`, is returned as -3.
+/// `W` and `V` write nothing and return 0 when no byte follows the first or
+/// any that does is not below [`SLACK_LEN`]. A result that does not fit in
+/// an `isize` is returned as -3.
 ///
 /// # Safety
 ///
@@ -86,24 +86,18 @@ pub(crate) unsafe extern "system" fn decompress(
             }
             raw_len_plus(raw_len, 0)
         }
-        Some((first @ (b'W' | b'V'), rest)) => {
-            let Some(&k) = rest.first() else {
-                return 0;
-            };
-            let k = usize::from(k);
-            if k >= SLACK_LEN {
+        Some((first @ (b'W' | b'V'), ks)) => {
+            if ks.is_empty() || ks.iter().any(|&k| usize::from(k) >= SLACK_LEN) {
                 return 0;
             }
-            let Some(last) = raw_len.checked_add(k) else {
-                return UNREPRESENTABLE;
-            };
-            // SAFETY: `k < SLACK_LEN`, so every offset in `raw_len..=last` is
-            // below `raw_len + SLACK_LEN`, and by this fn's `# Safety`
-            // `raw_buf` is valid for reads and writes of that many initialised
-            // bytes, which nothing else accesses during the call.
-            unsafe {
-                for offset in raw_len..=last {
-                    let byte = raw_buf.add(offset);
+            for &k in ks {
+                // SAFETY: `k < SLACK_LEN`, so `raw_len + k` is below
+                // `raw_len + SLACK_LEN`, and by this fn's `# Safety`
+                // `raw_buf` is valid for reads and writes of that many
+                // initialised bytes, which nothing else accesses during the
+                // call.
+                unsafe {
+                    let byte = raw_buf.add(raw_len).add(usize::from(k));
                     byte.write(!byte.read());
                 }
             }

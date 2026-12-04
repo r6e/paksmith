@@ -152,14 +152,14 @@ mod tests {
 
     #[test]
     fn canary_overwrite_is_detected() {
-        assert_eq!(
-            marker_decode(&[b'W', 0], 8).0,
-            Err(DecodeError::CanaryOverwritten { reach: 1 })
-        );
-        assert_eq!(
-            marker_decode(&[b'W', 63], 8).0,
-            Err(DecodeError::CanaryOverwritten { reach: 64 })
-        );
+        let cases: [(&[u8], usize); 3] = [(&[b'W', 0], 1), (&[b'W', 40], 41), (&[b'W', 0, 63], 64)];
+        for (src, reach) in cases {
+            assert_eq!(
+                marker_decode(src, 8).0,
+                Err(DecodeError::CanaryOverwritten { reach }),
+                "{src:?}"
+            );
+        }
     }
 
     #[test]
