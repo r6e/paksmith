@@ -16,7 +16,8 @@ mod ffi;
 mod path;
 
 pub use copy::{CopyDir, VerifiedCopy};
-pub use decoder::{Decoder, SLACK_LEN};
+pub use decoder::Decoder;
 pub use digest::{DigestParseError, Sha256Digest};
 pub use error::{DecodeError, LoadError};
+pub use ffi::SLACK_LEN;
 pub use path::LibraryPath;

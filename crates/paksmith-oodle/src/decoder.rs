@@ -1,12 +1,10 @@
 use std::num::NonZeroUsize;
 
 use crate::DecodeError;
-use crate::ffi::Entry;
+use crate::ffi::{Entry, SLACK_LEN};
 
-/// Bytes of slack that [`Decoder::decompress`] needs after a block's decoded
-/// length: ADR 0001 Decision 7's canary slack, which nothing checks yet. How
-/// much slack a real Oodle library needs is an open question in the ADR.
-pub const SLACK_LEN: usize = 64;
+/// The byte [`Decoder::decompress`] fills the slack with before each call.
+const CANARY: u8 = 0xA5;
 
 /// Decodes Oodle blocks through `OodleLZ_Decompress`. paksmith takes no lock
 /// around the call (ADR 0001, Decision 7).
@@ -20,8 +18,10 @@ impl Decoder {
     /// `raw_len` plus [`SLACK_LEN`] bytes, or it returns
     /// [`DecodeError::OutputLen`] without calling the library. A result other
     /// than `raw_len` is an error: [`DecodeError::DecodeFailed`] for 0, and
-    /// [`DecodeError::SizeMismatch`] for anything else. On error the contents
-    /// of `out` are unspecified.
+    /// [`DecodeError::SizeMismatch`] for anything else. Before the call it
+    /// fills the slack with a canary, and a slack byte that differs afterwards
+    /// is [`DecodeError::CanaryOverwritten`], whatever the library returned.
+    /// On error the contents of `out` are unspecified.
     pub fn decompress(
         &self,
         compressed: &[u8],
@@ -36,12 +36,14 @@ impl Decoder {
         if raw_len.checked_add(SLACK_LEN) != Some(out.len()) {
             return Err(output_len);
         }
-        // All of `out`, not `out[..raw_len]`, so that the slack lies within
-        // the provenance of the pointer the library writes through.
+        out[raw_len..].fill(CANARY);
         let returned = self
             .entry
             .call(compressed, out, raw_len)
             .ok_or(output_len)?;
+        if let Some(i) = out[raw_len..].iter().rposition(|&b| b != CANARY) {
+            return Err(DecodeError::CanaryOverwritten { reach: i + 1 });
+        }
         match returned {
             0 => Err(DecodeError::DecodeFailed),
             n if usize::try_from(n) == Ok(raw_len) => Ok(()),
@@ -144,8 +146,28 @@ mod tests {
             let (result, out) = marker_decode(&compressed, raw_len);
 
             assert_eq!(result, Err(DecodeError::DecodeFailed));
-            assert!(out.iter().all(|&b| b == 0), "raw_len {raw_len}");
+            assert!(out[..raw_len].iter().all(|&b| b == 0), "raw_len {raw_len}");
         }
+    }
+
+    #[test]
+    fn canary_overwrite_is_detected() {
+        let cases: [(&[u8], usize); 3] = [(&[b'W', 0], 1), (&[b'W', 40], 41), (&[b'W', 0, 63], 64)];
+        for (src, reach) in cases {
+            assert_eq!(
+                marker_decode(src, 8).0,
+                Err(DecodeError::CanaryOverwritten { reach }),
+                "{src:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn canary_overwrite_outranks_the_result() {
+        assert_eq!(
+            marker_decode(&[b'V', 0], 8).0,
+            Err(DecodeError::CanaryOverwritten { reach: 1 })
+        );
     }
 
     #[test]
