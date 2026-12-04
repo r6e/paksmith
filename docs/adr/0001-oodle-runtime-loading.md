@@ -143,6 +143,13 @@ every crate opts in with `[lints] workspace = true`.
    questions). paksmith resolves only the symbols it calls. Whether to
    call `OodleCore_Plugins_SetPrintf`, which repak calls once with null to
    silence logging, is decided with the FFI module.
+
+   **Settled 2026-12-03:** paksmith resolves only `OodleLZ_Decompress`
+   and does not call `OodleCore_Plugins_SetPrintf`; every call passes
+   verbosity = 0. Before the CLI decodes Oodle, a run against an
+   allowlisted library, on blocks it decodes and on blocks it fails to
+   decode, checks that it writes nothing to stdout or stderr at
+   verbosity 0.
 8. **Availability.** A public `Codecs` value carried by `PakOpenContext`
    takes the library to pak, bulk data and .usmap, with no process global.
    A missing library is a typed decoder-unavailable fault:
