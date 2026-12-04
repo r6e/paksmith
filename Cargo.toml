@@ -85,6 +85,8 @@ lz4_flex = { version = "0.14.0", default-features = false, features = [
 ] }
 sha1 = "0.11"
 sha2 = { version = "0.11", default-features = false }
+# paksmith-oodle loads the Oodle library through it (ADR 0001, Decision 4).
+libloading = "0.8.9"
 tempfile = "3"
 # `#[traced_test]` event capture (paksmith-core, paksmith-cli dev-deps).
 # 0.2.5 floor: an older tracing-test paired with the newest

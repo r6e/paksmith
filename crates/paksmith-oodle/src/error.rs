@@ -1,4 +1,7 @@
+use std::cmp::Reverse;
+use std::fs;
 use std::io;
+use std::path::Path;
 
 use crate::Sha256Digest;
 
@@ -79,6 +82,71 @@ pub enum LoadError {
     /// What is at the private copy's name is not a regular file.
     #[error("the Oodle library's private copy is not a regular file")]
     CopyNotAFile,
+    /// The OS loader refused the private copy. `message` is libloading's
+    /// error and its sources, with the copy's path replaced by
+    /// `<private copy>` and its directory by `<private copy dir>`, in every
+    /// spelling paksmith derives: the path as given and as
+    /// `fs::canonicalize` resolves it, the directory of each, and the
+    /// directory as `fs::canonicalize` resolves it. The root is never
+    /// replaced.
+    #[error("cannot load the Oodle library's private copy: {message}")]
+    LoadFailed {
+        /// The loader's text, without the copy's path or directory.
+        message: String,
+    },
+    /// The library loaded but does not export `OodleLZ_Decompress`, or the
+    /// export's address is null.
+    #[error("the Oodle library does not export OodleLZ_Decompress")]
+    SymbolMissing,
+}
+
+const PRIVATE_COPY: &str = "<private copy>";
+const PRIVATE_COPY_DIR: &str = "<private copy dir>";
+
+/// [`LoadError::LoadFailed`] for `e`, a failed load of `path`, which must
+/// be a private copy's absolute path.
+pub(crate) fn load_failed(e: &dyn std::error::Error, path: &Path) -> LoadError {
+    let resolved = fs::canonicalize(path).ok();
+    let dir = path.parent();
+    let resolved_dir = dir.and_then(|d| fs::canonicalize(d).ok());
+    let spellings: Vec<(&Path, &str)> = [
+        (Some(path), PRIVATE_COPY),
+        (resolved.as_deref(), PRIVATE_COPY),
+        (dir, PRIVATE_COPY_DIR),
+        (resolved_dir.as_deref(), PRIVATE_COPY_DIR),
+        (resolved.as_deref().and_then(Path::parent), PRIVATE_COPY_DIR),
+    ]
+    .into_iter()
+    .filter_map(|(spelling, placeholder)| spelling.map(|s| (s, placeholder)))
+    .collect();
+    LoadError::LoadFailed {
+        message: loader_text(e, &spellings),
+    }
+}
+
+/// `e`'s Display, then each of its sources' in turn, joined by ": ", with
+/// every occurrence of each spelling replaced by its placeholder, longest
+/// spelling first, so that one which contains another is replaced whole.
+/// A spelling with no parent is skipped: replacing the root would rewrite
+/// every separator, and replacing an empty path would put the placeholder
+/// between every character.
+fn loader_text(e: &dyn std::error::Error, spellings: &[(&Path, &str)]) -> String {
+    let mut text = e.to_string();
+    let mut source = e.source();
+    while let Some(s) = source {
+        text.push_str(": ");
+        text.push_str(&s.to_string());
+        source = s.source();
+    }
+    let mut spellings = spellings.to_vec();
+    spellings.sort_by_key(|(spelling, _)| Reverse(spelling.to_string_lossy().len()));
+    for (spelling, placeholder) in spellings {
+        if spelling.parent().is_none() {
+            continue;
+        }
+        text = text.replace(spelling.to_string_lossy().as_ref(), placeholder);
+    }
+    text
 }
 
 /// Why paksmith cannot decode an Oodle block.
@@ -193,10 +261,180 @@ mod tests {
                 LoadError::CopyNotAFile,
                 "the Oodle library's private copy is not a regular file",
             ),
+            (
+                LoadError::LoadFailed {
+                    message: "<private copy>: invalid ELF header".into(),
+                },
+                "cannot load the Oodle library's private copy: <private copy>: invalid ELF header",
+            ),
+            (
+                LoadError::SymbolMissing,
+                "the Oodle library does not export OodleLZ_Decompress",
+            ),
         ];
         for (err, expected) in cases {
             assert_eq!(err.to_string(), expected);
         }
+    }
+
+    #[test]
+    fn loader_text_replaces_every_occurrence_of_the_copy_path() {
+        let p = Path::new("/cfg/paksmith/oodle/abc.dylib");
+        let text = "dlopen(/cfg/paksmith/oodle/abc.dylib, 0x0006): tried: \
+                    '/cfg/paksmith/oodle/abc.dylib' (not a mach-o file), \
+                    '/System/Volumes/Preboot/Cryptexes/OS/cfg/paksmith/oodle/abc.dylib' \
+                    (no such file)";
+
+        assert_eq!(
+            loader_text(&io::Error::other(text), &[(p, "<private copy>")]),
+            "dlopen(<private copy>, 0x0006): tried: '<private copy>' (not a mach-o file), \
+             '/System/Volumes/Preboot/Cryptexes/OS<private copy>' (no such file)"
+        );
+
+        let pathless = "dlopen failed, but system did not report the error";
+        assert_eq!(
+            loader_text(&io::Error::other(pathless), &[(p, "<private copy>")]),
+            pathless
+        );
+    }
+
+    #[test]
+    fn loader_text_names_a_dependency_by_the_copy_dir() {
+        let copy = Path::new("/cfg/paksmith/oodle/abc.dylib");
+        let dir = Path::new("/cfg/paksmith/oodle");
+        let text = "dlopen(/cfg/paksmith/oodle/abc.dylib, 0x0006): \
+                    Library not loaded: @loader_path/libdep.dylib\n  \
+                    Referenced from: <UUID> /cfg/paksmith/oodle/abc.dylib\n  \
+                    Reason: tried: '/cfg/paksmith/oodle/libdep.dylib' (no such file)";
+
+        assert_eq!(
+            loader_text(
+                &io::Error::other(text),
+                &[(copy, "<private copy>"), (dir, "<private copy dir>")],
+            ),
+            "dlopen(<private copy>, 0x0006): \
+             Library not loaded: @loader_path/libdep.dylib\n  \
+             Referenced from: <UUID> <private copy>\n  \
+             Reason: tried: '<private copy dir>/libdep.dylib' (no such file)"
+        );
+    }
+
+    #[test]
+    fn loader_text_replaces_a_spelling_that_contains_another_whole() {
+        let given = Path::new("/var/x/abc.dylib");
+        let resolved = Path::new("/private/var/x/abc.dylib");
+        let text = "dlopen(/var/x/abc.dylib, 0x0006): tried: \
+                    '/var/x/abc.dylib' (slice is not valid mach-o file), \
+                    '/private/var/x/abc.dylib' (slice is not valid mach-o file)";
+
+        assert_eq!(
+            loader_text(
+                &io::Error::other(text),
+                &[(given, "<private copy>"), (resolved, "<private copy>")]
+            ),
+            "dlopen(<private copy>, 0x0006): tried: \
+             '<private copy>' (slice is not valid mach-o file), \
+             '<private copy>' (slice is not valid mach-o file)"
+        );
+    }
+
+    #[test]
+    fn loader_text_skips_a_root_or_empty_spelling() {
+        let text = "dlopen(/cfg/oodle/abc.dylib): tried: '/usr/lib/x.dylib'";
+
+        assert_eq!(
+            loader_text(
+                &io::Error::other(text),
+                &[
+                    (Path::new("/"), "<private copy dir>"),
+                    (Path::new(""), "<private copy dir>"),
+                    (Path::new("/cfg/oodle/abc.dylib"), "<private copy>"),
+                ]
+            ),
+            "dlopen(<private copy>): tried: '/usr/lib/x.dylib'"
+        );
+    }
+
+    #[test]
+    fn loader_text_appends_the_source_chain() {
+        #[derive(Debug, thiserror::Error)]
+        #[error("LoadLibraryExW failed")]
+        struct Outer(#[source] Middle);
+
+        #[derive(Debug, thiserror::Error)]
+        #[error("middle")]
+        struct Middle(#[source] io::Error);
+
+        let e = Outer(Middle(io::Error::other("inner")));
+
+        assert_eq!(
+            loader_text(
+                &e,
+                &[(Path::new("/cfg/paksmith/oodle/abc.dll"), "<private copy>")]
+            ),
+            "LoadLibraryExW failed: middle: inner"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_failed_redacts_the_copy_dir_as_given_and_as_resolved() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(tmp.path().join("real").join("oodle")).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("real"), tmp.path().join("link")).unwrap();
+        let copy = tmp.path().join("link").join("oodle").join("abc.dylib");
+        let given_dep = tmp.path().join("link").join("oodle").join("libdep.dylib");
+        let resolved_dep = fs::canonicalize(tmp.path().join("real").join("oodle"))
+            .unwrap()
+            .join("libdep.dylib");
+        let text = format!(
+            "dlopen({}): tried: '{}' (no such file), '{}' (no such file)",
+            copy.display(),
+            given_dep.display(),
+            resolved_dep.display()
+        );
+
+        assert_eq!(
+            load_failed(&io::Error::other(text), &copy),
+            LoadError::LoadFailed {
+                message: "dlopen(<private copy>): \
+                          tried: '<private copy dir>/libdep.dylib' (no such file), \
+                          '<private copy dir>/libdep.dylib' (no such file)"
+                    .into(),
+            }
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_failed_redacts_a_copy_name_that_resolves_outside_its_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir(tmp.path().join("oodle")).unwrap();
+        fs::create_dir(tmp.path().join("elsewhere")).unwrap();
+        let target = tmp.path().join("elsewhere").join("real.dylib");
+        fs::write(&target, b"library bytes").unwrap();
+        let copy = tmp.path().join("oodle").join("abc.dylib");
+        std::os::unix::fs::symlink(&target, &copy).unwrap();
+        let resolved = fs::canonicalize(&copy).unwrap();
+        let resolved_dep = resolved.parent().unwrap().join("libdep.dylib");
+        let text = format!(
+            "tried: '{}' (slice is not valid mach-o file)\n  \
+             Referenced from: <UUID> {}\n  \
+             Reason: tried: '{}' (no such file)",
+            resolved.display(),
+            resolved.display(),
+            resolved_dep.display()
+        );
+
+        assert_eq!(
+            load_failed(&io::Error::other(text), &copy),
+            LoadError::LoadFailed {
+                message: "tried: '<private copy>' (slice is not valid mach-o file)\n  \
+                          Referenced from: <UUID> <private copy>\n  \
+                          Reason: tried: '<private copy dir>/libdep.dylib' (no such file)"
+                    .into(),
+            }
+        );
     }
 
     #[test]
