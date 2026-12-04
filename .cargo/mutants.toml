@@ -225,4 +225,13 @@ exclude_re = [
     # (Generic/Tree bag → flatten_property → push_value_row). Mirrors the CLI's
     # documented forward-coverage stance for the same adapter layer.
     'replace flatten_property with \(\)',
+    # LOAD_FLAGS is `RTLD_NOW | RTLD_LOCAL` (paksmith-oodle's ffi/mod.rs). In
+    # libloading 0.8.9's src/os/unix/consts.rs the two share no bit on any
+    # target, so `^` gives the same value as `|`: an equivalent mutant, not a
+    # test gap. `|` -> `&` stays tested by load_flags_match_decision_4. The
+    # regex covers every `|` -> `^` in ffi/mod.rs outside its tests, where
+    # LOAD_FLAGS's is the only `|`; narrow it or remove it if another `|`
+    # enters that code, or if LOAD_FLAGS stops being the OR of those two
+    # flags.
+    'paksmith-oodle/src/ffi/mod\.rs:.*replace \| with \^',
 ]

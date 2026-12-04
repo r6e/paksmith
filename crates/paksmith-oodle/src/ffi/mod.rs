@@ -1,7 +1,16 @@
 //! The boundary to a user-supplied Oodle library (ADR 0001, Decisions 2 and 7).
 
+#[cfg(unix)]
+use std::ffi::c_int;
 use std::ffi::c_void;
+use std::mem::ManuallyDrop;
 use std::ptr;
+
+#[cfg(unix)]
+use libloading::os::unix::{RTLD_LOCAL, RTLD_NOW};
+
+use crate::error::load_failed;
+use crate::{LoadError, VerifiedCopy};
 
 /// `OodleLZ_Decompress` with the 14 parameters repak and Oodle.NET both
 /// declare, `extern "system"` as repak declares it (ADR 0001, Decision 7).
@@ -28,6 +37,21 @@ const CHECK_CRC_NO: u32 = 0;
 const VERBOSITY_NONE: u32 = 0;
 const THREAD_PHASE_UNTHREADED: u32 = 3;
 
+/// The export paksmith resolves, NUL-terminated so that libloading need not
+/// allocate a C string.
+const SYMBOL: &[u8] = b"OodleLZ_Decompress\0";
+
+/// ADR 0001 Decision 4's flags.
+#[cfg(unix)]
+const LOAD_FLAGS: c_int = RTLD_NOW | RTLD_LOCAL;
+
+/// ADR 0001 Decision 4's flags,
+/// `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32`.
+// A literal: cargo-mutants runs on Linux, where an operator here would be
+// compiled out and its mutants would pass untested.
+#[cfg(windows)]
+const LOAD_FLAGS: u32 = 0x0000_0900;
+
 /// Bytes of slack that [`Decoder::decompress`](crate::Decoder::decompress)
 /// needs after a block's decoded length: ADR 0001 Decision 7's canary slack.
 /// How much slack a real Oodle library needs is an open question in the ADR.
@@ -38,6 +62,48 @@ pub const SLACK_LEN: usize = 64;
 pub(crate) struct Entry(DecompressFn);
 
 impl Entry {
+    /// Loads `copy` with ADR 0001 Decision 4's flags and resolves
+    /// `OodleLZ_Decompress` from it. A library that loads is never unloaded,
+    /// even when this returns an error (Decision 6).
+    pub(crate) fn open(copy: &VerifiedCopy) -> Result<Self, LoadError> {
+        let path = copy.path();
+        // SAFETY: loading runs the library's initialisers, and its termination
+        // routines may run at process exit and, on Windows, inside the load
+        // when its DllMain refuses the attach; libloading leaves the soundness
+        // of both to the caller. `copy`'s bytes hashed, through the handle it
+        // still holds, to the digest the copy is named for (ADR 0001,
+        // Decision 5). `copy.path()` is absolute and, on Unix, contains no `$`
+        // (`CopyDir::new` refuses both), so glibc's dlopen expands no token in
+        // it. Running that code is the trust Threat model (a) describes for a
+        // library's initialisers, and nothing here can vet it. paksmith never
+        // unloads the library (Decision 6). Not covered: that the digest is
+        // one Decision 3 admits, which nothing checks yet; the library's
+        // dependencies, which no hash covers and whose initialisers also run
+        // here (on Windows Decision 4's flags look for them first in the
+        // copy's directory); what the OS loader maps: on Unix dlopen opens the
+        // copy again by its path, which the held handle does not bind
+        // (Decision 5), and on any OS the user's environment can redirect the
+        // load (Threat model (a)); and a termination routine that runs at exit
+        // while another thread is inside the library.
+        #[cfg(unix)]
+        let opened = unsafe { libloading::os::unix::Library::open(Some(path), LOAD_FLAGS) };
+        // SAFETY: as for the Unix arm above.
+        #[cfg(windows)]
+        let opened = unsafe { libloading::os::windows::Library::load_with_flags(path, LOAD_FLAGS) };
+        let library = ManuallyDrop::new(opened.map_err(|e| load_failed(&e, path))?);
+        // SAFETY: `DecompressFn` is Decision 7's declaration. It is read as an
+        // `Option` because on Linux and macOS libloading returns `Ok` with a
+        // null pointer when dlsym gives null without an error, and a null fn
+        // pointer is undefined behaviour. Not covered: an export with another
+        // signature is undefined behaviour that nothing here can detect.
+        let symbol = unsafe { library.get::<Option<DecompressFn>>(SYMBOL) };
+        symbol
+            .ok()
+            .and_then(|s| *s)
+            .map(Self)
+            .ok_or(LoadError::SymbolMissing)
+    }
+
     /// Calls the library with ADR 0001 Decision 7's fixed arguments, asking
     /// it to decode `src` into the first `raw_len` bytes of `region`, and
     /// returns what it returns. Returns `None`, without calling, when
@@ -50,20 +116,22 @@ impl Entry {
             return None;
         }
         // SAFETY: `self.0` is a `DecompressFn` that only `Entry`'s
-        // constructors produce, and in this crate those are the test fakes,
-        // `'static` fn items. `src` is a live shared slice, readable for
-        // `src.len()` bytes. `raw_buf` is the start of `region`, a live,
-        // exclusive, initialised slice of at least `raw_len` plus `SLACK_LEN`
-        // bytes (checked above), and every `u8` value is valid, so whatever
-        // the callee writes within `region` is sound. Every other pointer is
-        // null and every other size 0, and threadPhase is 3, Oodle.NET's
-        // `Unthreaded`, as both Oodle.NET and repak pass it. Slice lengths are
-        // at most `isize::MAX`, so they read the same in Oodle.NET's signed
-        // `nint` size parameters. Not covered: a write past `region` or a read
-        // past `src` (ADR 0001, Threat model (b) and (c)); what fuzzSafe
-        // guarantees and whether concurrent calls are safe, both open
-        // questions (Decision 7 takes no lock); and an unwind out of the
-        // callee, which `extern "system"` makes undefined behaviour.
+        // constructors produce: `Entry::open`, which resolved it from a
+        // library it never unloads, and the test fakes, `'static` fn items.
+        // `src` is a live shared slice, readable for `src.len()` bytes.
+        // `raw_buf` is the start of `region`, a live, exclusive, initialised
+        // slice of at least `raw_len` plus `SLACK_LEN` bytes (checked above),
+        // and every `u8` value is valid, so whatever the callee writes within
+        // `region` is sound. Every other pointer is null and every other size
+        // 0, and threadPhase is 3, Oodle.NET's `Unthreaded`, as both Oodle.NET
+        // and repak pass it. Slice lengths are at most `isize::MAX`, so they
+        // read the same in Oodle.NET's signed `nint` size parameters. Not
+        // covered: an export of `Entry::open`'s whose signature is not
+        // `DecompressFn`'s; a write past `region` or a read past `src`
+        // (ADR 0001, Threat model (b) and (c)); what fuzzSafe guarantees and
+        // whether concurrent calls are safe, both open questions (Decision 7
+        // takes no lock); and an unwind out of the callee, which
+        // `extern "system"` makes undefined behaviour.
         Some(unsafe {
             (self.0)(
                 src.as_ptr(),
@@ -126,6 +194,28 @@ mod tests {
             decoder_memory: ptr::null_mut(),
             decoder_memory_size: 0,
             thread_phase: 3,
+        }
+    }
+
+    #[test]
+    fn load_flags_match_decision_4() {
+        #[cfg(unix)]
+        {
+            assert_eq!(LOAD_FLAGS, RTLD_NOW | RTLD_LOCAL);
+            #[cfg(target_os = "linux")]
+            assert_eq!(LOAD_FLAGS, 2);
+            #[cfg(target_os = "macos")]
+            assert_eq!(LOAD_FLAGS, 6);
+        }
+        #[cfg(windows)]
+        {
+            use libloading::os::windows::{
+                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
+            };
+            assert_eq!(
+                LOAD_FLAGS,
+                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32
+            );
         }
     }
 

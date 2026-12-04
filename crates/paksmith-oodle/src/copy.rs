@@ -5,6 +5,8 @@ use std::io;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
+#[cfg(unix)]
+use crate::path::contains_dollar;
 use crate::path::contains_nul;
 use crate::{LoadError, Sha256Digest};
 
@@ -18,11 +20,15 @@ pub struct CopyDir(PathBuf);
 
 impl CopyDir {
     /// Accepts `paksmith_dir`, `<config_dir>/paksmith`, only if it is
-    /// absolute (ADR 0001, Decision 4) and contains no NUL byte. Nothing
-    /// on disk is read or written.
+    /// absolute (ADR 0001, Decision 4), contains no NUL byte and, on Unix,
+    /// no `$`. Nothing on disk is read or written.
     pub fn new(paksmith_dir: &Path) -> Result<Self, LoadError> {
         if contains_nul(paksmith_dir) {
             return Err(LoadError::ConfigDirInteriorNul);
+        }
+        #[cfg(unix)]
+        if contains_dollar(paksmith_dir) {
+            return Err(LoadError::ConfigDirDollar);
         }
         if !paksmith_dir.is_absolute() {
             return Err(LoadError::ConfigDirNotAbsolute);
@@ -161,17 +167,47 @@ fn copy_io(e: io::Error) -> LoadError {
     }
 }
 
+/// A [`CopyDir`] under `<tempdir>/cfg/paksmith`, whose parents are missing.
+#[cfg(test)]
+fn copy_dir_in(tempdir: &Path) -> CopyDir {
+    CopyDir::new(&tempdir.join("cfg").join("paksmith")).unwrap()
+}
+
+#[cfg(test)]
+fn digest_of(bytes: &[u8]) -> Sha256Digest {
+    Sha256Digest::of_reader(&mut &bytes[..]).unwrap()
+}
+
+/// An ensured [`CopyDir`] under `tempdir`, with the digest of `bytes`.
+#[cfg(test)]
+fn ensured_dir_for(tempdir: &Path, bytes: &[u8]) -> (CopyDir, Sha256Digest) {
+    let dir = copy_dir_in(tempdir);
+    dir.ensure().unwrap();
+    (dir, digest_of(bytes))
+}
+
+/// [`ensured_dir_for`], with `bytes` written as the copy named for their
+/// digest.
+#[cfg(test)]
+fn plant(tempdir: &Path, bytes: &[u8]) -> (CopyDir, Sha256Digest) {
+    let (dir, digest) = ensured_dir_for(tempdir, bytes);
+    fs::write(dir.copy_path(digest), bytes).unwrap();
+    (dir, digest)
+}
+
+/// A [`VerifiedCopy`] of `bytes`, planted under their digest in an ensured
+/// [`CopyDir`] under `tempdir`.
+#[cfg(test)]
+pub(crate) fn verified_copy_of(tempdir: &Path, bytes: &[u8]) -> VerifiedCopy {
+    let (dir, digest) = plant(tempdir, bytes);
+    dir.open_verified(digest).unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const LIBRARY: &[u8] = b"library bytes";
-
-    /// A [`CopyDir`] under `<tempdir>/cfg/paksmith`, whose parents are
-    /// missing.
-    fn copy_dir_in(tempdir: &Path) -> CopyDir {
-        CopyDir::new(&tempdir.join("cfg").join("paksmith")).unwrap()
-    }
 
     /// A [`CopyDir`] whose parent exists and whose leaf does not.
     fn copy_dir_with_parent(tempdir: &Path) -> CopyDir {
@@ -190,22 +226,12 @@ mod tests {
         fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
     }
 
-    fn digest_of(bytes: &[u8]) -> Sha256Digest {
-        Sha256Digest::of_reader(&mut &bytes[..]).unwrap()
-    }
-
-    /// An ensured [`CopyDir`] under `tempdir`, with the digest of [`LIBRARY`].
     fn ensured_dir_in(tempdir: &Path) -> (CopyDir, Sha256Digest) {
-        let dir = copy_dir_in(tempdir);
-        dir.ensure().unwrap();
-        (dir, digest_of(LIBRARY))
+        ensured_dir_for(tempdir, LIBRARY)
     }
 
-    /// [`ensured_dir_in`], with [`LIBRARY`] written as the copy named for its digest.
     fn planted_in(tempdir: &Path) -> (CopyDir, Sha256Digest) {
-        let (dir, digest) = ensured_dir_in(tempdir);
-        fs::write(dir.copy_path(digest), LIBRARY).unwrap();
-        (dir, digest)
+        plant(tempdir, LIBRARY)
     }
 
     fn assert_missing(dir: &CopyDir, digest: Sha256Digest) {
@@ -241,6 +267,30 @@ mod tests {
         let tempdir = tempfile::tempdir().unwrap();
         let base = tempdir.path().join("cfg\0paksmith");
         assert_eq!(CopyDir::new(&base), Err(LoadError::ConfigDirInteriorNul));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_base_with_a_dollar_is_refused() {
+        let tempdir = tempfile::tempdir().unwrap();
+        for base in ["$LIB/cfg", "${ORIGIN}/cfg", "a$b"] {
+            assert_eq!(
+                CopyDir::new(&tempdir.path().join(base)),
+                Err(LoadError::ConfigDirDollar),
+                "{base}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn config_base_with_a_dollar_is_accepted() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let base = tempdir.path().join("a$b").join("cfg");
+        assert_eq!(
+            CopyDir::new(&base).map(|dir| dir.path().to_path_buf()),
+            Ok(base.join("oodle"))
+        );
     }
 
     #[cfg(windows)]

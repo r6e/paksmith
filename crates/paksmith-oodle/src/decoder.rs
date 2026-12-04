@@ -1,7 +1,7 @@
 use std::num::NonZeroUsize;
 
-use crate::DecodeError;
 use crate::ffi::{Entry, SLACK_LEN};
+use crate::{DecodeError, LoadError, VerifiedCopy};
 
 /// The byte [`Decoder::decompress`] fills the slack with before each call.
 const CANARY: u8 = 0xA5;
@@ -14,6 +14,16 @@ pub struct Decoder {
 }
 
 impl Decoder {
+    /// Loads `copy` with ADR 0001 Decision 4's flags while the handle it was
+    /// verified through is still open, resolves `OodleLZ_Decompress`, then
+    /// releases the handle. A library that loads is never unloaded, even
+    /// when this returns an error (Decision 6).
+    pub fn load(copy: VerifiedCopy) -> Result<Self, LoadError> {
+        let entry = Entry::open(&copy)?;
+        drop(copy);
+        Ok(Self { entry })
+    }
+
     /// Decodes `compressed` into `out[..raw_len]`. `out` must be exactly
     /// `raw_len` plus [`SLACK_LEN`] bytes, or it returns
     /// [`DecodeError::OutputLen`] without calling the library. A result other
@@ -58,6 +68,7 @@ impl Decoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::copy::verified_copy_of;
     use crate::ffi::marker_entry;
     use crate::ffi::recording::{self, RECORDED_RESULT};
 
@@ -73,6 +84,18 @@ mod tests {
         let mut out = vec![0_u8; raw_len + SLACK_LEN];
         let result = decoder(marker_entry()).decompress(src, len(raw_len), &mut out);
         (result, out)
+    }
+
+    /// Bytes that no OS loader accepts as a library.
+    const NOT_A_LIBRARY: &[u8] = &[b'Z'; 256];
+
+    /// The message of the `LoadFailed` that loading `copy` must return.
+    fn load_failed_message(copy: VerifiedCopy) -> String {
+        let result = Decoder::load(copy);
+        let Err(LoadError::LoadFailed { message }) = result else {
+            panic!("expected LoadFailed, got {result:?}");
+        };
+        message
     }
 
     #[test]
@@ -189,6 +212,54 @@ mod tests {
             );
             assert_eq!(recording::take_last_call(), None);
         }
+    }
+
+    /// libloading's loaders are called only in `Entry::open`, which takes a
+    /// `VerifiedCopy`, and `VerifiedCopy` has no public constructor. These
+    /// pins hold both signatures; copy.rs's `tampered_copy_is_refused` pins
+    /// the runtime half.
+    #[test]
+    fn unverified_file_is_never_loaded() {
+        let _: fn(VerifiedCopy) -> Result<Decoder, LoadError> = Decoder::load;
+        let _: fn(&VerifiedCopy) -> Result<Entry, LoadError> = Entry::open;
+    }
+
+    #[test]
+    fn non_library_file_is_load_failed_without_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let copy = verified_copy_of(dir.path(), NOT_A_LIBRARY);
+
+        let message = load_failed_message(copy);
+
+        assert!(
+            !message.contains(dir.path().to_string_lossy().as_ref()),
+            "{message}"
+        );
+        #[cfg(unix)]
+        assert!(message.contains("<private copy"), "{message}");
+        #[cfg(windows)]
+        assert!(message.ends_with("(os error 193)"), "{message}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_failure_names_no_spelling_of_the_copy_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        let link = dir.path().join("link");
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let copy = verified_copy_of(&link, NOT_A_LIBRARY);
+
+        let message = load_failed_message(copy);
+
+        for spelling in [&link, &real] {
+            assert!(
+                !message.contains(spelling.to_string_lossy().as_ref()),
+                "{message}"
+            );
+        }
+        assert!(message.contains("<private copy"), "{message}");
     }
 
     #[test]
