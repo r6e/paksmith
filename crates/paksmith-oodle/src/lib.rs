@@ -14,6 +14,8 @@ mod error;
 )]
 mod ffi;
 mod path;
+#[cfg(test)]
+mod stub_tests;
 
 pub use copy::{CopyDir, VerifiedCopy};
 pub use decoder::Decoder;

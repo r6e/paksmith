@@ -315,18 +315,32 @@ jobs:
       - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
         with:
           tool: cargo-llvm-cov
-      # `--no-report` collects instrumented coverage data without
-      # emitting a report yet; subsequent `report` invocations format
-      # the same data multiple ways without rerunning the test suite.
+      # `cargo llvm-cov` builds only `--tests` targets, which leave out
+      # paksmith-oodle's cdylib test stubs (its examples), so the stub
+      # tests would fail. Instead, collect under cargo-llvm-cov's
+      # environment, saved to a file each later step sources: build the
+      # stubs with the same instrumentation, then run the same `--tests`
+      # set. The `report` steps format that data without rerunning tests.
       - name: Collect coverage
-        run: cargo llvm-cov --workspace --all-features --no-report
+        run: |
+          cargo llvm-cov show-env --sh > "$RUNNER_TEMP/llvm-cov-env.sh"
+          . "$RUNNER_TEMP/llvm-cov-env.sh"
+          # The build tree this step used before it switched to show-env.
+          # main's Coverage cache still restores it; drop this line once a
+          # cache saved without it has replaced that one (#845).
+          rm -rf target/llvm-cov-target
+          cargo llvm-cov clean --workspace
+          cargo build -p paksmith-oodle --all-features --examples
+          cargo test --workspace --all-features --tests
       - name: Generate reports
         run: |
+          . "$RUNNER_TEMP/llvm-cov-env.sh"
           cargo llvm-cov report --lcov --output-path lcov.info
           cargo llvm-cov report --html
       - name: Coverage summary
         shell: bash
         run: |
+          . "$RUNNER_TEMP/llvm-cov-env.sh"
           {
             echo "### Coverage"
             echo ""
@@ -339,7 +353,9 @@ jobs:
       # headers). 85 gives a ~2.5pp buffer; tighten only when a stable
       # wave of new tests raises the measured number cleanly.
       - name: Enforce coverage floor (lines)
-        run: cargo llvm-cov report --fail-under-lines 85
+        run: |
+          . "$RUNNER_TEMP/llvm-cov-env.sh"
+          cargo llvm-cov report --fail-under-lines 85
       # SPEC.md targets 80%+ on paksmith-core specifically, while the
       # workspace floor blends core with the lower-covered frontends and
       # so tracks core only indirectly. Sibling crates are excluded by
@@ -354,6 +370,7 @@ jobs:
       - name: Enforce core coverage floor (lines)
         shell: bash
         run: |
+          . "$RUNNER_TEMP/llvm-cov-env.sh"
           meta=$(cargo metadata --no-deps --format-version 1)
           root=$(jq -r '.workspace_root' <<<"$meta")
           members=$(jq -r --arg r "$root/" \

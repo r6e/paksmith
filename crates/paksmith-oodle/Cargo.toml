@@ -14,5 +14,9 @@ thiserror.workspace = true
 [dev-dependencies]
 tempfile.workspace = true
 
+[[example]]
+name = "oodle_stub"
+crate-type = ["cdylib"]
+
 [lints]
 workspace = true
