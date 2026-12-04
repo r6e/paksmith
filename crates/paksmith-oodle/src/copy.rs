@@ -5,6 +5,8 @@ use std::io;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
+#[cfg(unix)]
+use crate::path::contains_dollar;
 use crate::path::contains_nul;
 use crate::{LoadError, Sha256Digest};
 
@@ -18,11 +20,15 @@ pub struct CopyDir(PathBuf);
 
 impl CopyDir {
     /// Accepts `paksmith_dir`, `<config_dir>/paksmith`, only if it is
-    /// absolute (ADR 0001, Decision 4) and contains no NUL byte. Nothing
-    /// on disk is read or written.
+    /// absolute (ADR 0001, Decision 4), contains no NUL byte and, on Unix,
+    /// no `$`. Nothing on disk is read or written.
     pub fn new(paksmith_dir: &Path) -> Result<Self, LoadError> {
         if contains_nul(paksmith_dir) {
             return Err(LoadError::ConfigDirInteriorNul);
+        }
+        #[cfg(unix)]
+        if contains_dollar(paksmith_dir) {
+            return Err(LoadError::ConfigDirDollar);
         }
         if !paksmith_dir.is_absolute() {
             return Err(LoadError::ConfigDirNotAbsolute);
@@ -261,6 +267,30 @@ mod tests {
         let tempdir = tempfile::tempdir().unwrap();
         let base = tempdir.path().join("cfg\0paksmith");
         assert_eq!(CopyDir::new(&base), Err(LoadError::ConfigDirInteriorNul));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_base_with_a_dollar_is_refused() {
+        let tempdir = tempfile::tempdir().unwrap();
+        for base in ["$LIB/cfg", "${ORIGIN}/cfg", "a$b"] {
+            assert_eq!(
+                CopyDir::new(&tempdir.path().join(base)),
+                Err(LoadError::ConfigDirDollar),
+                "{base}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn config_base_with_a_dollar_is_accepted() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let base = tempdir.path().join("a$b").join("cfg");
+        assert_eq!(
+            CopyDir::new(&base).map(|dir| dir.path().to_path_buf()),
+            Ok(base.join("oodle"))
+        );
     }
 
     #[cfg(windows)]

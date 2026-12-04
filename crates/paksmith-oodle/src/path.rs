@@ -40,7 +40,17 @@ impl LibraryPath {
 
 /// Whether `path` contains a NUL byte.
 pub(crate) fn contains_nul(path: &Path) -> bool {
-    path.as_os_str().as_encoded_bytes().contains(&0)
+    contains_byte(path, 0)
+}
+
+/// Whether `path` contains a `$`.
+#[cfg(unix)]
+pub(crate) fn contains_dollar(path: &Path) -> bool {
+    contains_byte(path, b'$')
+}
+
+fn contains_byte(path: &Path, byte: u8) -> bool {
+    path.as_os_str().as_encoded_bytes().contains(&byte)
 }
 
 #[cfg(test)]

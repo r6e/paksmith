@@ -40,6 +40,13 @@ pub enum LoadError {
     /// The paksmith config directory contains a NUL byte.
     #[error("the paksmith config directory contains a NUL byte")]
     ConfigDirInteriorNul,
+    /// The paksmith config directory contains a `$`. Only Unix raises it:
+    /// glibc's dlopen expands `$ORIGIN`, `$LIB` and `$PLATFORM` in the path
+    /// it is given, so it would load a file other than the private copy.
+    /// paksmith refuses `$` on every Unix rather than track which loaders
+    /// expand it.
+    #[error("the paksmith config directory contains a '$'")]
+    ConfigDirDollar,
     /// Creating the private copy directory or a missing parent, or reading
     /// the directory's metadata, failed.
     #[error("cannot prepare the Oodle library's private copy directory: {message}")]
@@ -223,6 +230,10 @@ mod tests {
             (
                 LoadError::ConfigDirInteriorNul,
                 "the paksmith config directory contains a NUL byte",
+            ),
+            (
+                LoadError::ConfigDirDollar,
+                "the paksmith config directory contains a '$'",
             ),
             (
                 LoadError::CopyDirIo {

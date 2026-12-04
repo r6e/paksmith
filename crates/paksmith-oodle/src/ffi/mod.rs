@@ -72,17 +72,19 @@ impl Entry {
         // when its DllMain refuses the attach; libloading leaves the soundness
         // of both to the caller. `copy`'s bytes hashed, through the handle it
         // still holds, to the digest the copy is named for (ADR 0001,
-        // Decision 5). Running that code is the trust Threat model (a)
-        // describes for a library's initialisers, and nothing here can vet
-        // it. paksmith never unloads the library (Decision 6). Not covered:
-        // that the digest is one Decision 3 admits, which nothing checks yet;
-        // the library's dependencies, which no hash covers and whose
-        // initialisers also run here (on Windows Decision 4's flags look for
-        // them first in the copy's directory); what the OS loader maps: on
-        // Unix dlopen opens the copy again by its path, which the held handle
-        // does not bind (Decision 5), and on any OS the user's environment
-        // can redirect the load (Threat model (a)); and a termination routine
-        // that runs at exit while another thread is inside the library.
+        // Decision 5). `copy.path()` is absolute and, on Unix, contains no `$`
+        // (`CopyDir::new` refuses both), so glibc's dlopen expands no token in
+        // it. Running that code is the trust Threat model (a) describes for a
+        // library's initialisers, and nothing here can vet it. paksmith never
+        // unloads the library (Decision 6). Not covered: that the digest is
+        // one Decision 3 admits, which nothing checks yet; the library's
+        // dependencies, which no hash covers and whose initialisers also run
+        // here (on Windows Decision 4's flags look for them first in the
+        // copy's directory); what the OS loader maps: on Unix dlopen opens the
+        // copy again by its path, which the held handle does not bind
+        // (Decision 5), and on any OS the user's environment can redirect the
+        // load (Threat model (a)); and a termination routine that runs at exit
+        // while another thread is inside the library.
         #[cfg(unix)]
         let opened = unsafe { libloading::os::unix::Library::open(Some(path), LOAD_FLAGS) };
         // SAFETY: as for the Unix arm above.
