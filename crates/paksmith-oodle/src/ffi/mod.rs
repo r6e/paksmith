@@ -78,7 +78,7 @@ impl Entry {
 }
 
 #[cfg(test)]
-pub(crate) mod marker;
+mod marker;
 #[cfg(test)]
 pub(crate) mod recording;
 
