@@ -46,7 +46,9 @@ thiserror = "2.0.12"
 # the wire. paksmith parses `.uasset` from binary, not JSON, so the
 # non-sharing on deserialize is non-functional for the hot path.
 serde = { version = "1.0.225", features = ["derive", "rc"] }
-serde_json = "1.0.150"
+# 1.0.157: the first release with the fixes for RUSTSEC-2026-0649 and
+# RUSTSEC-2026-0650.
+serde_json = "1.0.157"
 byteorder = "1.5"
 # 0.1.41: the floor tracing-subscriber 0.3.20 requires.
 tracing = "0.1.41"
