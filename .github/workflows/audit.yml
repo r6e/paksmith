@@ -96,7 +96,7 @@ jobs:
           #   zstd 0.13.3 and zstd-safe 7.2.4 (repak) and zstd-safe 6.0.6 (unreal_asset),
           #   the git-pinned parser oracles in paksmith-fixture-gen and, as
           #   dev-dependencies, paksmith-bench: dev-only, run on paksmith's own fixtures,
-          #   never shipped. paksmith-core is on the fixed zstd 0.14.3 / zstd-safe 8.2.0,
+          #   never shipped. paksmith-core requires zstd 0.14.3+ / zstd-safe 8.2.0+,
           #   and no fix exists on the oracles' zstd lines (details in deny.toml):
           #     2026-0391 · 2026-0395 .. 2026-0406
           #
