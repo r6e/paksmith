@@ -9501,10 +9501,10 @@ mod tests {
         }
 
         /// A 10-byte frame whose one RLE block claims `2^21 - 1` bytes,
-        /// within the entry's claim but past `10 × 32768`. From libzstd 1.6.0,
-        /// given room for the claim, libzstd refuses the frame as corrupt, its
-        /// decoded block past `Block_Maximum_Size`; the read's ratio-capped
-        /// reservation runs out first, so the refusal is the capacity's.
+        /// within the entry's claim but past `10 × 32768`. Given room for the
+        /// claim, libzstd 1.6.0+ refuses the frame as corrupt because the block
+        /// decodes past `Block_Maximum_Size`. The read's ratio-capped capacity
+        /// runs out first, so its refusal is libzstd's too-small one.
         #[test]
         fn zstd_rle_block_claiming_past_capacity_is_block_decode_failed() {
             const CLAIM: u32 = (1 << 21) - 1;
