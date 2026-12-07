@@ -206,6 +206,7 @@ pub(crate) fn verified_copy_of(tempdir: &Path, bytes: &[u8]) -> VerifiedCopy {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stub_tests::{STUB, STUB_NO_EXPORT, stub_bytes};
 
     const LIBRARY: &[u8] = b"library bytes";
 
@@ -505,6 +506,23 @@ mod tests {
             }
         );
         assert_eq!(fs::read(&path).unwrap(), b"tampered");
+    }
+
+    /// The swapped-in bytes load, so a skipped check would fail at the load as `SymbolMissing`.
+    #[test]
+    fn tampered_stub_copy_is_refused_before_load() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let no_export = stub_bytes(STUB_NO_EXPORT);
+        let (dir, stub_digest) = plant(tempdir.path(), &stub_bytes(STUB));
+        fs::write(dir.copy_path(stub_digest), &no_export).unwrap();
+
+        assert_eq!(
+            dir.open_verified(stub_digest).unwrap_err(),
+            LoadError::CopyMismatch {
+                expected: stub_digest,
+                found: digest_of(&no_export),
+            }
+        );
     }
 
     #[test]

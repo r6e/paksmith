@@ -18,5 +18,9 @@ tempfile.workspace = true
 name = "oodle_stub"
 crate-type = ["cdylib"]
 
+[[example]]
+name = "oodle_stub_no_export"
+crate-type = ["cdylib"]
+
 [lints]
 workspace = true
