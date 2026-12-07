@@ -246,7 +246,7 @@ allow = ["BSD-2-Clause"]
 name = "mutate_once"
 allow = ["BSD-2-Clause"]
 
-# zstd-sys 2.1.3 declares BSD-3-Clause AND BSD-2-Clause. BSD-3-Clause is
+# zstd-sys declares BSD-3-Clause AND BSD-2-Clause from 2.1.3. BSD-3-Clause is
 # globally allowed; scope the additional permissive BSD-2-Clause term to
 # zstd-sys, following the exceptions above.
 [[licenses.exceptions]]
