@@ -11,6 +11,8 @@
 mod mounted;
 pub mod pak;
 
+#[cfg(feature = "__test_utils")]
+pub use mounted::max_mount_point_bytes;
 pub use mounted::{Mount, MountedSet, Resolved};
 pub use pak::{RegionVerifyState, VerifyStats};
 
@@ -533,7 +535,8 @@ impl EntryMetadata {
         self.path
     }
 
-    /// Virtual path of the entry within the archive.
+    /// The entry's path as the archive's index stores it, relative to
+    /// [`ContainerReader::mount_point`].
     pub fn path(&self) -> &str {
         &self.path
     }
@@ -810,7 +813,7 @@ pub trait ContainerReader: Send + Sync {
     /// The container format this reader handles.
     fn format(&self) -> ContainerFormat;
 
-    /// The virtual mount point for paths in this archive.
+    /// The archive's mount point, raw; [`Mount::at_mount_point`] applies it.
     fn mount_point(&self) -> &str;
 
     /// Whether the archive records an ARCHIVE-LEVEL integrity claim
