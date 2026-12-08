@@ -190,7 +190,9 @@ pub enum PaksmithError {
     /// The pak index is malformed, allocation-bombed, or otherwise
     /// rejects parsing, or a budgeted reader
     /// ([`PakReader::with_read_budget`](crate::container::pak::PakReader::with_read_budget))
-    /// refuses a read or can't reserve its read counts. The structured
+    /// refuses a read or can't reserve its read counts, or
+    /// [`MountedSet::winning_paths`](crate::container::MountedSet::winning_paths)
+    /// can't reserve its winner lists or served-path set. The structured
     /// `fault` carries category-specific detail so consumers can match
     /// exhaustively rather than substring-scanning a `String` reason; the
     /// [`Display`] impl on [`IndexParseFault`] reproduces the same
@@ -1687,6 +1689,9 @@ pub enum AllocationContext {
     ByPathKeyBytes,
     /// A pak reader's read budget's count of reads, one per entry.
     EntryReadCounts,
+    /// `MountedSet::winning_paths`' per-mount path lists and its set of
+    /// paths a later mount already serves.
+    MountedSetWinners,
 }
 
 impl AllocationContext {
@@ -1715,6 +1720,7 @@ impl AllocationContext {
             | Self::DedupTracker
             | Self::DedupSurvivorFlags
             | Self::EntryReadCounts
+            | Self::MountedSetWinners
             | Self::ByPathLookup
             | Self::V10NonEncodedEntries
             | Self::V10PhiEntries
@@ -1753,6 +1759,7 @@ impl fmt::Display for AllocationContext {
             Self::DedupSurvivorFlags => "dedup survivor flags for entries",
             Self::ByPathKeyBytes => "by-path lookup key",
             Self::EntryReadCounts => "read counts for entries",
+            Self::MountedSetWinners => "mounted-set winner entries",
         };
         f.write_str(s)
     }
@@ -5788,9 +5795,9 @@ pub enum MappingsParseFault {
 ///
 /// `seam`: names the [`crate::seams::PakSeam`] variant paired with
 /// this reservation. Mandatory (no `Option`) — every helper-routed
-/// allocation is structurally bound to one of the 11 helper-routed
-/// [`crate::seams::PakSeam`] variants (the index parser's, plus a read
-/// budget's read counts). Armed from
+/// allocation is structurally bound to one of the 12 helper-routed
+/// [`crate::seams::PakSeam`] variants (the index parser's, a read
+/// budget's read counts, and a mounted set's winner lists). Armed from
 /// integration tests via `crate::testing::oom::arm_at`; the seam
 /// check is `__test_utils`-gated and production builds discard the
 /// dispatch.
@@ -5799,9 +5806,16 @@ pub enum MappingsParseFault {
 /// receiver, no per-entry path. Variable sites take another route:
 ///
 /// - **HashMap/HashSet receivers** (`mod.rs::DedupTracker`,
-///   `ByPathLookup`, `path_hash.rs::V10PhiEntries`) use
-///   `try_reserve` rather than `try_reserve_exact`; the first two pass
-///   it to [`check_index_reserve`], and the PHI map's stays inline.
+///   `ByPathLookup`, `path_hash.rs::V10PhiEntries`, and
+///   `mounted.rs::MountedSetWinners`' served-path set) use
+///   `try_reserve` rather than `try_reserve_exact`; all but the PHI
+///   map pass it to [`check_index_reserve`], and the PHI map's stays
+///   inline.
+/// - **Growing lists** (`mounted.rs::MountedSetWinners`' winner
+///   lists) reserve one slot per push with `try_reserve`, so growth
+///   stays amortized, through [`check_index_reserve`]. The same
+///   context's outer list goes through this helper, so
+///   `MountedSetWinners` takes both routes.
 /// - **String receivers** (`path_hash.rs` FDI full-path, `mod.rs`
 ///   `by_path` keys) go through [`try_index_string`]; this helper
 ///   specializes on `Vec<T>`.
@@ -5826,7 +5840,7 @@ pub enum MappingsParseFault {
 /// helper, and neither do `FdiFullPath` and `ByPathKey` (through
 /// [`try_index_string`]) or `DedupTracker`, `ByPathLookup`,
 /// `FstringUtf16` and `FstringUtf8` (through [`check_index_reserve`]
-/// directly), so the remaining 11 helper-routed variants do pair 1:1
+/// directly), so the remaining 12 helper-routed variants do pair 1:1
 /// with their contexts — but the structural binding lives in
 /// [`crate::seams::PakSeam`]'s per-variant doc-comments rather than
 /// a `const fn` accessor. Future cleanup path: split `PakSeam` into
@@ -5851,7 +5865,9 @@ pub(crate) fn try_reserve_index<T>(
 /// `context` and `path: None`. [`try_reserve_index`] calls it for a
 /// `Vec` and [`try_index_string`] for a `String`; the pak index's
 /// FString reads call it with the shared decoder's reservation, and
-/// `PakIndex::from_entries` with its hash tables'.
+/// `PakIndex::from_entries` with its hash tables', and
+/// `MountedSet::winning_paths` with its winner lists' and served-path
+/// set's.
 pub(crate) fn check_index_reserve(
     reserve: Result<(), std::collections::TryReserveError>,
     count: usize,
@@ -8384,6 +8400,10 @@ mod tests {
                 AllocationContext::EntryReadCounts,
                 "read counts for entries",
             ),
+            (
+                AllocationContext::MountedSetWinners,
+                "mounted-set winner entries",
+            ),
         ];
         for (context, expected) in cases {
             assert_eq!(context.to_string(), *expected);
@@ -8432,6 +8452,7 @@ mod tests {
             (AllocationContext::DedupSurvivorFlags, BoundsUnit::Items),
             (AllocationContext::ByPathKeyBytes, BoundsUnit::Bytes),
             (AllocationContext::EntryReadCounts, BoundsUnit::Items),
+            (AllocationContext::MountedSetWinners, BoundsUnit::Items),
         ];
         for (context, expected) in cases {
             assert_eq!(

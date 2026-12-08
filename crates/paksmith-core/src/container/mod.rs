@@ -5,10 +5,13 @@
 //! Phase 8 IoStore reader; no [`ContainerReader`] implementor exists for
 //! it yet. [`open`] is the container-agnostic entry point — it returns
 //! `Arc<dyn ContainerReader>` so callers never name a concrete reader
-//! type.
+//! type. [`MountedSet`] holds several opened archives and picks which one
+//! serves each path.
 
+mod mounted;
 pub mod pak;
 
+pub use mounted::{Mount, MountedSet};
 pub use pak::{RegionVerifyState, VerifyStats};
 
 use std::io::Write;

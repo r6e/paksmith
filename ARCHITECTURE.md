@@ -51,6 +51,10 @@ The load-bearing library. All format knowledge, parsing logic, and data models l
     `entry_header.rs` (`PakEntryHeader` with structurally-distinct `Inline`
     and `Encoded` variants), `compression.rs` (`CompressionMethod`),
     `fstring.rs` (UE FString reader with bounded-length rejection).
+  - `container/mounted.rs` — `MountedSet`: opened archives in caller
+    priority order. `winning_paths` picks the archive that serves each raw
+    entry path: the later archive wins, matching is exact and
+    case-sensitive, and mount points are not applied.
 - `asset/` — UAsset deserialization. The structural header parser
   (`PackageSummary`, `NameTable` with dual CityHash16 trailer,
   `ImportTable`, `ExportTable`, and the `AssetContext` bundle threaded

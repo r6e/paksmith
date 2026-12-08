@@ -207,8 +207,8 @@ mod send_sync_assertions {
     use crate::container::pak::version::PakVersion;
     use crate::container::pak::{AesKey, PakReader, RegionVerifyState, VerifyOutcome, VerifyStats};
     use crate::container::{
-        ContainerFormat, EntryFlags, EntryIntegrity, EntryMetadata, IntegritySurvey, OpenOptions,
-        PayloadLedger,
+        ContainerFormat, EntryFlags, EntryIntegrity, EntryMetadata, IntegritySurvey, Mount,
+        MountedSet, OpenOptions, PayloadLedger,
     };
     use crate::error::{
         AssetParseFault, CompanionFileKind, DecompressionFault, IndexParseFault,
@@ -226,6 +226,7 @@ mod send_sync_assertions {
     fn assert_send_sync<T: Send + Sync + 'static>() {}
 
     #[test]
+    #[allow(clippy::too_many_lines, reason = "one assertion per public type")]
     fn public_types_are_send_sync() {
         // Container surface
         assert_send_sync::<PakReader>();
@@ -264,6 +265,8 @@ mod send_sync_assertions {
         assert_send_sync::<PayloadLedger>();
         // Taken by `container::open_with`, not stored.
         assert_send_sync::<OpenOptions>();
+        assert_send_sync::<Mount>();
+        assert_send_sync::<MountedSet>();
 
         // Asset top-level
         assert_send_sync::<Asset>();
