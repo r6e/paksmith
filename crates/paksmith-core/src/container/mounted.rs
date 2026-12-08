@@ -5,7 +5,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use super::ContainerReader;
+use super::{ContainerReader, EntryIntegrity, EntryMetadata};
 use crate::error::{AllocationContext, check_index_reserve, try_reserve_index};
 use crate::seams::PakSeam;
 
@@ -50,12 +50,41 @@ impl fmt::Debug for Mount {
     }
 }
 
+/// A path's entry in the mount that serves it, from
+/// [`MountedSet::resolve`].
+#[derive(Debug)]
+pub struct Resolved<'a> {
+    mount: &'a Mount,
+    meta: EntryMetadata,
+}
+
+impl<'a> Resolved<'a> {
+    /// The mount that serves the path.
+    #[must_use]
+    pub fn mount(&self) -> &'a Mount {
+        self.mount
+    }
+
+    /// The entry, as the serving mount's reader lists it.
+    #[must_use]
+    pub fn meta(&self) -> &EntryMetadata {
+        &self.meta
+    }
+
+    /// The entry's stored-hash state, classified by the serving mount's
+    /// own reader.
+    #[must_use]
+    pub fn integrity(&self) -> EntryIntegrity {
+        self.mount.reader.entry_integrity(&self.meta)
+    }
+}
+
 /// Archives in the caller's priority order, a later mount overriding an
 /// earlier one on a path both hold.
 ///
 /// Mounts are never re-sorted or deduplicated. Paths compare as each
-/// member's raw [`super::EntryMetadata::path`]: exactly, case-sensitively,
-/// with no mount point applied.
+/// member's raw [`EntryMetadata::path`]: exactly, case-sensitively, with
+/// no mount point applied.
 #[derive(Clone, Debug)]
 pub struct MountedSet {
     mounts: Vec<Mount>,
@@ -116,6 +145,26 @@ impl MountedSet {
         }
         Ok(won)
     }
+
+    /// The entry at `path` in the last mount that lists it, or `Ok(None)`
+    /// when none does. Agrees with [`Self::winning_paths`] given a `keep`
+    /// that accepts every path.
+    ///
+    /// Probes each reader's [`ContainerReader::entry_metadata`] from the
+    /// last mount down. Reads no payload.
+    ///
+    /// # Errors
+    ///
+    /// The first lookup error met, from a mount above any that lists
+    /// `path`; a lower mount is never consulted after one.
+    pub fn resolve(&self, path: &str) -> crate::Result<Option<Resolved<'_>>> {
+        for mount in self.mounts.iter().rev() {
+            if let Some(meta) = mount.reader.entry_metadata(path)? {
+                return Ok(Some(Resolved { mount, meta }));
+            }
+        }
+        Ok(None)
+    }
 }
 
 #[cfg(test)]
@@ -124,12 +173,18 @@ mod tests {
 
     use super::*;
     use crate::PaksmithError;
-    use crate::container::{ContainerFormat, EntryFlags, EntryMetadata};
+    use crate::container::{ContainerFormat, EntryFlags};
+    use crate::digest::Sha1Digest;
 
-    /// A reader listing `paths` under `mount`; it reads nothing.
+    /// A reader listing `paths` under `mount`, each with a zeroed SHA-1,
+    /// in an archive claiming integrity when `claims`. A lookup fails with
+    /// `fails`'s message when set; it reads nothing.
+    #[derive(Default)]
     struct PathsReader {
         mount: &'static str,
         paths: Vec<&'static str>,
+        claims: bool,
+        fails: Option<&'static str>,
     }
 
     fn not_found(path: &str) -> PaksmithError {
@@ -139,8 +194,20 @@ mod tests {
 
     impl ContainerReader for PathsReader {
         fn entries(&self) -> Box<dyn Iterator<Item = EntryMetadata> + Send + '_> {
-            let entry = |p: &&str| EntryMetadata::new((*p).to_owned(), 0, 0, EntryFlags::NONE);
+            let entry = |p: &&str| {
+                EntryMetadata::new((*p).to_owned(), 0, 0, EntryFlags::NONE)
+                    .with_sha1(Sha1Digest::ZERO)
+            };
             Box::new(self.paths.iter().map(entry))
+        }
+        fn entry_metadata(&self, path: &str) -> crate::Result<Option<EntryMetadata>> {
+            match self.fails {
+                Some(msg) => Err(std::io::Error::other(msg).into()),
+                None => Ok(self.entries().filter(|m| m.path() == path).last()),
+            }
+        }
+        fn claims_integrity(&self) -> bool {
+            self.claims
         }
         fn read_entry_to(&self, path: &str, _: &mut dyn Write) -> crate::Result<u64> {
             Err(not_found(path))
@@ -158,7 +225,23 @@ mod tests {
 
     fn mount(source: &str, mount: &'static str, paths: &[&'static str]) -> Mount {
         let paths = paths.to_vec();
-        Mount::new(source, Arc::new(PathsReader { mount, paths }))
+        let reader = PathsReader {
+            mount,
+            paths,
+            ..PathsReader::default()
+        };
+        Mount::new(source, Arc::new(reader))
+    }
+
+    fn odd_mount(paths: &[&'static str], claims: bool, fails: Option<&'static str>) -> Mount {
+        let paths = paths.to_vec();
+        let reader = PathsReader {
+            paths,
+            claims,
+            fails,
+            ..PathsReader::default()
+        };
+        Mount::new("odd.pak", Arc::new(reader))
     }
 
     fn set(members: &[&[&'static str]]) -> MountedSet {
@@ -171,32 +254,119 @@ mod tests {
 
     type Paths = &'static [&'static [&'static str]];
 
+    const OVERRIDES: &[(&str, Paths, Paths)] = &[
+        ("empty", &[], &[]),
+        ("disjoint", &[&["a", "b"], &["c"]], &[&["a", "b"], &["c"]]),
+        ("later wins", &[&["s", "b"], &["s"]], &[&["b"], &["s"]]),
+        (
+            "last of 3",
+            &[&["x"], &["x"], &["x", "y"]],
+            &[&[], &[], &["x", "y"]],
+        ),
+        (
+            "entry order",
+            &[&["b", "s", "a"], &["s"]],
+            &[&["b", "a"], &["s"]],
+        ),
+        ("case", &[&["A/B"], &["a/b"]], &[&["A/B"], &["a/b"]]),
+        (
+            "rejected",
+            &[&["drop", "k"], &["drop", "j"]],
+            &[&["k"], &["j"]],
+        ),
+        ("repeat", &[&["q"], &["p", "p"]], &[&["q"], &["p", "p"]]),
+    ];
+
     #[test]
     fn winners_follow_the_override_rule() {
-        let cases: &[(&str, Paths, Paths)] = &[
-            ("empty", &[], &[]),
-            ("disjoint", &[&["a", "b"], &["c"]], &[&["a", "b"], &["c"]]),
-            ("later wins", &[&["s", "b"], &["s"]], &[&["b"], &["s"]]),
-            (
-                "last of 3",
-                &[&["x"], &["x"], &["x", "y"]],
-                &[&[], &[], &["x", "y"]],
-            ),
-            (
-                "entry order",
-                &[&["b", "s", "a"], &["s"]],
-                &[&["b", "a"], &["s"]],
-            ),
-            ("case", &[&["A/B"], &["a/b"]], &[&["A/B"], &["a/b"]]),
-            (
-                "rejected",
-                &[&["drop", "k"], &["drop", "j"]],
-                &[&["k"], &["j"]],
-            ),
-            ("repeat", &[&["q"], &["p", "p"]], &[&["q"], &["p", "p"]]),
-        ];
-        for (name, members, want) in cases {
+        for (name, members, want) in OVERRIDES {
             assert_eq!(winners(&set(members)), *want, "{name}");
+        }
+    }
+
+    fn owner(set: &MountedSet, path: &str) -> Option<usize> {
+        let got = set.resolve(path).unwrap()?;
+        set.mounts()
+            .iter()
+            .position(|m| std::ptr::eq(m, got.mount()))
+    }
+
+    #[test]
+    fn resolve_agrees_with_winning_paths() {
+        for (name, members, _) in OVERRIDES {
+            let set = set(members);
+            for (idx, won) in set.winning_paths(|_| true).unwrap().iter().enumerate() {
+                for path in won {
+                    assert_eq!(owner(&set, path), Some(idx), "{name}: {path}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn resolve_misses_are_ok_none() {
+        let set = set(&[&["low"], &["top"]]);
+        assert!(set.resolve("absent").unwrap().is_none());
+        assert!(set.resolve("Low").unwrap().is_none());
+        assert!(MountedSet::new(vec![]).resolve("low").unwrap().is_none());
+    }
+
+    fn lookup_error(set: &MountedSet, path: &str) -> String {
+        match set.resolve(path) {
+            Err(PaksmithError::Io(e)) => e.to_string(),
+            other => panic!("{path}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn resolve_stops_at_the_first_lookup_error() {
+        let set = MountedSet::new(vec![
+            odd_mount(&["p", "q"], false, None),
+            odd_mount(&["p"], false, Some("mid")),
+            odd_mount(&["q"], false, Some("top")),
+        ]);
+        assert_eq!(lookup_error(&set, "p"), "top");
+        let set = MountedSet::new(vec![
+            odd_mount(&["p"], false, Some("low")),
+            odd_mount(&["p"], false, Some("mid")),
+            odd_mount(&["q"], false, None),
+        ]);
+        assert_eq!(lookup_error(&set, "p"), "mid");
+        assert_eq!(owner(&set, "q"), Some(2));
+    }
+
+    #[test]
+    fn resolve_classifies_integrity_with_the_owner() {
+        for (low, top, want) in [
+            (false, true, EntryIntegrity::Stripped),
+            (true, false, EntryIntegrity::NoClaim),
+        ] {
+            let set = MountedSet::new(vec![
+                odd_mount(&["p"], low, None),
+                odd_mount(&["p"], top, None),
+            ]);
+            assert_eq!(set.resolve("p").unwrap().unwrap().integrity(), want);
+        }
+    }
+
+    #[test]
+    fn resolve_finds_a_shared_path_in_the_later_fixture() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+        let open = |name: &str| {
+            let source = dir.join(name);
+            let reader = crate::container::open(&source, None).unwrap();
+            Mount::new(source, reader)
+        };
+        let (v3, v8) = (open("real_v3_minimal.pak"), open("real_v8b_minimal.pak"));
+        let path = "Content/Example.uasset";
+        for mount in [&v3, &v8] {
+            assert!(mount.reader().entries().any(|m| m.path() == path));
+        }
+        for (low, top) in [(&v3, &v8), (&v8, &v3)] {
+            let set = MountedSet::new(vec![low.clone(), top.clone()]);
+            let got = set.resolve(path).unwrap().unwrap();
+            assert_eq!(got.mount().source(), top.source());
+            assert_eq!(got.meta().path(), path);
         }
     }
 
@@ -232,10 +402,7 @@ mod tests {
 
     #[test]
     fn accessors_return_what_new_was_given() {
-        let reader: Arc<dyn ContainerReader> = Arc::new(PathsReader {
-            mount: "",
-            paths: vec![],
-        });
+        let reader: Arc<dyn ContainerReader> = Arc::new(PathsReader::default());
         let first = Mount::new("first.pak", Arc::clone(&reader));
         assert!(Arc::ptr_eq(first.reader(), &reader));
         assert_eq!(first.source(), Path::new("first.pak"));
