@@ -210,6 +210,37 @@ mod tests {
         assert!(got[0] < got[1], "sorted output");
     }
 
+    /// `PathBuf` order, whatever order the patterns come in: component-wise
+    /// (`Paks` before `Paks.old`, though `.` sorts before `/` as a byte), with
+    /// no numeric pakchunk order and no `_P` priority.
+    #[test]
+    fn expand_patterns_order_is_pathbuf_ord() {
+        let dir = tempfile::tempdir().unwrap();
+        let names = [
+            "pakchunk2.pak",
+            "Paks.old/a.pak",
+            "pakchunk0_P.pak",
+            "pakchunk10.pak",
+            "Paks/a.pak",
+        ];
+        for name in names {
+            touch(&dir.path().join(name));
+        }
+        let patterns: Vec<String> = names
+            .iter()
+            .map(|n| dir.path().join(n).to_string_lossy().into_owned())
+            .collect();
+        let got = expand_patterns("hero", &patterns, None).unwrap();
+        let want = [
+            "Paks/a.pak",
+            "Paks.old/a.pak",
+            "pakchunk0_P.pak",
+            "pakchunk10.pak",
+            "pakchunk2.pak",
+        ];
+        assert_eq!(got, want.map(|n| dir.path().join(n)));
+    }
+
     #[test]
     fn relative_pattern_joins_against_detect_base() {
         let dir = tempfile::tempdir().unwrap();
