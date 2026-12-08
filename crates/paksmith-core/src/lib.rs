@@ -208,7 +208,7 @@ mod send_sync_assertions {
     use crate::container::pak::{AesKey, PakReader, RegionVerifyState, VerifyOutcome, VerifyStats};
     use crate::container::{
         ContainerFormat, EntryFlags, EntryIntegrity, EntryMetadata, IntegritySurvey, Mount,
-        MountedSet, OpenOptions, PayloadLedger,
+        MountedSet, OpenOptions, PayloadLedger, Resolved,
     };
     use crate::error::{
         AssetParseFault, CompanionFileKind, DecompressionFault, IndexParseFault,
@@ -267,6 +267,7 @@ mod send_sync_assertions {
         assert_send_sync::<OpenOptions>();
         assert_send_sync::<Mount>();
         assert_send_sync::<MountedSet>();
+        assert_send_sync::<Resolved<'static>>();
 
         // Asset top-level
         assert_send_sync::<Asset>();

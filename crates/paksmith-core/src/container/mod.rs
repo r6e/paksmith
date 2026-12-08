@@ -11,7 +11,7 @@
 mod mounted;
 pub mod pak;
 
-pub use mounted::{Mount, MountedSet};
+pub use mounted::{Mount, MountedSet, Resolved};
 pub use pak::{RegionVerifyState, VerifyStats};
 
 use std::io::Write;
