@@ -522,7 +522,9 @@ impl EntryMetadata {
     /// Take the entry's path, consuming the metadata.
     ///
     /// For consumers that RETAIN the path and discard the rest — the
-    /// CLI narrows each entry to the fields it prints (#662) — this
+    /// CLI narrows each entry to the fields it prints (#662), and
+    /// [`crate::container::MountedSet::winning_paths`] keeps each winning
+    /// path — this
     /// moves the `String` the reader already allocated instead of
     /// paying a second allocation and copy per entry. Use [`Self::path`]
     /// when the value is still needed afterwards.
@@ -1186,11 +1188,8 @@ mod tests {
         assert_eq!(survey.total(), usize::MAX);
     }
 
-    /// `into_path` has no in-core caller — both consumers are in the
-    /// CLI and GUI — so without this it is uncovered under
-    /// `cargo test -p paksmith-core` and under cargo-mutants' baseline,
-    /// which are package-scoped and never credit another crate's tests.
-    /// A `-> String::new()` stub would otherwise survive.
+    /// Pins `into_path` directly rather than through its callers
+    /// (`MountedSet::winning_paths` in core, the CLI's entry output).
     #[test]
     fn into_path_yields_the_constructed_path() {
         let m = EntryMetadata::new("Game/Maps/Demo.uasset".into(), 1, 2, EntryFlags::NONE);
