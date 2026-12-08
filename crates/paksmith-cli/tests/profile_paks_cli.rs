@@ -31,6 +31,61 @@ fn seeded_install(cfg: &std::path::Path) -> tempfile::TempDir {
     install
 }
 
+/// `paksmith --game hero <args> --format json`, which must exit 0, over a
+/// profile whose `pak_paths` are `patterns` under an install dir holding each
+/// `(relative path, pak bytes)` of `paks`. Returns its JSON output.
+fn run_profile_json(
+    paks: &[(&str, Vec<u8>)],
+    patterns: &[&str],
+    args: &[&std::ffi::OsStr],
+) -> serde_json::Value {
+    let cfg = tempdir().unwrap();
+    let install = tempdir().unwrap();
+    for (name, bytes) in paks {
+        let path = install.path().join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+    let mut add = common::paksmith_table(cfg.path());
+    let _ = add.args(["profile", "add", "hero", "--name", "hero"]);
+    for pattern in patterns {
+        let _ = add.arg("--pak-path").arg(install.path().join(pattern));
+    }
+    let _ = add.assert().success();
+    let out = paksmith(cfg.path())
+        .args(["--game", "hero"])
+        .args(args)
+        .args(["--format", "json"])
+        .assert()
+        .success();
+    serde_json::from_slice(&out.get_output().stdout).unwrap()
+}
+
+/// A profile-paks extract of `paks` that must have one output and no failure:
+/// its JSON summary and the bytes it wrote for `Content/x.bin`.
+fn extract_overlap(paks: &[(&str, Vec<u8>)], patterns: &[&str]) -> (serde_json::Value, Vec<u8>) {
+    let outdir = tempdir().unwrap();
+    let args = ["extract".as_ref(), "-o".as_ref(), outdir.path().as_os_str()];
+    let doc = run_profile_json(paks, patterns, &args);
+    assert_eq!(doc["counts"]["failed"], 0, "{doc}");
+    assert_eq!(doc["counts"]["raw_copied"], 1, "{doc}");
+    assert_eq!(doc["outputs"].as_array().unwrap().len(), 1, "{doc}");
+    let bytes = std::fs::read(outdir.path().join("Content/x.bin")).unwrap();
+    (doc, bytes)
+}
+
+/// A v5 pak naming `Content/x.bin` once, holding `payload`.
+fn shared(payload: &[u8]) -> Vec<u8> {
+    common::aliased_v5_pak(&["Content/x.bin"], payload)
+}
+
+/// The bytes [`extract_overlap`] writes over a [`shared`] pak per
+/// `(file name, payload)`, all in the install dir.
+fn winner(paks: &[(&str, &[u8])]) -> Vec<u8> {
+    let paks: Vec<_> = paks.iter().map(|(name, p)| (*name, shared(p))).collect();
+    extract_overlap(&paks, &["*.pak"]).1
+}
+
 #[test]
 fn list_over_profile_paks_merges_archives_with_source() {
     let cfg = tempdir().unwrap();
@@ -262,43 +317,6 @@ fn single_archive_profile_mode_still_carries_source() {
 }
 
 #[test]
-fn overlapping_archives_extract_without_spurious_failures() {
-    // The UE base+patch layout: the same virtual path in two archives.
-    // Pre-fix this produced a create_new per-entry failure (exit 1) for
-    // every shadowed path; the winner map extracts each path once, from
-    // the LAST archive in sorted order (UE alphabetical-mount
-    // semantics), and the run is clean.
-    let cfg = tempdir().unwrap();
-    let install = tempdir().unwrap();
-    let paks = install.path().join("Paks");
-    std::fs::create_dir_all(&paks).unwrap();
-    let _ = std::fs::copy(fixture_path("real_v8b_uasset.pak"), paks.join("base.pak")).unwrap();
-    let _ = std::fs::copy(fixture_path("real_v8b_uasset.pak"), paks.join("zpatch.pak")).unwrap();
-    add_pak_path_profile(cfg.path(), "hero", &paks.join("*.pak").to_string_lossy());
-    let outdir = tempdir().unwrap();
-    let out = paksmith(cfg.path())
-        .args(["--game", "hero", "extract", "--format", "json", "-o"])
-        .arg(outdir.path())
-        .assert()
-        .success();
-    let stdout = String::from_utf8(out.get_output().stdout.clone()).unwrap();
-    let doc: serde_json::Value = serde_json::from_str(&stdout).unwrap();
-    assert_eq!(
-        doc["counts"]["failed"], 0,
-        "no spurious collisions: {stdout}"
-    );
-    assert_eq!(
-        doc["counts"]["raw_copied"], 1,
-        "each path extracts once: {stdout}"
-    );
-    let sources = doc["sources"].as_array().unwrap();
-    assert_eq!(sources.len(), 2, "machine-readable source list: {stdout}");
-    // The shipped fixture's one entry raw-copies; its output record
-    // exists exactly once (the zpatch copy won, base was shadowed).
-    assert_eq!(doc["outputs"].as_array().unwrap().len(), 1);
-}
-
-#[test]
 fn explicit_path_extract_summary_has_no_sources_key() {
     // Explicit-path summaries stay byte-compatible: no `sources` key.
     let cfg = tempdir().unwrap();
@@ -380,4 +398,86 @@ fn relative_pattern_resolves_against_detect_dir() {
         3,
         "relative pattern expanded against the detect dir: {stdout}"
     );
+}
+
+/// The UE base+patch layout: a path in two archives extracts once, from the
+/// later one, with no `create_new` collision failure for the shadowed copy.
+#[test]
+fn later_sorted_archive_bytes_land_on_disk() {
+    let (doc, bytes) = extract_overlap(
+        &[
+            ("base.pak", shared(b"BASE")),
+            ("zpatch.pak", shared(b"PATCH")),
+        ],
+        &["*.pak"],
+    );
+    assert_eq!(bytes, b"PATCH");
+    let sources = doc["sources"].as_array().unwrap();
+    assert_eq!(sources.len(), 2, "{doc}");
+    assert!(sources[0].as_str().unwrap().ends_with("base.pak"), "{doc}");
+    assert!(
+        sources[1].as_str().unwrap().ends_with("zpatch.pak"),
+        "{doc}"
+    );
+}
+
+/// Archive order compares path components, whatever order the patterns come
+/// in: `Paks/` sorts before `Paks.old/`, though `.` sorts before `/` as a
+/// byte, so `Paks.old/a.pak` mounts last and wins.
+#[test]
+fn archive_order_compares_path_components() {
+    let (_, bytes) = extract_overlap(
+        &[
+            ("Paks.old/a.pak", shared(b"OLD")),
+            ("Paks/a.pak", shared(b"NEW")),
+        ],
+        &["Paks.old/*.pak", "Paks/*.pak"],
+    );
+    assert_eq!(bytes, b"OLD");
+}
+
+/// Archive order is `PathBuf` order, which within one file name is byte order:
+/// `pakchunk2` sorts after `pakchunk10`, so it wins.
+#[test]
+fn pakchunk_order_is_lexical_not_numeric_today() {
+    let paks: [(_, &[u8]); 2] = [("pakchunk2.pak", b"TWO"), ("pakchunk10.pak", b"TEN")];
+    assert_eq!(winner(&paks), b"TWO");
+}
+
+/// A `_P` suffix gets no priority: `pakchunk1_P` sorts before `pakchunk2`, so
+/// it loses.
+#[test]
+fn patch_suffix_has_no_priority_today() {
+    let paks: [(_, &[u8]); 2] = [("pakchunk1_P.pak", b"PATCH"), ("pakchunk2.pak", b"BASE")];
+    assert_eq!(winner(&paks), b"BASE");
+}
+
+/// Paths collide on the raw entry name: two archives with different mount
+/// points still yield one output, from the later archive, at a path that
+/// ignores the mount.
+#[test]
+fn raw_entry_name_collides_across_mount_points_today() {
+    let base = common::aliased_v5_pak_at("../../../A/", &["Content/x.bin"], b"BASE");
+    let patch = common::aliased_v5_pak_at("../../../B/", &["Content/x.bin"], b"PATCH");
+    assert_eq!(common::mount_of(&base), "../../../A/");
+    assert_eq!(common::mount_of(&patch), "../../../B/");
+    let paks = [("base.pak", base), ("zpatch.pak", patch)];
+    let (_, bytes) = extract_overlap(&paks, &["*.pak"]);
+    assert_eq!(bytes, b"PATCH");
+}
+
+/// `list` applies no override: a path in two archives is a row per archive.
+#[test]
+fn list_shows_every_shadowed_copy() {
+    let paks = [
+        ("base.pak", shared(b"BASE")),
+        ("zpatch.pak", shared(b"PATCH")),
+    ];
+    let doc = run_profile_json(&paks, &["*.pak"], &["list".as_ref()]);
+    let rows = doc["entries"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{doc}");
+    for (row, pak) in rows.iter().zip(["base.pak", "zpatch.pak"]) {
+        assert_eq!(row["path"], "Content/x.bin", "{doc}");
+        assert!(row["source"].as_str().unwrap().ends_with(pak), "{doc}");
+    }
 }

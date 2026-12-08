@@ -117,6 +117,11 @@ pub const STORED_RECORD_BYTES: u64 = 8 + 8 + 8 + 4 + 20 + 1 + 4;
 /// an index naming that record once per entry of `names`. It claims no SHA-1
 /// and no index hash. Core's own `aliased_v5_pak` is private to core's tests.
 pub fn aliased_v5_pak(names: &[&str], payload: &[u8]) -> Vec<u8> {
+    aliased_v5_pak_at(ENGINE_ROOT_MOUNT, names, payload)
+}
+
+/// [`aliased_v5_pak`] with its index's mount point set to `mount`.
+pub fn aliased_v5_pak_at(mount: &str, names: &[&str], payload: &[u8]) -> Vec<u8> {
     let record = v5_record(0, u64::try_from(payload.len()).unwrap(), &[]);
     assert_eq!(u64::try_from(record.len()).unwrap(), STORED_RECORD_BYTES);
     let mut pak = record.clone();
@@ -125,7 +130,21 @@ pub fn aliased_v5_pak(names: &[&str], payload: &[u8]) -> Vec<u8> {
         .iter()
         .map(|name| (*name, record.as_slice()))
         .collect();
-    finish_v5_pak(pak, &entries)
+    finish_v5_pak_at(pak, mount, &entries)
+}
+
+/// The mount point core reads from `pak`.
+pub fn mount_of(pak: &[u8]) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.pak");
+    std::fs::write(&path, pak).unwrap();
+    let reader = paksmith_core::container::open(&path, None).unwrap();
+    reader.mount_point().to_owned()
+}
+
+#[test]
+fn aliased_v5_pak_mounts_at_the_engine_root() {
+    assert_eq!(mount_of(&aliased_v5_pak(&["a"], b"x")), "../../../");
 }
 
 /// A v5 pak whose `Content/a.bin` is a zlib record at offset 0 over 16
@@ -173,11 +192,19 @@ pub fn v5_record_with(
     record
 }
 
+/// The mount point [`aliased_v5_pak`] and [`finish_v5_pak`] write.
+const ENGINE_ROOT_MOUNT: &str = "../../../";
+
 /// `pak` followed by a flat index naming each `(name, record)` and a v5
 /// footer over it with no index hash.
-pub fn finish_v5_pak(mut pak: Vec<u8>, entries: &[(&str, &[u8])]) -> Vec<u8> {
+pub fn finish_v5_pak(pak: Vec<u8>, entries: &[(&str, &[u8])]) -> Vec<u8> {
+    finish_v5_pak_at(pak, ENGINE_ROOT_MOUNT, entries)
+}
+
+/// [`finish_v5_pak`] with the index's mount point set to `mount`.
+fn finish_v5_pak_at(mut pak: Vec<u8>, mount: &str, entries: &[(&str, &[u8])]) -> Vec<u8> {
     let index_offset = u64::try_from(pak.len()).unwrap();
-    write_fstring(&mut pak, "../../../");
+    write_fstring(&mut pak, mount);
     pak.extend_from_slice(&u32::try_from(entries.len()).unwrap().to_le_bytes());
     for (name, record) in entries {
         write_fstring(&mut pak, name);
