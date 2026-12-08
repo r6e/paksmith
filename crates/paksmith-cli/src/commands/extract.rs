@@ -9,6 +9,7 @@ use indicatif::{ProgressBar, ProgressStyle};
 
 use paksmith_core::AesKey;
 use paksmith_core::PaksmithError;
+use paksmith_core::container::{Mount, MountedSet};
 use paksmith_core::export::HandlerRegistry;
 
 use crate::extract::summary::ExtractSummary;
@@ -109,14 +110,10 @@ pub(crate) fn run(
     let pattern = crate::path_util::compile_opt_glob_arg("--filter", args.filter.as_deref())?;
 
     let registry = HandlerRegistry::all_default_handlers();
-    let opened = open_and_collect(
-        &sources,
-        args.mappings.as_deref(),
-        aes_key,
-        game,
-        detect,
-        pattern.as_ref(),
-    )?;
+    let opened = open_sources(&sources, args.mappings.as_deref(), aes_key, game, detect)?;
+    let winning = opened
+        .set
+        .winning_paths(|p| pattern.as_ref().is_none_or(|pat| pat.matches(p)))?;
     // Every argument the run can be rejected on settles before `prepare`
     // creates the output root, or an exit-2 rejection leaves it behind.
     let pool = args
@@ -149,8 +146,6 @@ pub(crate) fn run(
         arg: "--output",
         reason: format!("{}: {e}", args.output.display()),
     })?;
-    let winning = winning_entries(&opened.entry_lists);
-
     // FIX 6: hide progress when stderr is not a TTY (e.g. CI, piped
     // output) so non-interactive callers get clean stderr without ANSI
     // escape sequences. --quiet hides it even on a TTY: the bar is
@@ -171,9 +166,9 @@ pub(crate) fn run(
             .unwrap_or_else(|_| ProgressStyle::default_bar()),
     );
     let mut all_outcomes = Vec::new();
-    for (reader, entries) in opened.readers.iter().zip(&winning) {
+    for (mount, entries) in opened.set.mounts().iter().zip(&winning) {
         let job = ExtractJob {
-            reader: Arc::clone(reader),
+            reader: Arc::clone(mount.reader()),
             registry: &registry,
             cfg: &cfg,
             inputs: &opened.inputs,
@@ -207,18 +202,18 @@ pub(crate) fn run(
     Ok(u8::from(summary.had_failures()))
 }
 
-/// Phase 1's yield: every source archive open, its filtered entry
-/// list, and the once-resolved parse inputs — the usmap and the
-/// engine-version hint (#656). Parallel vectors, index-aligned with
-/// the sorted `sources` order `winning_entries` decides by.
+/// Phase 1's yield: every source archive open, mounted in the sorted
+/// `sources` order (paks mount alphabetically and a later one overrides,
+/// the UE convention community references like FModel document), and the
+/// once-resolved parse inputs — the usmap and the engine-version hint
+/// (#656).
 struct OpenedSources {
     inputs: paksmith_core::asset::ParseInputs,
-    readers: Vec<std::sync::Arc<dyn paksmith_core::container::ContainerReader>>,
-    entry_lists: Vec<Vec<String>>,
+    set: MountedSet,
 }
 
 /// Phase 1 of a (possibly multi-archive) extract: resolve and open
-/// EVERY source, collecting its filtered entry list, before any writes.
+/// EVERY source before any writes.
 /// A bad archive (missing key, corrupt index) fails the whole run
 /// cleanly at exit 2 with nothing partial on disk, instead of
 /// discarding a half-finished run's summary. Every reader (open file
@@ -228,17 +223,15 @@ struct OpenedSources {
 /// needs a batch core entry point); the usmap and the engine-version
 /// hint are profile-derived and pak-independent, so both are resolved
 /// — and the usmap parsed — exactly once.
-fn open_and_collect(
+fn open_sources(
     sources: &[std::path::PathBuf],
     mappings_arg: Option<&std::path::Path>,
     aes_key: Option<&AesKey>,
     game: Option<&str>,
     detect: Option<&std::path::Path>,
-    pattern: Option<&glob::Pattern>,
 ) -> paksmith_core::Result<OpenedSources> {
     let mut inputs = paksmith_core::asset::ParseInputs::default();
-    let mut readers = Vec::with_capacity(sources.len());
-    let mut entry_lists = Vec::with_capacity(sources.len());
+    let mut mounts = Vec::with_capacity(sources.len());
     // Index entries can alias one payload, so an archive is read under its
     // read budget (#848).
     let options = paksmith_core::container::OpenOptions::new().with_read_budget();
@@ -252,47 +245,12 @@ fn open_and_collect(
             )?);
         }
         let reader = paksmith_core::container::open_with(pak, ctx.key.as_ref(), &options)?;
-        let entries: Vec<String> = reader
-            .entries()
-            .filter(|e| pattern.is_none_or(|pat| pat.matches(e.path())))
-            // Keeps only the path and drops the rest, so MOVE the string
-            // the reader already allocated instead of copying it (#662).
-            .map(paksmith_core::container::EntryMetadata::into_path)
-            .collect();
-        readers.push(reader);
-        entry_lists.push(entries);
+        mounts.push(Mount::new(pak.clone(), reader));
     }
     Ok(OpenedSources {
         inputs,
-        readers,
-        entry_lists,
+        set: MountedSet::new(mounts),
     })
-}
-
-/// Phase 2's winner decision, pure: by UE convention (as community
-/// references like FModel document it) paks mount alphabetically and
-/// later mounts override, so a virtual path present in several archives
-/// extracts from the LAST source in sorted expansion order. Shadowed
-/// copies are simply not extracted — no spurious create_new failures,
-/// no order-dependent winner at the filesystem layer.
-fn winning_entries(entry_lists: &[Vec<String>]) -> Vec<Vec<String>> {
-    let mut winner: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
-    for (idx, entries) in entry_lists.iter().enumerate() {
-        for entry in entries {
-            let _ = winner.insert(entry.as_str(), idx);
-        }
-    }
-    entry_lists
-        .iter()
-        .enumerate()
-        .map(|(idx, entries)| {
-            entries
-                .iter()
-                .filter(|e| winner[e.as_str()] == idx)
-                .cloned()
-                .collect()
-        })
-        .collect()
 }
 
 /// Whether the extract progress bar draws: stderr must be a real TTY
@@ -302,38 +260,6 @@ fn winning_entries(entry_lists: &[Vec<String>]) -> Vec<Vec<String>> {
 /// captured stderr is never a TTY; the truth table lives below.
 fn show_progress(stderr_is_tty: bool, quiet: bool, log_json: bool) -> bool {
     stderr_is_tty && !quiet && !log_json
-}
-
-#[cfg(test)]
-mod winner_tests {
-    use super::winning_entries;
-
-    fn lists(input: &[&[&str]]) -> Vec<Vec<String>> {
-        input
-            .iter()
-            .map(|l| l.iter().map(|s| (*s).to_string()).collect())
-            .collect()
-    }
-
-    #[test]
-    fn disjoint_lists_pass_through() {
-        let got = winning_entries(&lists(&[&["a", "b"], &["c"]]));
-        assert_eq!(got, lists(&[&["a", "b"], &["c"]]));
-    }
-
-    #[test]
-    fn duplicate_path_extracts_from_last_archive_only() {
-        // UE alphabetical-mount semantics: later archive wins; the
-        // shadowed copy is dropped from the earlier list entirely.
-        let got = winning_entries(&lists(&[&["shared", "base_only"], &["shared"]]));
-        assert_eq!(got, lists(&[&["base_only"], &["shared"]]));
-    }
-
-    #[test]
-    fn three_way_duplicate_keeps_only_the_final_copy() {
-        let got = winning_entries(&lists(&[&["x"], &["x"], &["x", "y"]]));
-        assert_eq!(got, lists(&[&[], &[], &["x", "y"]]));
-    }
 }
 
 #[cfg(test)]
