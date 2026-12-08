@@ -78,7 +78,6 @@ impl Mount {
     /// Pairs `reader` with `source` under the virtual root its
     /// [`ContainerReader::mount_point`] names: the mount point without its
     /// leading `../../../`, empty or ending in `/`. Opens nothing.
-    /// A [`MountedSet`] does not apply the root yet.
     ///
     /// # Errors
     ///
@@ -155,7 +154,9 @@ impl<'a> Resolved<'a> {
         self.mount
     }
 
-    /// The entry, as the serving mount's reader lists it.
+    /// The entry, as the serving mount's reader lists it. Its path is the
+    /// member path: hand it, not the set's path, to that reader and to a
+    /// companion lookup.
     #[must_use]
     pub fn meta(&self) -> &EntryMetadata {
         &self.meta
@@ -173,8 +174,9 @@ impl<'a> Resolved<'a> {
 /// earlier one on a path both hold.
 ///
 /// Mounts are never re-sorted or deduplicated. Paths compare as each
-/// member's raw [`EntryMetadata::path`]: exactly, case-sensitively, with
-/// no mount point applied.
+/// mount's [`Mount::virtual_root`] followed by the member's raw
+/// [`EntryMetadata::path`], exactly and case-sensitively; a
+/// [`Mount::new`] mount's root is empty.
 #[derive(Clone, Debug)]
 pub struct MountedSet {
     mounts: Vec<Mount>,
@@ -195,7 +197,9 @@ impl MountedSet {
 
     /// For each mount, index-aligned with [`Self::mounts`], the paths
     /// `keep` accepts that no later mount also serves, in that reader's
-    /// `entries()` order.
+    /// `entries()` order. Each path is the mount's [`Mount::virtual_root`]
+    /// followed by the reader's raw path: pass it through
+    /// [`Mount::member_path`] before handing it to that mount's reader.
     ///
     /// A path `keep` rejects shadows nothing, and a path one member lists
     /// twice is kept twice. `keep` is asked only about paths no later
@@ -205,24 +209,31 @@ impl MountedSet {
     /// # Errors
     ///
     /// [`crate::PaksmithError::InvalidIndex`] carrying
-    /// [`crate::error::IndexParseFault::AllocationFailed`] when a list or
-    /// the set of served paths cannot be reserved.
+    /// [`crate::error::IndexParseFault::AllocationFailed`] when a list, a
+    /// path's root, or the set of served paths cannot be reserved.
     pub fn winning_paths(
         &self,
         mut keep: impl FnMut(&str) -> bool,
     ) -> crate::Result<Vec<Vec<String>>> {
         const CONTEXT: AllocationContext = AllocationContext::MountedSetWinners;
         const SEAM: PakSeam = PakSeam::MountedSetWinners;
+        const ROOT_CONTEXT: AllocationContext = AllocationContext::MountedSetPathBytes;
+        const ROOT_SEAM: PakSeam = PakSeam::MountedSetPathBytes;
         let mut won = Vec::new();
         try_reserve_index(&mut won, self.mounts.len(), CONTEXT, SEAM)?;
         won.resize_with(self.mounts.len(), Vec::new);
         let mut served: HashSet<&str> = HashSet::new();
         let walk = self.mounts.iter().zip(won.iter_mut()).enumerate().rev();
         for (idx, (mount, list)) in walk {
+            let root_len = mount.root.len();
             for entry in mount.reader.entries() {
-                if !served.contains(entry.path()) && keep(entry.path()) {
+                let mut path = entry.into_path();
+                let reserve = path.try_reserve(root_len);
+                check_index_reserve(reserve, root_len, ROOT_CONTEXT, ROOT_SEAM)?;
+                path.insert_str(0, &mount.root);
+                if !served.contains(path.as_str()) && keep(&path) {
                     check_index_reserve(list.try_reserve(1), 1, CONTEXT, SEAM)?;
-                    list.push(entry.into_path());
+                    list.push(path);
                 }
             }
             // A mount's paths join `served` only after its own walk, so a
@@ -240,16 +251,22 @@ impl MountedSet {
     /// when none does. Agrees with [`Self::winning_paths`] given a `keep`
     /// that accepts every path.
     ///
-    /// Probes each reader's [`ContainerReader::entry_metadata`] from the
-    /// last mount down. Reads no payload.
+    /// From the last mount down, probes each reader's
+    /// [`ContainerReader::entry_metadata`] with [`Mount::member_path`] of
+    /// `path`, skipping a mount whose virtual root `path` is not under.
+    /// Reads no payload.
     ///
     /// # Errors
     ///
     /// The first lookup error met, from a mount above any that lists
-    /// `path`; a lower mount is never consulted after one.
+    /// `path`; a lower mount is never consulted after one. A skipped mount
+    /// is never probed, so its reader's errors never surface here.
     pub fn resolve(&self, path: &str) -> crate::Result<Option<Resolved<'_>>> {
         for mount in self.mounts.iter().rev() {
-            if let Some(meta) = mount.reader.entry_metadata(path)? {
+            let Some(member) = mount.member_path(path) else {
+                continue;
+            };
+            if let Some(meta) = mount.reader.entry_metadata(member)? {
                 return Ok(Some(Resolved { mount, meta }));
             }
         }
@@ -337,8 +354,14 @@ mod tests {
         MountedSet::new(members.iter().map(|p| mount("m.pak", "", p)).collect())
     }
 
+    /// `members` mounted in turn at each of `roots`, cycling.
+    fn rooted(members: &[&[&'static str]], roots: &[&'static str]) -> MountedSet {
+        let mounts = members.iter().zip(roots.iter().cycle());
+        MountedSet::new(mounts.map(|(p, r)| at("v.pak", r, p).unwrap()).collect())
+    }
+
     fn winners(set: &MountedSet) -> Vec<Vec<String>> {
-        set.winning_paths(|p| p != "drop").unwrap()
+        set.winning_paths(|p| !p.ends_with("drop")).unwrap()
     }
 
     type Paths = &'static [&'static [&'static str]];
@@ -370,7 +393,75 @@ mod tests {
     fn winners_follow_the_override_rule() {
         for (name, members, want) in OVERRIDES {
             assert_eq!(winners(&set(members)), *want, "{name}");
+            let under_r = want.iter().map(|w| w.iter().map(|p| format!("R/{p}")));
+            let under_r: Vec<Vec<_>> = under_r.map(Iterator::collect).collect();
+            assert_eq!(
+                winners(&rooted(members, &["../../../R/"])),
+                under_r,
+                "{name}"
+            );
         }
+    }
+
+    /// `Game/A` and `B` under `G/`, then `A` under `G/Game/`.
+    fn nested() -> MountedSet {
+        rooted(
+            &[&["Game/A", "B"], &["A"]],
+            &["../../../G/", "../../../G/Game/"],
+        )
+    }
+
+    #[test]
+    fn mount_points_apply_when_opted_in() {
+        assert_eq!(winners(&nested()), [vec!["G/B"], vec!["G/Game/A"]]);
+        let set = rooted(&[&["x"], &["x"]], &["../../../A/", "../../../B/c/"]);
+        let mut asked = Vec::new();
+        let won = set.winning_paths(|p| {
+            asked.push(p.to_owned());
+            true
+        });
+        assert_eq!(won.unwrap(), [vec!["A/x"], vec!["B/c/x"]]);
+        assert_eq!(asked, ["B/c/x", "A/x"]);
+    }
+
+    #[test]
+    fn resolve_hands_the_member_path_to_the_reader() {
+        let set = nested();
+        let got = set.resolve("G/Game/A").unwrap().unwrap();
+        assert_eq!(got.meta().path(), "A");
+        assert_eq!(owner(&set, "G/Game/A"), Some(1));
+        assert_eq!(owner(&set, "G/B"), Some(0));
+        for raw in ["A", "B", "Game/A", "G/GameA"] {
+            assert!(set.resolve(raw).unwrap().is_none(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn winning_paths_reach_their_reader_through_member_path() {
+        let set = nested();
+        let won = set.winning_paths(|_| true).unwrap();
+        for (mount, paths) in set.mounts().iter().zip(&won) {
+            for path in paths {
+                let member = mount.member_path(path).unwrap();
+                let meta = mount.reader().entry_metadata(member).unwrap();
+                assert_eq!(meta.map(EntryMetadata::into_path).as_deref(), Some(member));
+                assert!(mount.reader().entry_metadata(path).unwrap().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn resolve_skips_mounts_outside_the_root() {
+        let failing = PathsReader {
+            mount: "../../../Other/",
+            fails: Some("top"),
+            ..PathsReader::default()
+        };
+        let top = Mount::at_mount_point("o.pak", Arc::new(failing)).unwrap();
+        let low = at("g.pak", "../../../Game/", &["p"]).unwrap();
+        let set = MountedSet::new(vec![low, top]);
+        assert_eq!(owner(&set, "Game/p"), Some(0));
+        assert_eq!(lookup_error(&set, "Other/p"), "top");
     }
 
     fn owner(set: &MountedSet, path: &str) -> Option<usize> {
@@ -383,10 +474,14 @@ mod tests {
     #[test]
     fn resolve_agrees_with_winning_paths() {
         for (name, members, _) in OVERRIDES {
-            let set = set(members);
-            for (idx, won) in set.winning_paths(|_| true).unwrap().iter().enumerate() {
-                for path in won {
-                    assert_eq!(owner(&set, path), Some(idx), "{name}: {path}");
+            for set in [
+                set(members),
+                rooted(members, &["../../../R/", "../../../S/t/"]),
+            ] {
+                for (idx, won) in set.winning_paths(|_| true).unwrap().iter().enumerate() {
+                    for path in won {
+                        assert_eq!(owner(&set, path), Some(idx), "{name}: {path}");
+                    }
                 }
             }
         }
@@ -605,40 +700,50 @@ mod tests {
         }
     }
 
-    /// Each reservation, armed in the order `winning_paths` makes them,
-    /// surfaces as a typed fault; `requested` names the site that failed.
+    /// `winning_paths` over a set mounted at the 3-byte root `Gx/`, with
+    /// its `skip`th reservation at `seam` failing: `None` when it
+    /// succeeds, else the fault's context and `requested`.
+    #[cfg(feature = "__test_utils")]
+    fn armed_fault(seam: PakSeam, skip: u64) -> Option<(AllocationContext, usize)> {
+        use crate::error::IndexParseFault;
+
+        let set = rooted(&[&["a"], &["a", "drop", "b"]], &["../../../Gx/"]);
+        let _guard = crate::testing::oom::arm_at(crate::seams::SeamSite::Pak(seam), skip);
+        match set.winning_paths(|p| !p.ends_with("drop")) {
+            Ok(_) => None,
+            Err(PaksmithError::InvalidIndex {
+                fault:
+                    IndexParseFault::AllocationFailed {
+                        context,
+                        requested,
+                        path: None,
+                        ..
+                    },
+            }) => Some((context, requested)),
+            Err(err) => panic!("skip {skip}: {err:?}"),
+        }
+    }
+
+    /// Each list and served-set reservation, armed in the order
+    /// `winning_paths` makes them, surfaces as a typed fault; `requested`
+    /// names the site that failed.
     #[cfg(feature = "__test_utils")]
     #[test]
     fn winner_reservation_failure_is_allocation_fault() {
-        use crate::error::IndexParseFault;
-        use crate::seams::SeamSite;
-        use crate::testing::oom::arm_at;
-
-        let set = set(&[&["a"], &["a", "drop", "b"]]);
         // The outer list, mount 1's two pushes, then its served paths;
         // mount 0 pushes nothing and reserves no served paths.
-        let site = SeamSite::Pak(PakSeam::MountedSetWinners);
-        {
-            let _guard = arm_at(site, 4);
-            assert!(set.winning_paths(|p| p != "drop").is_ok());
-        }
-        for (skip, requested) in [(0, 2), (1, 1), (2, 1), (3, 2)] {
-            let _guard = arm_at(site, skip);
-            let err = set.winning_paths(|p| p != "drop").unwrap_err();
-            assert!(
-                matches!(
-                    &err,
-                    PaksmithError::InvalidIndex {
-                        fault: IndexParseFault::AllocationFailed {
-                            context: AllocationContext::MountedSetWinners,
-                            requested: r,
-                            path: None,
-                            ..
-                        },
-                    } if *r == requested
-                ),
-                "skip {skip}: {err:?}"
-            );
-        }
+        let w = |requested| Some((AllocationContext::MountedSetWinners, requested));
+        let got = (0..5).map(|skip| armed_fault(PakSeam::MountedSetWinners, skip));
+        assert_eq!(got.collect::<Vec<_>>(), [w(2), w(1), w(1), w(2), None]);
+    }
+
+    /// Every entry's root reservation, one `keep` drops and one a later
+    /// mount shadows included, surfaces as a typed fault.
+    #[cfg(feature = "__test_utils")]
+    #[test]
+    fn root_reservation_failure_is_allocation_fault() {
+        let root = Some((AllocationContext::MountedSetPathBytes, 3));
+        let got = (0..5).map(|skip| armed_fault(PakSeam::MountedSetPathBytes, skip));
+        assert_eq!(got.collect::<Vec<_>>(), [root, root, root, root, None]);
     }
 }
