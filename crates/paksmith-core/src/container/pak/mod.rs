@@ -1897,6 +1897,42 @@ fn interned_method_name(
     shared
 }
 
+/// The [`EntryMetadata`] that [`ContainerReader::entries`] lists for `e`.
+/// `method_name` renders a compressed entry's method; `entries()` passes
+/// one that interns (see [`interned_method_name`]).
+fn index_entry_metadata(
+    e: &PakIndexEntry,
+    version: PakVersion,
+    method_name: impl FnOnce(&CompressionMethod) -> std::sync::Arc<str>,
+) -> EntryMetadata {
+    let method = e.header().compression_method();
+    let compressed = *method != CompressionMethod::None;
+    let mut meta = EntryMetadata::new(
+        e.filename().to_owned(),
+        e.header().compressed_size(),
+        e.header().uncompressed_size(),
+        EntryFlags {
+            compressed,
+            encrypted: e.header().is_encrypted(),
+        },
+    )
+    .with_offset(e.header().offset())
+    .with_payload_extent(e.payload_extent(version));
+    if compressed {
+        meta = meta.with_compression_method(method_name(method));
+    }
+    // Propagate the stored field VERBATIM — including an all-zero
+    // digest, whose meaning depends on the archive-level
+    // `claims_integrity` bit (strip-shaped vs ordinary
+    // no-claim; see `verify_entry`), so it is NOT ours to strip.
+    // Absent (the v10+ bit-packed INDEX record has no SHA1 field;
+    // the in-data record still stores one) stays absent.
+    if let Some(sha1) = e.header().sha1() {
+        meta = meta.with_sha1(sha1);
+    }
+    meta
+}
+
 /// Route a compressed entry to its codec's per-block streamer over `reader`.
 ///
 /// `reader` is either the pak file (plaintext entries) or a
@@ -2111,32 +2147,9 @@ impl ContainerReader for PakReader {
         // the policy and its bound (#662).
         let mut method_pool: Vec<(CompressionMethod, std::sync::Arc<str>)> = Vec::new();
         Box::new(self.index.entries().iter().map(move |e| {
-            let method = e.header().compression_method();
-            let compressed = *method != CompressionMethod::None;
-            let mut meta = EntryMetadata::new(
-                e.filename().to_owned(),
-                e.header().compressed_size(),
-                e.header().uncompressed_size(),
-                EntryFlags {
-                    compressed,
-                    encrypted: e.header().is_encrypted(),
-                },
-            )
-            .with_offset(e.header().offset())
-            .with_payload_extent(e.payload_extent(self.version()));
-            if compressed {
-                meta = meta.with_compression_method(interned_method_name(&mut method_pool, method));
-            }
-            // Propagate the stored field VERBATIM — including an all-zero
-            // digest, whose meaning depends on the archive-level
-            // `claims_integrity` bit (strip-shaped vs ordinary
-            // no-claim; see `verify_entry`), so it is NOT ours to strip.
-            // Absent (the v10+ bit-packed INDEX record has no SHA1 field;
-            // the in-data record still stores one) stays absent.
-            if let Some(sha1) = e.header().sha1() {
-                meta = meta.with_sha1(sha1);
-            }
-            meta
+            index_entry_metadata(e, self.version(), |m| {
+                interned_method_name(&mut method_pool, m)
+            })
         }))
     }
 
