@@ -715,6 +715,9 @@ policy.
 - `ContainerReader::verify_archive()` — `verify()`'s report through the
   trait object, and `None` from a reader that doesn't override it.
   `container` re-exports `VerifyStats` and `RegionVerifyState`.
+- `ContainerReader::entry_metadata(path)` — one entry's `EntryMetadata`
+  by its exact raw path, or `None`. Pak answers from its index in O(1),
+  charges no read budget, and finds an encrypted entry with no key.
 - `pub struct PakFooter` — `version()`, `index_offset()`, `index_size()`,
   `index_hash()`, `is_encrypted()`, `encryption_key_guid()`, `frozen_index()`.
 - `pub enum PakVersion` — `Initial`, `NoTimestamps`, …, `Fnv64BugFix`

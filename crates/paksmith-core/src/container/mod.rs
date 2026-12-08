@@ -743,11 +743,8 @@ pub trait ContainerReader: Send + Sync {
     /// iterator streaming-fashion (build the derived structure as
     /// entries arrive) rather than collecting it first.
     ///
-    /// For a workload that scans for one entry by path, prefer the
-    /// implementor's `find` shortcut (e.g.
-    /// [`crate::container::pak::PakReader::index_entry`]) over
-    /// filtering this iterator — direct lookup is O(1) and
-    /// allocation-free.
+    /// For one entry by path, call [`Self::entry_metadata`] rather than
+    /// filtering this iterator.
     ///
     /// The boxed iterator is the cost of keeping the trait
     /// object-safe; callers that need a borrowed-`&str` iterator must
@@ -858,7 +855,8 @@ pub trait ContainerReader: Send + Sync {
     /// Accepted while pak is the only reader; generalising before a
     /// second one exists would be designing against a guess.
     ///
-    /// `meta` must come from this reader's own [`Self::entries`];
+    /// `meta` must come from this reader's own [`Self::entries`] or
+    /// [`Self::entry_metadata`];
     /// classifying another archive's metadata against this archive's bit
     /// is a caller error the type system cannot catch. A caller holding
     /// two open archives and crossing them gets a WRONG answer, not an
@@ -903,6 +901,40 @@ pub trait ContainerReader: Send + Sync {
     /// [`pak::PakReader::verify`].
     fn verify_archive(&self) -> crate::Result<Option<VerifyStats>> {
         Ok(None)
+    }
+
+    /// The entry at `path`, as [`Self::entries`] describes it, or `Ok(None)`
+    /// when this reader lists no entry there.
+    ///
+    /// `path` is matched against the exact strings `entries()` yields as
+    /// [`EntryMetadata::path`]: case-sensitive, no [`Self::mount_point`]
+    /// applied, no normalization. When `entries()` lists `path` more than
+    /// once, the result is the LAST listing, which pak's parse-time
+    /// dedup keeps.
+    ///
+    /// The value equals, field for field, the item `entries()` yields for
+    /// that entry. Its compression-method `Arc` may be a different
+    /// allocation, so compare names by value. Classify it only with THIS
+    /// reader's [`Self::entry_integrity`]: classifying it against another
+    /// archive gives a wrong answer, not an error.
+    ///
+    /// A lookup reads no payload, charges no read budget, and is not a
+    /// read: an entry this reader would refuse to read (e.g. encrypted
+    /// with no key) is still found.
+    ///
+    /// COST OF THE DEFAULT: it walks `entries()` to the end on every call,
+    /// O(N), allocating one path per entry. A reader whose format keeps a
+    /// path index MUST override it; pak answers from its index in O(1).
+    ///
+    /// # Errors
+    ///
+    /// Only from an implementor whose lookup itself can fail (e.g. a stat).
+    /// Absence is `Ok(None)`, never [`crate::PaksmithError::EntryNotFound`].
+    /// An implementor MUST NOT report a failed lookup as `Ok(None)`: a
+    /// caller probing several archives would read it as "not here" and
+    /// fall through to the wrong one. The default and pak never fail.
+    fn entry_metadata(&self, path: &str) -> crate::Result<Option<EntryMetadata>> {
+        Ok(self.entries().filter(|m| m.path() == path).last())
     }
 }
 
@@ -1075,6 +1107,53 @@ mod tests {
     #[test]
     fn verify_archive_defaults_to_no_report() {
         assert_eq!(NoOverride.verify_archive().unwrap(), None);
+    }
+
+    /// A reader that lists `a` twice around `b` and overrides none of the
+    /// defaulted methods, so it runs `entry_metadata`'s default body.
+    struct Listed;
+
+    impl ContainerReader for Listed {
+        fn entries(&self) -> Box<dyn Iterator<Item = EntryMetadata> + Send + '_> {
+            let flags = EntryFlags {
+                compressed: false,
+                encrypted: false,
+            };
+            Box::new(
+                [("a", 1), ("b", 2), ("a", 3)]
+                    .into_iter()
+                    .map(move |(path, size)| EntryMetadata::new(path.into(), size, size, flags)),
+            )
+        }
+        fn read_entry_to(&self, _: &str, _: &mut dyn Write) -> crate::Result<u64> {
+            unreachable!("not exercised by these tests")
+        }
+        fn read_entry(&self, _: &str) -> crate::Result<Vec<u8>> {
+            unreachable!("not exercised by these tests")
+        }
+        fn format(&self) -> ContainerFormat {
+            ContainerFormat::Pak
+        }
+        #[allow(clippy::unnecessary_literal_bound)]
+        fn mount_point(&self) -> &str {
+            ""
+        }
+    }
+
+    /// The default returns the LAST exact match, and `Ok(None)` for none.
+    #[test]
+    fn default_entry_metadata_finds_the_last_exact_match() {
+        let cases = [
+            ("a", Some(3)),
+            ("b", Some(2)),
+            ("c", None),
+            ("A", None),
+            ("", None),
+        ];
+        for (path, size) in cases {
+            let found = Listed.entry_metadata(path).unwrap();
+            assert_eq!(found.map(|m| m.uncompressed_size()), size, "{path:?}");
+        }
     }
 
     /// `open_with` refuses a reader whose options differ from those asked

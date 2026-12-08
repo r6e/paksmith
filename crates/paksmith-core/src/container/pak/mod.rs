@@ -2153,6 +2153,15 @@ impl ContainerReader for PakReader {
         }))
     }
 
+    // Not `resolve_for_read`: a lookup is not a read (see the trait doc).
+    fn entry_metadata(&self, path: &str) -> crate::Result<Option<EntryMetadata>> {
+        Ok(self.index.find(path).map(|e| {
+            index_entry_metadata(e, self.version(), |m| {
+                std::sync::Arc::from(&*m.display_name())
+            })
+        }))
+    }
+
     #[tracing::instrument(
         level = "debug",
         name = "entry_read",
@@ -3936,6 +3945,64 @@ mod tests {
             saw_absent_hash,
             "corpus must exercise encoded (hash-less) records"
         );
+    }
+
+    /// `Debug` prints every field, so equal renderings mean the lookup
+    /// and `entries()` agree field for field, and so classify alike under
+    /// `entry_integrity`. `real_v9_minimal` is the integrity-claiming one.
+    #[test]
+    fn entry_metadata_agrees_with_entries() {
+        assert!(
+            PakReader::open(fixture("real_v9_minimal.pak"))
+                .unwrap()
+                .claims_integrity()
+        );
+        for name in [
+            "real_v11_compressed.pak",
+            "real_v9_multi.pak",
+            "real_v11_lz4.pak",
+            "real_v9_minimal.pak",
+        ] {
+            let reader = PakReader::open(fixture(name)).unwrap();
+            for listed in reader.entries() {
+                let found = reader.entry_metadata(listed.path()).unwrap();
+                assert_eq!(
+                    format!("{found:?}"),
+                    format!("{:?}", Some(listed)),
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn entry_metadata_misses_are_ok_none() {
+        let reader = PakReader::open(fixture("real_v9_multi.pak")).unwrap();
+        let path = reader.entries().next().unwrap().path().to_owned();
+        let mounted = format!("{}{path}", reader.mount_point());
+        for miss in ["no/such/entry", &path.to_uppercase(), &mounted, ""] {
+            assert!(reader.entry_metadata(miss).unwrap().is_none(), "{miss:?}");
+        }
+    }
+
+    /// A lookup is not a read: it charges no budget and finds an entry
+    /// that a read without the key would refuse.
+    #[test]
+    fn entry_metadata_charges_no_read_budget() {
+        let reader = PakReader::open(fixture("real_v9_multi.pak"))
+            .unwrap()
+            .with_read_budget()
+            .unwrap();
+        let path = reader.entries().next().unwrap().path().to_owned();
+        for _ in 0..=MAX_READS_PER_ENTRY {
+            assert!(reader.entry_metadata(&path).unwrap().is_some());
+        }
+        let _ = reader.read_entry(&path).unwrap();
+
+        let keyless = PakReader::open(encrypted_entries_fixture()).unwrap();
+        let found = keyless.entry_metadata("test.txt").unwrap().unwrap();
+        assert!(found.is_encrypted());
+        assert!(keyless.read_entry("test.txt").is_err());
     }
 
     /// Entries sharing a compression method must share ONE interned
