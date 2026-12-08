@@ -135,7 +135,7 @@ fn select_containing_pak(
     for pak in sources {
         let key = crate::commands::key_resolve::resolve_pak_key(&pak, aes_key, game, detect)?;
         let reader = paksmith_core::container::open(&pak, key.as_ref())?;
-        if reader.entries().any(|e| e.path() == asset) {
+        if reader.entry_metadata(asset)?.is_some() {
             containing.push(pak);
         }
     }

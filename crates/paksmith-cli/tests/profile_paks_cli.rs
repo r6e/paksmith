@@ -222,6 +222,24 @@ fn inspect_single_positional_locates_asset_across_profile_paks() {
 }
 
 #[test]
+fn inspect_locates_an_asset_only_the_second_profile_pak_holds() {
+    let cfg = tempdir().unwrap();
+    let install = tempdir().unwrap();
+    let paks = install.path().join("Paks");
+    std::fs::create_dir_all(&paks).unwrap();
+    let _ = std::fs::copy(fixture_path("real_v8b_multi.pak"), paks.join("a.pak")).unwrap();
+    let _ = std::fs::copy(fixture_path("real_v8b_uasset.pak"), paks.join("b.pak")).unwrap();
+    add_pak_path_profile(cfg.path(), "hero", &paks.join("*.pak").to_string_lossy());
+    let out = paksmith(cfg.path())
+        .args(["--game", "hero", "inspect", "Game/Maps/Demo.uasset"])
+        .args(["--format", "json"])
+        .assert()
+        .success();
+    let doc: serde_json::Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    assert!(doc.get("summary").is_some(), "{doc}");
+}
+
+#[test]
 fn inspect_ambiguous_asset_across_profile_paks_is_an_error() {
     // The same archive under two names -> the asset exists in both ->
     // fail-closed with both archives named.
