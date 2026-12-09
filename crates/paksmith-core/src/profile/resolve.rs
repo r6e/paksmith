@@ -319,6 +319,117 @@ fn selected_profile_in(
         })
 }
 
+/// What a set of archives selected by `--aes-key` / `--game` / `--detect`
+/// opens and decodes with: the keys, resolved once for the run, and the
+/// selected profile's parse inputs. Path-free, unlike [`PakOpenContext`]:
+/// [`Self::key_for`] answers per archive, given its key GUID.
+///
+/// `Debug` shows no key material: [`AesKey`]'s `Debug` is redacted.
+///
+/// Marked `#[non_exhaustive]`; external consumers construct it only via
+/// [`resolve_set_context`].
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct SetOpenContext {
+    keys: SetKeys,
+    /// The selected profile's mappings source, as
+    /// [`PakOpenContext::mappings`].
+    pub mappings: Option<MappingsSource>,
+    /// The selected profile's declared engine version, as
+    /// [`PakOpenContext::engine_version`].
+    pub engine_version: Option<crate::asset::UeVersion>,
+}
+
+/// Where [`SetOpenContext::key_for`] finds a key.
+#[derive(Clone, Debug)]
+enum SetKeys {
+    /// `--aes-key`: one key for every archive.
+    Explicit(AesKey),
+    /// The selected profile's keys.
+    Profile {
+        id: String,
+        keys: BTreeMap<KeyGuid, AesKey>,
+    },
+    /// No selector.
+    Unkeyed,
+}
+
+impl SetOpenContext {
+    /// The key for an archive whose key GUID is `guid` (`None` before pak
+    /// v7): the explicit key whatever the GUID; none when no selector was
+    /// given or the profile has no keys; otherwise the profile's key for
+    /// `guid`, else its key for the zero GUID.
+    ///
+    /// # Errors
+    ///
+    /// [`ProfileFault::NoKeyForGuid`] when the profile has keys but none
+    /// for `guid` or the zero GUID. The archive may still open without a
+    /// key, if its index is not encrypted.
+    pub fn key_for(&self, guid: Option<[u8; 16]>) -> crate::Result<Option<AesKey>> {
+        match &self.keys {
+            SetKeys::Explicit(key) => Ok(Some(key.clone())),
+            SetKeys::Profile { id, keys } => resolve_within(keys, id, guid),
+            SetKeys::Unkeyed => Ok(None),
+        }
+    }
+
+    /// Pair `mappings`, which the caller resolved itself, with this
+    /// context's engine version, as [`PakOpenContext::parse_inputs`].
+    #[must_use]
+    pub fn parse_inputs(&self, mappings: Option<Arc<Usmap>>) -> ParseInputs {
+        ParseInputs {
+            mappings,
+            engine_version_hint: self.engine_version,
+        }
+    }
+}
+
+/// Resolve a [`SetOpenContext`] once for a run over several archives,
+/// reading none of them.
+///
+/// The selectors and their failures are [`resolve_pak_context`]'s:
+/// `--aes-key` wins and still takes the parse inputs of the profile
+/// `--game` names (which must exist) or `--detect` finds (best-effort),
+/// with no network; otherwise `--game` beats `--detect`, a local profile
+/// needs no network, and an id that isn't local is looked up in the
+/// registry cache, fetched first when it is stale or lacks the id.
+///
+/// # Errors
+///
+/// As [`resolve_pak_context`], less its pak-footer errors: an unknown id is
+/// [`ProfileFault::ProfileNotFound`]; a `--detect` that isn't a directory
+/// or doesn't match one profile, and a store that won't load, fail too.
+pub async fn resolve_set_context(
+    aes_key: Option<&AesKey>,
+    game: Option<&str>,
+    detect: Option<&Path>,
+) -> crate::Result<SetOpenContext> {
+    if let Some(k) = aes_key {
+        let ctx = explicit_key_context(k, game, detect)?;
+        return Ok(SetOpenContext {
+            keys: SetKeys::Explicit(k.clone()),
+            mappings: ctx.mappings,
+            engine_version: ctx.engine_version,
+        });
+    }
+    let Some(id) = selected_id(game, detect)? else {
+        return Ok(ProfileParseSources::default().into_set_context(SetKeys::Unkeyed));
+    };
+    let store = ProfileStore::load()?;
+    let profile = selected_profile(&store, &id).await?;
+    Ok(profile.into_set_context(id))
+}
+
+impl SelectedProfile {
+    /// The set context for this profile, selected as `id`.
+    fn into_set_context(self, id: String) -> SetOpenContext {
+        self.inputs.into_set_context(SetKeys::Profile {
+            id,
+            keys: self.keys,
+        })
+    }
+}
+
 /// A profile-paks selection (issue #655): the profile id plus its
 /// `pak_paths` glob patterns, verbatim from the local store.
 ///
@@ -573,6 +684,16 @@ impl ProfileParseSources {
     fn into_context(self, key: Option<AesKey>) -> PakOpenContext {
         PakOpenContext {
             key,
+            mappings: self.mappings,
+            engine_version: self.engine_version,
+        }
+    }
+
+    /// Pair these inputs with a set's keys, as [`Self::into_context`] does
+    /// with one archive's key.
+    fn into_set_context(self, keys: SetKeys) -> SetOpenContext {
+        SetOpenContext {
+            keys,
             mappings: self.mappings,
             engine_version: self.engine_version,
         }
@@ -1908,5 +2029,130 @@ mod tests {
         let got = selected_profile_in(&store, None, "hero").unwrap();
         let keys: Vec<_> = got.keys.iter().map(|(g, k)| (*g, k.to_hex())).collect();
         assert_eq!(keys, [(KeyGuid::from_bytes([0x11; 16]), hex)]);
+    }
+
+    /// A set context over the profile `hero` holding `keys`, each a key GUID
+    /// and the byte its key repeats.
+    fn profile_set(keys: &[([u8; 16], u8)]) -> SetOpenContext {
+        let keys = keys
+            .iter()
+            .map(|&(guid, byte)| (KeyGuid::from_bytes(guid), AesKey::new([byte; 32])))
+            .collect();
+        ProfileParseSources::default().into_set_context(SetKeys::Profile {
+            id: "hero".into(),
+            keys,
+        })
+    }
+
+    fn explicit_set(byte: u8) -> SetOpenContext {
+        ProfileParseSources::default().into_set_context(SetKeys::Explicit(AesKey::new([byte; 32])))
+    }
+
+    /// The hex of the key `ctx` answers for `guid`.
+    fn set_key_hex(ctx: &SetOpenContext, guid: Option<[u8; 16]>) -> Option<String> {
+        ctx.key_for(guid).unwrap().map(|k| k.to_hex())
+    }
+
+    #[test]
+    fn set_key_for_an_explicit_key_ignores_the_guid() {
+        let ctx = explicit_set(0xab);
+        for guid in [None, Some([0; 16]), Some([0x11; 16])] {
+            assert_eq!(set_key_hex(&ctx, guid), Some("ab".repeat(32)), "{guid:?}");
+        }
+    }
+
+    #[test]
+    fn set_key_for_no_selector_or_no_profile_keys_is_none() {
+        let unkeyed = ProfileParseSources::default().into_set_context(SetKeys::Unkeyed);
+        assert_eq!(set_key_hex(&unkeyed, Some([0x11; 16])), None);
+        assert_eq!(set_key_hex(&profile_set(&[]), Some([0x11; 16])), None);
+    }
+
+    #[test]
+    fn set_key_for_takes_the_exact_guid_then_the_zero_guid() {
+        let ctx = profile_set(&[([0; 16], 0xaa), ([0x11; 16], 0xbb)]);
+        assert_eq!(set_key_hex(&ctx, Some([0x11; 16])), Some("bb".repeat(32)));
+        assert_eq!(set_key_hex(&ctx, Some([0x22; 16])), Some("aa".repeat(32)));
+        assert_eq!(set_key_hex(&ctx, None), Some("aa".repeat(32)));
+    }
+
+    #[test]
+    fn set_key_for_a_guid_the_profile_has_no_key_for_is_no_key_for_guid() {
+        let err = profile_set(&[([0x11; 16], 0xbb)])
+            .key_for(Some([0x22; 16]))
+            .unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                PaksmithError::Profile {
+                    fault: ProfileFault::NoKeyForGuid { id, guid }
+                } if id == "hero" && *guid == "22".repeat(16)
+            ),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn set_context_carries_a_local_profiles_parse_inputs() {
+        let mappings = MappingsSource::Path("/maps/hero.usmap".into());
+        let mut store = hero_store_with_detect(Some(mappings.clone()));
+        store.profiles.get_mut("hero").unwrap().engine_version = Some("5.3".into());
+        let ctx = selected_profile_in(&store, None, "hero")
+            .unwrap()
+            .into_set_context("hero".into());
+        let version = crate::asset::UeVersion::parse_lenient("5.3");
+        assert!(version.is_some());
+        assert_eq!(ctx.mappings, Some(mappings));
+        assert_eq!(ctx.engine_version, version);
+        assert_eq!(ctx.parse_inputs(None).engine_version_hint, version);
+    }
+
+    /// `--aes-key` alone reads no store: its key answers for every archive.
+    #[tokio::test]
+    async fn resolve_set_context_with_only_an_aes_key_uses_it_for_every_guid() {
+        let key = AesKey::new([0xab; 32]);
+        let ctx = resolve_set_context(Some(&key), None, None).await.unwrap();
+        assert_eq!(set_key_hex(&ctx, Some([0x11; 16])), Some("ab".repeat(32)));
+        assert_eq!(ctx.mappings, None);
+    }
+
+    #[tokio::test]
+    async fn resolve_set_context_without_a_selector_has_no_key() {
+        let ctx = resolve_set_context(None, None, None).await.unwrap();
+        assert_eq!(set_key_hex(&ctx, Some([0x11; 16])), None);
+    }
+
+    #[tokio::test]
+    async fn resolve_set_context_refuses_a_detect_path_that_is_not_a_directory() {
+        let err = resolve_set_context(None, None, Some(Path::new("/nonexistent/install")))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                PaksmithError::InvalidArgument {
+                    arg: "--detect",
+                    ..
+                }
+            ),
+            "{err}"
+        );
+    }
+
+    /// Neither key's hex reaches `Debug`, which still names the profile and
+    /// its key GUID.
+    #[test]
+    fn set_context_debug_shows_no_key_material() {
+        let profile = format!("{:?}", profile_set(&[([0x11; 16], 0xcd)]));
+        assert!(
+            profile.contains("\"hero\"") && profile.contains("17, 17"),
+            "{profile}"
+        );
+        assert!(!profile.contains(&"cd".repeat(32)), "{profile}");
+        let explicit = format!("{:?}", explicit_set(0xab));
+        assert!(explicit.contains("Explicit"), "{explicit}");
+        assert!(!explicit.contains(&"ab".repeat(32)), "{explicit}");
+        assert!(!explicit.contains("171, 171"), "{explicit}");
+        assert!(!profile.contains("205, 205"), "{profile}");
     }
 }
