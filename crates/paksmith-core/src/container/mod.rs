@@ -9,6 +9,7 @@
 //! serves each path.
 
 mod mounted;
+mod open_set;
 pub mod pak;
 mod read_order;
 
@@ -17,6 +18,7 @@ pub use mounted::max_mount_point_bytes;
 #[cfg(all(test, feature = "__test_utils"))]
 pub(crate) use mounted::test_support;
 pub use mounted::{Mount, MountedSet, Resolved, Served};
+pub use open_set::{SkipNotice, SkipReason};
 pub use pak::{RegionVerifyState, VerifyStats};
 pub use read_order::mount_order;
 
