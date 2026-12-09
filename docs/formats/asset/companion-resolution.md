@@ -31,8 +31,8 @@ Paksmith implements four resolution flows:
    same prefix and the `.uexp` / `.ubulk` extensions.
 4. **Mounted set** — caller provides a `MountedSet`, the `Mount` that
    serves the package and the package's virtual path; paksmith takes the
-   `.uasset` from that mount and a `.uexp` it lacks from the archive the
-   set resolves it to (see §*Across mounted archives*).
+   `.uasset` from that mount and each companion it lacks from the
+   archive the set resolves it to (see §*Across mounted archives*).
 
 The split-vs-monolithic dispatch and the per-flow lookup are unified by
 the same four-state table at the core of `Package::read_from`.
@@ -164,13 +164,24 @@ mount alone, and the `.uexp` from that mount when it holds one. Only
 its path to, and a warning names that archive. An unreadable `.uexp`,
 in the owner or the serving mount, fails the package, and a `.uexp`
 missing across the set is `MissingCompanionFile`. The `.ubulk` and
-`.uptnl` come from the owning mount only. Paksmith differs from
-CUE4Parse here:
+`.uptnl` follow the same rule, owner first and then the set, when a bulk
+resolve asks for them; a debug event names the archive that served one
+from the set. A `.ubulk` or `.uptnl` read error, or one missing across
+the set, is reported by the bulk resolve that needs it and degrades
+that export, unless the error is one that ends the package read (a read
+budget or a failed allocation). Paksmith differs from CUE4Parse here:
 
 - **The set is asked for a `.uexp` only after the parse needs one.**
   A package whose exports fit its `.uasset` never reads another
   archive's `.uexp`, where CUE4Parse looks it up regardless (see
   *Known divergences*).
+- **The `.uptnl` is owner-first.** CUE4Parse looks for a pak
+  package's `.uptnl` only across the mounted set[^3]; paksmith asks the
+  owning archive first, as for the other companions.
+- **An unreadable bulk companion is reported as one.** CUE4Parse logs
+  a `.ubulk` or `.uptnl` it cannot open and then reports it with the
+  same "not found" error as a payload never attached[^6]; paksmith
+  reports the read error itself through the bulk resolve.
 - **Ties are deterministic.** CUE4Parse enumerates archives of equal
   read order from a `ConcurrentBag`[^3]; paksmith's later mount wins,
   as in [`../container/pak.md`](../container/pak.md)'s *Read order
@@ -273,9 +284,9 @@ inventory and the doc-level status block.
   `Arc<PakReader>`-backed loader closures into the bulk-data
   resolver via the `companion_loader` helper.
 - `Package::read_from_mounted_with(set: &Arc<MountedSet>, owner: &Mount, virtual_path: &str, opts: &ReadOptions) -> Result<Self>` —
-  mounted-set flow: the owning mount's `.uasset`, with its `.uexp`
-  from that mount or, when it lacks one, from the set, and its bulk
-  companions from that mount (§*Across mounted archives*).
+  mounted-set flow: the owning mount's `.uasset`, with each companion
+  from that mount or, when it lacks one, from the set
+  (§*Across mounted archives*).
 - `fn derive_companion_path(base: &str, new_ext: &str) -> String` —
   pub(super); helper used by every flow.
 
@@ -304,3 +315,4 @@ inventory and the doc-level status block.
 [^3]: `FabianFG/CUE4Parse/CUE4Parse/FileProvider/Vfs/FileProviderDictionary.cs@1f1b7ae6dc1f6e9675bccaaad05f3df12293c3a6` — `FindPayloads` (L76) looks up `path + ".uexp"` and `path + ".ubulk"` in the archive that holds a pak package (L108-L116), then each of `.uexp`, `.ubulk` and `.uptnl` still missing through `TryGetValue` (L118-L122), which walks the file sets by descending read order (L189-L199) out of a `ConcurrentBag` (L13).
 [^4]: `trumank/retoc/retoc/src/lib.rs@885a8dae740cb1ce1e41ff2e74f67f9f0c118237` L145-L152 — `PakFileReader::read_opt` maps `repak::Error::MissingEntry` to `Ok(None)` and returns every other error.
 [^5]: `FabianFG/CUE4Parse/CUE4Parse/UE4/Assets/Package.cs@1f1b7ae6dc1f6e9675bccaaad05f3df12293c3a6` L180-L188 — the export archive is built from the `.uexp` whenever one is passed, and from the `.uasset` only when none is.
+[^6]: `FabianFG/CUE4Parse/CUE4Parse/FileProvider/AbstractFileProvider.cs@1f1b7ae6dc1f6e9675bccaaad05f3df12293c3a6` L600-L606 — `GetPayloadReaders` opens each payload through `SafeCreateReader`; `CUE4Parse/FileProvider/Objects/GameFile.cs@1f1b7ae6dc1f6e9675bccaaad05f3df12293c3a6` L113-L125 — `TryCreateReader`, behind it, logs the exception and returns no reader; `CUE4Parse/UE4/Assets/Readers/FAssetArchive.cs@1f1b7ae6dc1f6e9675bccaaad05f3df12293c3a6` L163-L167 — `GetPayload` throws the same "was not found" `ParserException` for a null reader as for a payload never attached.

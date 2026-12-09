@@ -846,6 +846,17 @@ container's base name, the name with `_P` stripped, so `a-x_P` beats
 base name also carries no directory, so a `~mods` directory plays no
 part in retoc's order.
 
+The order decides companions too, for a package read through
+`Package::read_from_mounted_with`. A package's `.ubulk` and `.uptnl`,
+and its `.uexp` when the parse needs one, come from the archive serving
+its `.uasset` when that archive holds them, and otherwise from the
+highest-ranked archive that does, so a patch can ship a `.uasset` alone
+and keep the base archive's `.uexp`. A `.uexp` that only a patch ships
+is used only when the base archive's `.uasset` needs a `.uexp` and its
+own archive has none; otherwise it changes nothing. See
+[`../asset/companion-resolution.md`](../asset/companion-resolution.md)'s
+*Across mounted archives*.
+
 ## References
 
 [^1]: `trumank/repak/repak/src/pak.rs@355b5f62f51959c7cc6dd5a51708646ef483065d` — paksmith's primary pak

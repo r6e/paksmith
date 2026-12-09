@@ -804,8 +804,9 @@ pub trait ContainerReader: Send + Sync {
     /// the resolve that needs the companion. An implementor that leaks
     /// `Io(NotFound)` instead would turn every monolithic asset into a
     /// hard parse failure. `Package::read_from_mounted_with` asks the
-    /// rest of a mounted set for a `.uexp` only after the owning archive
-    /// reports `EntryNotFound` for it, and only when the parse needs one.
+    /// rest of a mounted set for a companion only after the owning
+    /// archive reports `EntryNotFound` for it, and for a `.uexp` only when
+    /// the parse needs one.
     ///
     /// A failed reservation should surface as
     /// [`crate::error::IndexParseFault::AllocationFailed`], a
