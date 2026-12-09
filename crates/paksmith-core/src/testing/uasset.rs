@@ -919,6 +919,49 @@ pub fn build_minimal_ue4_27_split() -> (Vec<u8>, Vec<u8>) {
     )
 }
 
+/// A package whose exports are `StaticMesh`es with `bodies` as their
+/// payloads, at object version 517 (UE 4.23) for the 2-bool LOD layout.
+#[must_use]
+pub fn static_mesh_package(bodies: Vec<Vec<u8>>) -> Vec<u8> {
+    let mut spec = MinimalPackageSpec {
+        file_version_ue4: 517,
+        ..MinimalPackageSpec::default()
+    };
+    spec.imports.imports[0].object_name = u32::try_from(spec.names.names.len()).unwrap();
+    spec.names.names.push(FName::new("StaticMesh"));
+    let template = spec.exports.exports[0];
+    spec.exports.exports = bodies
+        .iter()
+        .map(|body| ObjectExport {
+            serial_size: i64::try_from(body.len()).unwrap(),
+            ..template
+        })
+        .collect();
+    spec.payloads = bodies;
+    build_minimal(spec).bytes
+}
+
+/// A monolithic package of one cooked `StaticMesh` whose single LOD streams
+/// a triangle's geometry from the `.ubulk`, and that `.ubulk`.
+#[must_use]
+pub fn streamed_static_mesh() -> (Vec<u8>, Vec<u8>) {
+    use crate::asset::exports::mesh::lod::test_support::SEPARATE_FILE_NO_FIXUP;
+    streamed_static_mesh_with(SEPARATE_FILE_NO_FIXUP)
+}
+
+/// [`streamed_static_mesh`] whose LOD's `FByteBulkData` carries `flags`,
+/// which pick the companion it streams from, and that companion's bytes.
+#[must_use]
+pub fn streamed_static_mesh_with(flags: u32) -> (Vec<u8>, Vec<u8>) {
+    use crate::asset::exports::mesh::lod::test_support::{
+        cooked_static_mesh_ue4_23, non_inlined_lod_ue4_23, serialize_buffers_blob_ue4_23,
+    };
+    let blob = serialize_buffers_blob_ue4_23([0, 1, 2]);
+    let lod = non_inlined_lod_ue4_23(flags, blob.len(), 0);
+    let body = cooked_static_mesh_ue4_23(&[lod]);
+    (static_mesh_package(vec![body]), blob)
+}
+
 // ─── FPropertyTag wire-format write helpers (Phase 2b Task 9) ────────
 //
 // Indices into the property-bearing name table (set by

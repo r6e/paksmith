@@ -192,7 +192,9 @@ A patch `.uasset` paired with a base `.uexp` is checked only for the
 sufficient length misparses silently, and the warning is the only
 signal. `paksmith extract` reads through `read_from_mounted_with`;
 `paksmith inspect` and the GUI still read one archive, so extract can
-succeed on a patch-only package they fail on.
+succeed on a patch-only package they fail on. An entry whose `.ubulk` or
+`.uptnl` only another archive holds resolves from the set, so extract
+converts it (a streamed static mesh to `.glb`).
 
 ## Variants
 

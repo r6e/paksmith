@@ -470,10 +470,12 @@ fn serialize_buffers_legacy(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "__test_utils"))]
 pub(crate) mod test_support {
     //! Shared byte builders + context builders for the mesh tests: LOD and
     //! render-data records, and cooked static-mesh export bodies.
+    //! `crate::testing` reaches them under `__test_utils` too.
+    #![cfg_attr(not(test), allow(dead_code, clippy::unwrap_used))]
 
     use std::sync::Arc;
 
