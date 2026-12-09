@@ -378,6 +378,12 @@ pub(crate) mod test_support {
         pub(crate) fn lookup_count(&self) -> usize {
             self.lookups.load(Ordering::SeqCst)
         }
+
+        /// Asserts nothing was looked up or read.
+        pub(crate) fn assert_untouched(&self) {
+            assert_eq!(self.lookup_count(), 0);
+            assert_eq!(self.read_paths(), Vec::<String>::new());
+        }
     }
 
     /// A mount at `../../../Game/` named `source` over `reader`, and a
@@ -719,7 +725,7 @@ mod tests {
         let got = set.read("Game/p").unwrap().unwrap();
         assert_eq!(got.mount().source(), Path::new("mid.pak"));
         assert_eq!(got.bytes(), b"mid");
-        assert_eq!(low_reader.read_paths(), Vec::<String>::new());
+        low_reader.assert_untouched();
     }
 
     #[test]
@@ -763,7 +769,7 @@ mod tests {
             Err(PaksmithError::Io(e)) => assert_eq!(e.to_string(), "p"),
             other => panic!("{other:?}"),
         }
-        assert_eq!(low_reader.read_paths(), Vec::<String>::new());
+        low_reader.assert_untouched();
     }
 
     #[test]
@@ -778,7 +784,7 @@ mod tests {
             Err(PaksmithError::EntryNotFound { path }) => assert_eq!(path, "p"),
             other => panic!("{other:?}"),
         }
-        assert_eq!(low_reader.read_paths(), Vec::<String>::new());
+        low_reader.assert_untouched();
     }
 
     #[test]

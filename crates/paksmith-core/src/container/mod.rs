@@ -803,7 +803,9 @@ pub trait ContainerReader: Send + Sync {
     /// parse outright; any other `.ubulk`/`.uptnl` error is reported by
     /// the resolve that needs the companion. An implementor that leaks
     /// `Io(NotFound)` instead would turn every monolithic asset into a
-    /// hard parse failure.
+    /// hard parse failure. `Package::read_from_mounted_with` asks the
+    /// rest of a mounted set for a `.uexp` only after the owning archive
+    /// reports `EntryNotFound` for it, and only when the parse needs one.
     ///
     /// A failed reservation should surface as
     /// [`crate::error::IndexParseFault::AllocationFailed`], a

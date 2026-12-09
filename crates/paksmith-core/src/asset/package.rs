@@ -52,12 +52,13 @@ use crate::asset::property::PropertyBag;
 use crate::asset::property::unversioned::{UsmapView, read_unversioned_properties};
 use crate::asset::summary::{PKG_UNVERSIONED_PROPERTIES, PackageSummary};
 use crate::asset::{AssetContext, decode_warn, ends_package_read};
+use crate::container::{Mount, MountedSet};
 use crate::error::{
     AssetOverflowSite, AssetParseFault, AssetWireField, BoundsUnit, CompanionFileKind,
     PaksmithError, try_copy_asset, try_reserve_asset,
 };
 use crate::seams::AssetSeam;
-use crate::untrusted::{clamp, clamp_path};
+use crate::untrusted::{clamp, clamp_fs_path, clamp_path};
 
 /// Maximum permitted per-export payload size. A single export can
 /// encode an arbitrary `i64` `serial_size` on the wire; overlapping
@@ -635,9 +636,9 @@ impl Package {
     }
 
     /// Internal entry point shared by [`Self::read_from`] (stub
-    /// loaders) and [`Self::read_from_reader`] (real
-    /// `Arc<R>`-backed loaders). The loaders are baked into
-    /// the [`BulkDataResolver`] this constructs.
+    /// loaders) and the container entry points, each passing loaders
+    /// over its own archives. The loaders are baked into the
+    /// [`BulkDataResolver`] this constructs.
     #[allow(
         clippy::too_many_lines,
         reason = "Phase 2e stitching + 4-state companion detection + the existing summary/name/import/export/payload pipeline naturally cross the 100-line cap; splitting would obscure the linear top-to-bottom byte-stream flow that's the function's whole point"
@@ -1127,6 +1128,70 @@ impl Package {
             ubulk_loader,
             uptnl_loader,
         )
+    }
+
+    /// Parse the package at `virtual_path`, which `owner` serves, taking
+    /// its `.uexp` from `owner` when it holds one and otherwise from `set`
+    /// through [`MountedSet::read`]. Its `.ubulk` and `.uptnl` come from
+    /// `owner`.
+    ///
+    /// `virtual_path` is the set's path, the one [`MountedSet::resolve`]
+    /// takes, not [`Resolved::meta`](crate::container::Resolved::meta)'s
+    /// member path; fault `asset_path`s name it. The `.uasset` comes from
+    /// `owner` alone. The set is asked for a `.uexp` only after `owner`
+    /// reports `EntryNotFound` for it and the parse needs one, so a
+    /// package whose exports fit its `.uasset` never reads another
+    /// archive's. Any other owner error is final: a `.uexp` error ends the
+    /// read, and a `.ubulk` or `.uptnl` error is reported by the bulk
+    /// resolve that needs it, as in [`Self::read_from_reader_with`]. Paths
+    /// compare exactly and case-sensitively.
+    ///
+    /// # Errors
+    /// - [`PaksmithError::EntryNotFound`] naming `virtual_path` when it is
+    ///   not under `owner`'s virtual root.
+    /// - `owner`'s `.uasset` read error, or its `.uexp` read error other
+    ///   than `EntryNotFound`.
+    /// - [`AssetParseFault::MissingCompanionFile`] of kind `Uexp` when no
+    ///   mount lists a `.uexp` the parse needs.
+    /// - [`MountedSet::read`]'s errors.
+    /// - Otherwise as [`Self::read_from_reader_with`].
+    pub fn read_from_mounted_with(
+        set: &Arc<MountedSet>,
+        owner: &Mount,
+        virtual_path: &str,
+        opts: &ReadOptions<'_>,
+    ) -> crate::Result<Self> {
+        let uasset = owner.read_entry(virtual_path)?;
+        let uexp_path = derive_companion_path(virtual_path, ".uexp");
+        let uexp = missing_as_none(owner.read_entry(&uexp_path))?;
+        let home = owner.clone();
+        let fetch = move |path: &str| missing_as_none(home.read_entry(path));
+        let (ubulk, uptnl) = bulk_loaders(fetch, virtual_path);
+        let parse = |uexp: Option<&[u8]>| {
+            let (ubulk, uptnl) = (ubulk.clone(), uptnl.clone());
+            Self::read_from_inner(&uasset, uexp, opts, virtual_path, ubulk, uptnl)
+        };
+        let missing = match parse(uexp.as_deref()) {
+            Err(
+                e @ PaksmithError::AssetParse {
+                    fault:
+                        AssetParseFault::MissingCompanionFile {
+                            kind: CompanionFileKind::Uexp,
+                        },
+                    ..
+                },
+            ) => e,
+            read => return read,
+        };
+        let Some(served) = set.read(&uexp_path)? else {
+            return Err(missing);
+        };
+        tracing::warn!(
+            asset = &*clamp_path(virtual_path),
+            archive = clamp_fs_path(served.mount().source()),
+            "taking the '.uexp' companion from another archive"
+        );
+        parse(Some(served.bytes()))
     }
 
     /// Phase 3b: typed-reader hook used by 3e/3g/3h to register the
@@ -1715,6 +1780,7 @@ mod tests {
         write_object_end, write_suffixed_int_property,
     };
     use crate::container::ContainerReader as _;
+    use crate::container::test_support::{BytesReader, files, game_mount};
     use crate::error::{AssetAllocationContext, CompanionFileKind};
     use crate::testing::uasset::{
         MinimalPackage, MinimalPackageSpec, build_minimal, build_minimal_ue4_27,
@@ -2519,6 +2585,163 @@ mod tests {
             CompanionFileKind::Ubulk,
         );
         assert_eq!(io_message(load()), "bad");
+    }
+
+    const VP: &str = "Game/m.uasset";
+
+    /// `Package::read_from_mounted_with` of [`VP`] over `mounts`, owned
+    /// by `mounts[owner]`.
+    fn read_mounted(mounts: Vec<Mount>, owner: usize) -> crate::Result<Package> {
+        let set = Arc::new(MountedSet::new(mounts));
+        Package::read_from_mounted_with(&set, &set.mounts()[owner], VP, &ReadOptions::new())
+    }
+
+    #[tracing_test::traced_test]
+    #[test]
+    fn a_split_asset_takes_its_missing_uexp_from_the_set() {
+        use crate::untrusted::test_support::lines_carrying;
+        let (uasset, uexp) = build_minimal_ue4_27_split();
+        let pair = [("m.uasset", &uasset[..]), ("m.uexp", &uexp[..])];
+        let (base, base_reader) = game_mount("base.pak", files(&pair));
+        let (patch, _) = game_mount("patch.pak", files(&pair[..1]));
+        let pkg = read_mounted(vec![base, patch], 1).unwrap();
+        assert_eq!(pkg.payloads.len(), 1);
+        assert_eq!(base_reader.read_paths(), ["m.uexp"]);
+        logs_assert(lines_carrying("from another archive", "Game/m.uasset"));
+        logs_assert(lines_carrying("from another archive", "base.pak"));
+    }
+
+    #[test]
+    fn the_owners_uexp_beats_a_later_mounts() {
+        let (uasset, uexp) = build_minimal_ue4_27_split();
+        let pair = [("m.uasset", &uasset[..]), ("m.uexp", &uexp[..])];
+        let (base, _) = game_mount("base.pak", files(&pair));
+        let (top, top_reader) = game_mount("top.pak", files(&[("m.uexp", &uexp[..4])]));
+        assert!(read_mounted(vec![base, top], 0).is_ok());
+        top_reader.assert_untouched();
+    }
+
+    /// A mount listing the package and every companion.
+    fn foreign() -> (Mount, Arc<BytesReader>) {
+        let listed = ["m.uasset", "m.uexp", "m.ubulk", "m.uptnl"].map(|p| (p, &b"x"[..]));
+        game_mount("foreign.pak", files(&listed))
+    }
+
+    #[test]
+    fn a_monolithic_or_unparsable_asset_never_asks_the_set() {
+        let mono = build_minimal_ue4_27().bytes;
+        for (uasset, parses) in [(&mono[..], true), (&b"not a package"[..], false)] {
+            let (owner, _) = game_mount("own.pak", files(&[("m.uasset", uasset)]));
+            let (top, top_reader) = foreign();
+            let got = read_mounted(vec![owner, top], 0);
+            assert_eq!(got.is_ok(), parses);
+            top_reader.assert_untouched();
+        }
+    }
+
+    #[test]
+    fn a_set_wide_uexp_miss_is_missing_uexp() {
+        let (uasset, _) = build_minimal_ue4_27_split();
+        let (owner, _) = game_mount("own.pak", files(&[("m.uasset", &uasset)]));
+        let (other, _) = game_mount("other.pak", files(&[("n.uexp", b"n")]));
+        match read_mounted(vec![other, owner], 1) {
+            Err(PaksmithError::AssetParse {
+                asset_path,
+                fault: AssetParseFault::MissingCompanionFile { kind },
+            }) => assert_eq!((asset_path.as_str(), kind), (VP, CompanionFileKind::Uexp)),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_owner_uexp_error_does_not_fall_through() {
+        let (uasset, uexp) = build_minimal_ue4_27_split();
+        let pair = [("m.uasset", &uasset[..]), ("m.uexp", &uexp[..])];
+        let reader = BytesReader {
+            read_fails: Some("m.uexp"),
+            ..files(&pair)
+        };
+        let (owner, _) = game_mount("own.pak", reader);
+        let (top, top_reader) = foreign();
+        assert_eq!(io_message(read_mounted(vec![owner, top], 0)), "m.uexp");
+        top_reader.assert_untouched();
+    }
+
+    /// A package of one `StaticMesh` streaming a triangle with `flags`
+    /// from its `.ubulk` or `.uptnl`, and that companion's bytes.
+    fn one_streamed_mesh(flags: u32) -> (Vec<u8>, Vec<u8>) {
+        use crate::asset::exports::mesh::lod::test_support::{
+            cooked_static_mesh_ue4_23, non_inlined_lod_ue4_23, serialize_buffers_blob_ue4_23,
+        };
+        let blob = serialize_buffers_blob_ue4_23([0, 1, 2]);
+        let lod = non_inlined_lod_ue4_23(flags, blob.len(), 0);
+        let body = cooked_static_mesh_ue4_23(&[lod]);
+        (static_mesh_package(vec![body]), blob)
+    }
+
+    fn decoded_a_mesh(pkg: &Package) -> bool {
+        matches!(&pkg.payloads[..], [crate::asset::Asset::StaticMesh(_)])
+    }
+
+    const BULK: [(&str, u32); 2] = {
+        use crate::asset::exports::mesh::lod::test_support::{
+            OPTIONAL_SEPARATE_FILE_NO_FIXUP, SEPARATE_FILE_NO_FIXUP,
+        };
+        [
+            ("m.ubulk", SEPARATE_FILE_NO_FIXUP),
+            ("m.uptnl", OPTIONAL_SEPARATE_FILE_NO_FIXUP),
+        ]
+    };
+
+    #[tracing_test::traced_test]
+    #[test]
+    fn the_owners_bulk_companion_or_its_error_is_used_first() {
+        for (name, flags) in BULK {
+            let (uasset, blob) = one_streamed_mesh(flags);
+            let held = [("m.uasset", &uasset[..]), (name, &blob[..])];
+            for owner_fails in [None, Some(name)] {
+                let reader = BytesReader {
+                    read_fails: owner_fails,
+                    ..files(&held)
+                };
+                let (owner, _) = game_mount("own.pak", reader);
+                let (top, top_reader) = foreign();
+                let pkg = read_mounted(vec![owner, top], 0).unwrap();
+                assert_eq!(decoded_a_mesh(&pkg), owner_fails.is_none());
+                top_reader.assert_untouched();
+            }
+        }
+        assert!(logs_contain("typed reader failed"));
+        assert!(!logs_contain("missing required"));
+    }
+
+    #[test]
+    fn the_uasset_comes_from_the_owner_only() {
+        let mono = build_minimal_ue4_27().bytes;
+        let (base, _) = game_mount("base.pak", files(&[("m.uasset", &mono)]));
+        let (top, top_reader) = foreign();
+        let (empty, _) = game_mount("empty.pak", files(&[]));
+        assert!(read_mounted(vec![base.clone(), top], 0).is_ok());
+        top_reader.assert_untouched();
+        match read_mounted(vec![base, empty], 1) {
+            Err(PaksmithError::EntryNotFound { path }) => assert_eq!(path, "m.uasset"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_path_outside_the_owners_root_is_entry_not_found() {
+        let mono = build_minimal_ue4_27().bytes;
+        let (owner, reader) = game_mount("own.pak", files(&[("m.uasset", &mono)]));
+        let set = Arc::new(MountedSet::new(vec![owner]));
+        let outside = "Other/m.uasset";
+        let got =
+            Package::read_from_mounted_with(&set, &set.mounts()[0], outside, &ReadOptions::new());
+        match got {
+            Err(PaksmithError::EntryNotFound { path }) => assert_eq!(path, outside),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(reader.read_paths(), Vec::<String>::new());
     }
 
     #[test]
