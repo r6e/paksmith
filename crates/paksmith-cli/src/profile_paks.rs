@@ -38,10 +38,10 @@ pub(crate) fn resolve_pak_sources(
 /// Absolute patterns stand alone; relative patterns join against the
 /// `--detect` install dir (`base`) through a traversal guard (`..`,
 /// root, and prefix components are rejected — same policy as
-/// detection's `safe_join`). Matches are deduplicated, sorted, and
-/// filtered to files; zero total matches is an error (fail-closed: a
-/// profile-paks run that silently operated on nothing would read as
-/// success).
+/// detection's `safe_join`). Matches are filtered to files, put in
+/// [`paksmith_core::container::mount_order`] and deduplicated; zero
+/// total matches is an error (fail-closed: a profile-paks run that
+/// silently operated on nothing would read as success).
 fn expand_patterns(
     id: &str,
     patterns: &[String],
@@ -101,7 +101,7 @@ fn expand_patterns(
             }
         }
     }
-    out.sort();
+    paksmith_core::container::mount_order(&mut out);
     out.dedup();
     if out.is_empty() {
         return Err(PaksmithError::InvalidArgument {
@@ -207,38 +207,18 @@ mod tests {
         let pat = dir.path().join("Paks/*.pak").to_string_lossy().into_owned();
         let got = expand_patterns("hero", &[pat], None).unwrap();
         assert_eq!(got.len(), 2);
-        assert!(got[0] < got[1], "sorted output");
     }
 
-    /// `PathBuf` order, whatever order the patterns come in: component-wise
-    /// (`Paks` before `Paks.old`, though `.` sorts before `/` as a byte), with
-    /// no numeric pakchunk order and no `_P` priority.
+    /// Matches come out in `mount_order`: a `_P` patch after a plain archive
+    /// that sorts after it by path.
     #[test]
-    fn expand_patterns_order_is_pathbuf_ord() {
+    fn expand_patterns_follows_mount_order() {
         let dir = tempfile::tempdir().unwrap();
-        let names = [
-            "pakchunk2.pak",
-            "Paks.old/a.pak",
-            "pakchunk0_P.pak",
-            "pakchunk10.pak",
-            "Paks/a.pak",
-        ];
-        for name in names {
-            touch(&dir.path().join(name));
-        }
-        let patterns: Vec<String> = names
-            .iter()
-            .map(|n| dir.path().join(n).to_string_lossy().into_owned())
-            .collect();
-        let got = expand_patterns("hero", &patterns, None).unwrap();
-        let want = [
-            "Paks/a.pak",
-            "Paks.old/a.pak",
-            "pakchunk0_P.pak",
-            "pakchunk10.pak",
-            "pakchunk2.pak",
-        ];
-        assert_eq!(got, want.map(|n| dir.path().join(n)));
+        touch(&dir.path().join("a_P.pak"));
+        touch(&dir.path().join("b.pak"));
+        let pat = dir.path().join("*.pak").to_string_lossy().into_owned();
+        let got = expand_patterns("hero", &[pat], None).unwrap();
+        assert_eq!(got, ["b.pak", "a_P.pak"].map(|n| dir.path().join(n)));
     }
 
     #[test]

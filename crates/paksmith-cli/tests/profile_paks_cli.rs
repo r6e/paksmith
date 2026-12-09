@@ -454,20 +454,60 @@ fn archive_order_compares_path_components() {
     assert_eq!(bytes, b"OLD");
 }
 
-/// Archive order is `PathBuf` order, which within one file name is byte order:
-/// `pakchunk2` sorts after `pakchunk10`, so it wins.
+/// Pakchunk numbers are not compared as numbers: within one patch level,
+/// `pakchunk2` sorts after `pakchunk10` and wins, the order retoc's own
+/// container-order test expects.
 #[test]
-fn pakchunk_order_is_lexical_not_numeric_today() {
+fn pakchunk_order_is_lexical_not_numeric() {
     let paks: [(_, &[u8]); 2] = [("pakchunk2.pak", b"TWO"), ("pakchunk10.pak", b"TEN")];
     assert_eq!(winner(&paks), b"TWO");
 }
 
-/// A `_P` suffix gets no priority: `pakchunk1_P` sorts before `pakchunk2`, so
-/// it loses.
+/// A `_P` patch mounts after a base archive that sorts after it by path, so
+/// it wins and its source is listed last.
 #[test]
-fn patch_suffix_has_no_priority_today() {
-    let paks: [(_, &[u8]); 2] = [("pakchunk1_P.pak", b"PATCH"), ("pakchunk2.pak", b"BASE")];
-    assert_eq!(winner(&paks), b"BASE");
+fn patch_suffix_outranks_a_later_sorted_base() {
+    let (doc, bytes) = extract_overlap(
+        &[
+            ("pakchunk1_P.pak", shared(b"PATCH")),
+            ("pakchunk2.pak", shared(b"BASE")),
+        ],
+        &["*.pak"],
+    );
+    assert_eq!(bytes, b"PATCH");
+    let sources = doc["sources"].as_array().unwrap();
+    assert!(
+        sources[0].as_str().unwrap().ends_with("pakchunk2.pak"),
+        "{doc}"
+    );
+    assert!(
+        sources[1].as_str().unwrap().ends_with("pakchunk1_P.pak"),
+        "{doc}"
+    );
+}
+
+/// `_1_P` outranks `_P` though it sorts first by path.
+#[test]
+fn numbered_patch_outranks_plain_patch_with_platform_suffix() {
+    let paks: [(_, &[u8]); 2] = [
+        ("pakchunk0-WindowsNoEditor_P.pak", b"P"),
+        ("pakchunk0-WindowsNoEditor_1_P.pak", b"ONE"),
+    ];
+    assert_eq!(winner(&paks), b"ONE");
+}
+
+/// A game's `_0_P` patch ranks with a `~mods` `_P` mod, and the mod's path
+/// sorts last, so the mod wins.
+#[test]
+fn mods_patch_ties_game_zero_patch_and_wins_by_path() {
+    let (_, bytes) = extract_overlap(
+        &[
+            ("Paks/pakchunk0-WindowsNoEditor_0_P.pak", shared(b"GAME")),
+            ("Paks/~mods/Mod_P.pak", shared(b"MOD")),
+        ],
+        &["Paks/*.pak", "Paks/~mods/*.pak"],
+    );
+    assert_eq!(bytes, b"MOD");
 }
 
 /// Paths collide on the raw entry name: two archives with different mount
