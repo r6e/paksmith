@@ -73,7 +73,9 @@ The load-bearing library. All format knowledge, parsing logic, and data models l
   references, typed engine structs (`asset/structs/` — `FVector`,
   `FRotator`, `FQuat`, `FColor`, `FTransform`, …), and unversioned /
   `.usmap` schema-driven properties (`unversioned.rs`, `mappings.rs`).
-  `.uexp` companion bodies are stitched in `Package::read_from_pak`.
+  `.uexp` companion bodies are stitched in `Package::read_from_pak`;
+  `Package::read_from_mounted_with` takes a `.uexp` the owning archive
+  of a `MountedSet` lacks from the rest of the set.
   Typed export readers live under `asset/exports/` (texture, mesh,
   audio, data-table), dispatched by class name. Security caps:
   `MAX_TAGS_PER_EXPORT = 65_536`, `MAX_PROPERTY_TAG_SIZE = 16 MiB`,

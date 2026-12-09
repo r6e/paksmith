@@ -14,9 +14,11 @@ A UE package on disk is one or more files:
 
 The siblings share a path prefix and differ only in extension.
 Resolution comes down to: take the `.uasset` path, swap the extension,
-look up the result in the same container the `.uasset` came from.
+look up the result in the container the `.uasset` came from and, across
+mounted archives, in the archive that serves the path when that
+container lacks it (see §*Across mounted archives*).
 
-Paksmith implements three resolution flows:
+Paksmith implements four resolution flows:
 
 1. **In-memory** — caller provides bytes for both `.uasset` and (optional) `.uexp`.
    No file I/O, no path resolution; the caller has already decided which
@@ -27,22 +29,28 @@ Paksmith implements three resolution flows:
 3. **Loose filesystem** *(planned)* — caller provides a `.uasset` path on
    disk; paksmith reads the file and probes for sibling files with the
    same prefix and the `.uexp` / `.ubulk` extensions.
+4. **Mounted set** — caller provides a `MountedSet`, the `Mount` that
+   serves the package and the package's virtual path; paksmith takes the
+   `.uasset` from that mount and a `.uexp` it lacks from the archive the
+   set resolves it to (see §*Across mounted archives*).
 
 The split-vs-monolithic dispatch and the per-flow lookup are unified by
 the same four-state table at the core of `Package::read_from`.
 
 **Document status: complete.** Wire format documented in full for
-the three companion-file resolution flows (in-memory, pak archive,
-loose filesystem), the split-vs-monolithic discriminator (`needs_uexp`
+the four companion-file resolution flows (in-memory, pak archive,
+loose filesystem, mounted set), the split-vs-monolithic discriminator (`needs_uexp`
 predicate on per-export `serial_offset + serial_size` extending past
 `uasset.len()`), the four-state `(needs_uexp, uexp_provided)` lookup
 table, the `derive_companion_path` path-derivation rules (case-insensitive
 `.uasset` suffix strip with stem-casing preservation), the pak-archive
-resolution flow with `.ubulk` probe-only behavior, and the
+resolution flow with `.ubulk` probe-only behavior, the mounted-set
+flow, and the
 loose-filesystem + IoStore flows declared planned (see §*Variants*).
 
 **Paksmith parser status: `complete`.** Phase 2e (Tasks 3, 4)
-deliverable for the in-memory + pak-archive flows; ships as part of
+deliverable for the in-memory + pak-archive flows, with the
+mounted-set flow added for #1084; ships as part of
 `paksmith-core/src/asset/package.rs`. The loose-filesystem flow is
 planned but not yet implemented; the IoStore flow is Phase 8 (per
 [`../container/iostore-utoc.md`](../container/iostore-utoc.md)).
@@ -138,6 +146,41 @@ old `tracing::warn!("'.ubulk' companion found but bulk data
 stitching is not yet supported")` is gone, and `paksmith inspect`
 reads no companion bytes for an asset without streamed mesh LODs.
 
+### Across mounted archives
+
+A patch archive can ship a package's `.uasset` without the companions
+the base archive holds. CUE4Parse's `FindPayloads` takes a pak
+package's `.uexp` and `.ubulk` from the archive that holds the
+`.uasset`, then looks up each of the `.uexp`, `.ubulk` and `.uptnl`
+still missing across every mounted archive, highest read order
+first[^3]. retoc's `read_opt` reads a path as absent only when the
+archive has no such entry, and passes every other read error on[^4].
+
+`Package::read_from_mounted_with` takes the `.uasset` from the owning
+mount alone, and the `.uexp` from that mount when it holds one. Only
+`EntryNotFound` from the owner, the miss-only shape of retoc's
+`read_opt`, lets the set be asked, and only once the parse needs a
+`.uexp`. The set serves it from the mount `MountedSet::read` resolves
+its path to, and a warning names that archive. An unreadable `.uexp`,
+in the owner or the serving mount, fails the package, and a `.uexp`
+missing across the set is `MissingCompanionFile`. The `.ubulk` and
+`.uptnl` come from the owning mount only. Paksmith differs from
+CUE4Parse here:
+
+- **The set is asked for a `.uexp` only after the parse needs one.**
+  A package whose exports fit its `.uasset` never reads another
+  archive's `.uexp`, where CUE4Parse looks it up regardless (see
+  *Known divergences*).
+- **Ties are deterministic.** CUE4Parse enumerates archives of equal
+  read order from a `ConcurrentBag`[^3]; paksmith's later mount wins,
+  as in [`../container/pak.md`](../container/pak.md)'s *Read order
+  across archives*.
+
+A patch `.uasset` paired with a base `.uexp` is checked only for the
+`.uexp` being too short for the export table: a stale `.uexp` of
+sufficient length misparses silently, and the warning is the only
+signal.
+
 ## Variants
 
 ### Loose filesystem flow (planned)
@@ -198,16 +241,21 @@ index a virtual path and, by default, finds a package's `.ubulk` and
   on `MissingCompanionFile`-equivalent situations by erroring during
   buffer access rather than at a structured detection point).
 - **Known divergences:**
-  - **Monolithic-with-extra-uexp behavior.** Paksmith warns and
-    discards the extra buffer. CUE4Parse and unreal_asset don't
-    expose an analog of this call shape (their APIs take a path,
-    not buffers), so the divergence is API-shape-only.
+  - **Monolithic-with-extra-uexp behavior.** CUE4Parse attaches any
+    `.uexp` it finds, in the package's own archive or across the
+    mounted set[^3], and then reads the exports from that `.uexp`
+    whenever one is attached[^5]. Paksmith warns and discards a `.uexp`
+    the exports do not need, and across a mounted set never looks for
+    one (see §*Across mounted archives*).
+  - **Across mounted archives.** See §*Across mounted archives* for
+    where paksmith's set lookup differs from CUE4Parse's.
 
 ## Paksmith implementation
 
 **Parser module:** `crates/paksmith-core/src/asset/package.rs`.
 
-**Status:** `complete` for the in-scope flows (in-memory + pak-archive).
+**Status:** `complete` for the in-scope flows (in-memory, pak-archive
+and mounted set).
 The loose-filesystem and IoStore flows are explicitly out-of-scope
 for this doc family — loose-filesystem is planned but unscheduled;
 IoStore lives under Phase 8. The `complete` status reflects
@@ -224,8 +272,12 @@ inventory and the doc-level status block.
   pak-archive flow. Wraps `PakReader` in `Arc` and threads
   `Arc<PakReader>`-backed loader closures into the bulk-data
   resolver via the `companion_loader` helper.
+- `Package::read_from_mounted_with(set: &Arc<MountedSet>, owner: &Mount, virtual_path: &str, opts: &ReadOptions) -> Result<Self>` —
+  mounted-set flow: the owning mount's `.uasset`, with its `.uexp`
+  from that mount or, when it lacks one, from the set, and its bulk
+  companions from that mount (§*Across mounted archives*).
 - `fn derive_companion_path(base: &str, new_ext: &str) -> String` —
-  pub(super); helper used by both flows.
+  pub(super); helper used by every flow.
 
 **Error variants:**
 - `AssetParseFault::MissingCompanionFile { kind: CompanionFileKind }` —
@@ -249,3 +301,6 @@ inventory and the doc-level status block.
 
 [^1]: `FabianFG/CUE4Parse/CUE4Parse/UE4/Assets/Package.cs@ecc4878950336126f125af0747190edf474b2a21` — primary oracle. CUE4Parse's package loader follows the same `(swap-extension, look-up-in-container)` convention paksmith implements.
 [^2]: `FabianFG/CUE4Parse/CUE4Parse/UE4/IO/IoStoreReader.cs@ecc4878950336126f125af0747190edf474b2a21` L474 creates each directory-index file entry under the path that L450-L472 build from the mount point and string-table names. `CUE4Parse/FileProvider/Vfs/FileProviderDictionary.cs` at the same revision: `FindPayloads` (L33) matches `.ubulk` and `.uptnl` payloads by chunk ID only when its `cookedIndexLookup` parameter, `false` by default, is set (L43-L58), and looks them up as `path + ".ubulk"` and `path + ".uptnl"` (L66, L71-L74), where `path` is the package path without its extension (L42).
+[^3]: `FabianFG/CUE4Parse/CUE4Parse/FileProvider/Vfs/FileProviderDictionary.cs@1f1b7ae6dc1f6e9675bccaaad05f3df12293c3a6` — `FindPayloads` (L76) looks up `path + ".uexp"` and `path + ".ubulk"` in the archive that holds a pak package (L108-L116), then each of `.uexp`, `.ubulk` and `.uptnl` still missing through `TryGetValue` (L118-L122), which walks the file sets by descending read order (L189-L199) out of a `ConcurrentBag` (L13).
+[^4]: `trumank/retoc/retoc/src/lib.rs@885a8dae740cb1ce1e41ff2e74f67f9f0c118237` L145-L152 — `PakFileReader::read_opt` maps `repak::Error::MissingEntry` to `Ok(None)` and returns every other error.
+[^5]: `FabianFG/CUE4Parse/CUE4Parse/UE4/Assets/Package.cs@1f1b7ae6dc1f6e9675bccaaad05f3df12293c3a6` L180-L188 — the export archive is built from the `.uexp` whenever one is passed, and from the `.uasset` only when none is.
