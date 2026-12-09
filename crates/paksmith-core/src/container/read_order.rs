@@ -21,6 +21,9 @@ const MAX_PATCH_NUMBER: u32 = i32::MAX.unsigned_abs();
 ///
 /// The order agrees with `Path` equality, so a following `dedup` removes
 /// every duplicate. Never panics or allocates.
+///
+/// `docs/formats/container/pak.md`, "Read order across archives",
+/// compares this rule with CUE4Parse's, retoc's and FModel's.
 pub fn mount_order(paths: &mut [PathBuf]) {
     paths.sort_unstable_by(|a, b| sort_key(a).cmp(&sort_key(b)));
 }
