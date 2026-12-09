@@ -116,6 +116,21 @@ impl Mount {
         path.strip_prefix(&*self.root)
     }
 
+    /// The bytes at `virtual_path`, read by this mount's reader at
+    /// [`Self::member_path`].
+    ///
+    /// # Errors
+    ///
+    /// [`PaksmithError::EntryNotFound`] naming `virtual_path` when it is
+    /// not under [`Self::virtual_root`]; otherwise the reader's error.
+    pub fn read_entry(&self, virtual_path: &str) -> crate::Result<Vec<u8>> {
+        let Some(member) = self.member_path(virtual_path) else {
+            let path = virtual_path.to_owned();
+            return Err(PaksmithError::EntryNotFound { path });
+        };
+        self.reader.read_entry(member)
+    }
+
     /// The file this mount was opened from.
     #[must_use]
     pub fn source(&self) -> &Path {
@@ -155,8 +170,7 @@ impl<'a> Resolved<'a> {
     }
 
     /// The entry, as the serving mount's reader lists it. Its path is the
-    /// member path: hand it, not the set's path, to that reader and to a
-    /// companion lookup.
+    /// member path: hand it, not the set's path, to that mount's reader.
     #[must_use]
     pub fn meta(&self) -> &EntryMetadata {
         &self.meta
@@ -167,6 +181,34 @@ impl<'a> Resolved<'a> {
     #[must_use]
     pub fn integrity(&self) -> EntryIntegrity {
         self.mount.reader.entry_integrity(&self.meta)
+    }
+}
+
+/// A path's bytes and the mount that served them, from
+/// [`MountedSet::read`].
+#[derive(Debug)]
+pub struct Served<'a> {
+    mount: &'a Mount,
+    bytes: Vec<u8>,
+}
+
+impl<'a> Served<'a> {
+    /// The mount whose reader returned the bytes.
+    #[must_use]
+    pub fn mount(&self) -> &'a Mount {
+        self.mount
+    }
+
+    /// The bytes.
+    #[must_use]
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// The bytes, consuming the read.
+    #[must_use]
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.bytes
     }
 }
 
@@ -273,30 +315,139 @@ impl MountedSet {
         }
         Ok(None)
     }
+
+    /// The bytes of `path` from the mount [`Self::resolve`] picks, or
+    /// `Ok(None)` when no mount lists it. `path` is a virtual path; the
+    /// winner's reader is handed its member path and charges its own read
+    /// budget, if it has one.
+    ///
+    /// # Errors
+    ///
+    /// - [`Self::resolve`]'s lookup error.
+    /// - The winner's read error, unchanged,
+    ///   [`PaksmithError::EntryNotFound`] included: a mount that lists
+    ///   `path` but cannot find it fails the read rather than reading as
+    ///   absent.
+    pub fn read(&self, path: &str) -> crate::Result<Option<Served<'_>>> {
+        let Some(resolved) = self.resolve(path)? else {
+            return Ok(None);
+        };
+        let mount = resolved.mount;
+        let bytes = mount.reader.read_entry(resolved.meta.path())?;
+        Ok(Some(Served { mount, bytes }))
+    }
+}
+
+/// Test doubles for code that reads through a [`MountedSet`].
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use super::super::{ContainerFormat, ContainerReader, EntryFlags, EntryMetadata};
+    use super::Mount;
+    use crate::PaksmithError;
+
+    /// A reader serving `files` under `mount`. A read of `read_fails` errors
+    /// with `Io`; `lost` is listed but reads as `EntryNotFound`. Counts
+    /// its lookups and records the paths it is asked to read.
+    #[derive(Default)]
+    pub(crate) struct BytesReader {
+        pub(crate) mount: &'static str,
+        pub(crate) files: Vec<(&'static str, Vec<u8>)>,
+        pub(crate) read_fails: Option<&'static str>,
+        pub(crate) lost: Option<&'static str>,
+        pub(crate) lookups: AtomicUsize,
+        pub(crate) reads: Mutex<Vec<String>>,
+    }
+
+    /// The error a reader returns for a `path` it does not hold.
+    pub(crate) fn not_found(path: &str) -> PaksmithError {
+        let path = path.to_owned();
+        PaksmithError::EntryNotFound { path }
+    }
+
+    impl BytesReader {
+        /// The paths read so far, in order.
+        pub(crate) fn read_paths(&self) -> Vec<String> {
+            self.reads.lock().unwrap().clone()
+        }
+
+        /// The lookups made so far.
+        pub(crate) fn lookup_count(&self) -> usize {
+            self.lookups.load(Ordering::SeqCst)
+        }
+    }
+
+    /// A mount at `../../../Game/` named `source` over `reader`, and a
+    /// handle to the reader.
+    pub(crate) fn game_mount(source: &str, reader: BytesReader) -> (Mount, Arc<BytesReader>) {
+        let mount = "../../../Game/";
+        let reader = Arc::new(BytesReader { mount, ..reader });
+        let erased = Arc::clone(&reader) as _;
+        (Mount::at_mount_point(source, erased).unwrap(), reader)
+    }
+
+    /// A [`BytesReader`] serving `files`.
+    pub(crate) fn files(files: &[(&'static str, &[u8])]) -> BytesReader {
+        let files = files.iter().map(|(p, b)| (*p, b.to_vec())).collect();
+        BytesReader {
+            files,
+            ..BytesReader::default()
+        }
+    }
+
+    impl ContainerReader for BytesReader {
+        fn entries(&self) -> Box<dyn Iterator<Item = EntryMetadata> + Send + '_> {
+            let sized = self.files.iter().map(|(p, b)| (*p, b.len() as u64));
+            let listed = sized.chain(self.lost.map(|p| (p, 0)));
+            Box::new(listed.map(|(p, n)| EntryMetadata::new(p.to_owned(), n, n, EntryFlags::NONE)))
+        }
+        fn entry_metadata(&self, path: &str) -> crate::Result<Option<EntryMetadata>> {
+            let _ = self.lookups.fetch_add(1, Ordering::SeqCst);
+            Ok(self.entries().find(|m| m.path() == path))
+        }
+        fn read_entry_to(&self, path: &str, out: &mut dyn Write) -> crate::Result<u64> {
+            let bytes = self.read_entry(path)?;
+            out.write_all(&bytes)?;
+            Ok(bytes.len() as u64)
+        }
+        fn read_entry(&self, path: &str) -> crate::Result<Vec<u8>> {
+            self.reads.lock().unwrap().push(path.to_owned());
+            if self.read_fails == Some(path) {
+                return Err(std::io::Error::other(path.to_owned()).into());
+            }
+            let found = self.files.iter().find(|(p, _)| *p == path);
+            found.map(|(_, b)| b.clone()).ok_or_else(|| not_found(path))
+        }
+        fn format(&self) -> ContainerFormat {
+            ContainerFormat::Pak
+        }
+        fn mount_point(&self) -> &str {
+            self.mount
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::io::Write;
 
+    use super::test_support::{BytesReader, files, game_mount, not_found};
     use super::*;
     use crate::container::{ContainerFormat, EntryFlags};
     use crate::digest::Sha1Digest;
 
     /// A reader listing `paths` under `mount`, each with a zeroed SHA-1,
     /// in an archive claiming integrity when `claims`. A lookup fails with
-    /// `fails`'s message when set; it reads nothing.
+    /// `lookup_fails`'s message when set; it reads nothing.
     #[derive(Default)]
     struct PathsReader {
         mount: &'static str,
         paths: Vec<&'static str>,
         claims: bool,
-        fails: Option<&'static str>,
-    }
-
-    fn not_found(path: &str) -> PaksmithError {
-        let path = path.to_owned();
-        PaksmithError::EntryNotFound { path }
+        lookup_fails: Option<&'static str>,
     }
 
     impl ContainerReader for PathsReader {
@@ -308,7 +459,7 @@ mod tests {
             Box::new(self.paths.iter().map(entry))
         }
         fn entry_metadata(&self, path: &str) -> crate::Result<Option<EntryMetadata>> {
-            match self.fails {
+            match self.lookup_fails {
                 Some(msg) => Err(std::io::Error::other(msg).into()),
                 None => Ok(self.entries().filter(|m| m.path() == path).last()),
             }
@@ -340,12 +491,16 @@ mod tests {
         Mount::new(source, Arc::new(reader))
     }
 
-    fn odd_mount(paths: &[&'static str], claims: bool, fails: Option<&'static str>) -> Mount {
+    fn odd_mount(
+        paths: &[&'static str],
+        claims: bool,
+        lookup_fails: Option<&'static str>,
+    ) -> Mount {
         let paths = paths.to_vec();
         let reader = PathsReader {
             paths,
             claims,
-            fails,
+            lookup_fails,
             ..PathsReader::default()
         };
         Mount::new("odd.pak", Arc::new(reader))
@@ -455,7 +610,7 @@ mod tests {
     fn resolve_skips_mounts_outside_the_root() {
         let failing = PathsReader {
             mount: "../../../Other/",
-            fails: Some("top"),
+            lookup_fails: Some("top"),
             ..PathsReader::default()
         };
         let top = Mount::at_mount_point("o.pak", Arc::new(failing)).unwrap();
@@ -552,6 +707,86 @@ mod tests {
             let got = set.resolve(path).unwrap().unwrap();
             assert_eq!(got.mount().source(), top.source());
             assert_eq!(got.meta().path(), path);
+        }
+    }
+
+    #[test]
+    fn read_takes_the_last_mount_listing_the_path() {
+        let (low, low_reader) = game_mount("low.pak", files(&[("p", b"low")]));
+        let (mid, _) = game_mount("mid.pak", files(&[("p", b"mid")]));
+        let (top, _) = game_mount("top.pak", files(&[("q", b"top")]));
+        let set = MountedSet::new(vec![low, mid, top]);
+        let got = set.read("Game/p").unwrap().unwrap();
+        assert_eq!(got.mount().source(), Path::new("mid.pak"));
+        assert_eq!(got.bytes(), b"mid");
+        assert_eq!(low_reader.read_paths(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn read_of_an_unlisted_path_is_none() {
+        let (mount, reader) = game_mount("m.pak", files(&[("p", b"p")]));
+        let set = MountedSet::new(vec![mount]);
+        for path in ["Game/q", "p", "Game/P"] {
+            assert!(set.read(path).unwrap().is_none(), "{path}");
+        }
+        assert_eq!(reader.read_paths(), Vec::<String>::new());
+        assert_eq!(reader.lookup_count(), 2);
+    }
+
+    #[test]
+    fn reads_hand_the_reader_its_member_path() {
+        let (mount, reader) = game_mount("m.pak", files(&[("a/p", b"bytes")]));
+        let set = MountedSet::new(vec![mount]);
+        let got = set.read("Game/a/p").unwrap().unwrap();
+        assert_eq!(reader.read_paths(), ["a/p"]);
+        assert_eq!(got.mount().source(), Path::new("m.pak"));
+        assert_eq!(got.bytes(), b"bytes");
+        assert_eq!(got.into_bytes(), b"bytes");
+        let mount = &set.mounts()[0];
+        assert_eq!(mount.read_entry("Game/a/p").unwrap(), b"bytes");
+        match mount.read_entry("a/p") {
+            Err(PaksmithError::EntryNotFound { path }) => assert_eq!(path, "a/p"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(reader.read_paths(), ["a/p", "a/p"]);
+    }
+
+    #[test]
+    fn read_propagates_the_winners_read_error() {
+        let (low, low_reader) = game_mount("low.pak", files(&[("p", b"low")]));
+        let top = BytesReader {
+            read_fails: Some("p"),
+            ..files(&[("p", b"top")])
+        };
+        let set = MountedSet::new(vec![low, game_mount("top.pak", top).0]);
+        match set.read("Game/p") {
+            Err(PaksmithError::Io(e)) => assert_eq!(e.to_string(), "p"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(low_reader.read_paths(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_listed_path_its_reader_cannot_find_fails_closed() {
+        let (low, low_reader) = game_mount("low.pak", files(&[("p", b"low")]));
+        let top = BytesReader {
+            lost: Some("p"),
+            ..BytesReader::default()
+        };
+        let set = MountedSet::new(vec![low, game_mount("top.pak", top).0]);
+        match set.read("Game/p") {
+            Err(PaksmithError::EntryNotFound { path }) => assert_eq!(path, "p"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(low_reader.read_paths(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn read_propagates_a_lookup_error() {
+        let set = MountedSet::new(vec![odd_mount(&["p"], false, Some("lookup"))]);
+        match set.read("p") {
+            Err(PaksmithError::Io(e)) => assert_eq!(e.to_string(), "lookup"),
+            other => panic!("{other:?}"),
         }
     }
 

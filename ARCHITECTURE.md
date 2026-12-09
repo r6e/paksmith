@@ -53,8 +53,9 @@ The load-bearing library. All format knowledge, parsing logic, and data models l
     `fstring.rs` (UE FString reader with bounded-length rejection).
   - `container/mounted.rs` — `MountedSet`: opened archives in caller
     priority order. `winning_paths` picks the archive that serves each
-    path, and `resolve` looks one path up with its serving archive: the
-    later archive wins, and matching is exact and case-sensitive. Paths
+    path, `resolve` looks one path up with its serving archive, and
+    `read` reads it from that archive: the later archive wins, and
+    matching is exact and case-sensitive. Paths
     compare as each mount's virtual root followed by the raw entry path;
     `Mount::new` gives an empty root, and `Mount::at_mount_point` opts in
     to the root the archive's mount point names.

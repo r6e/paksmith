@@ -14,7 +14,7 @@ mod read_order;
 
 #[cfg(feature = "__test_utils")]
 pub use mounted::max_mount_point_bytes;
-pub use mounted::{Mount, MountedSet, Resolved};
+pub use mounted::{Mount, MountedSet, Resolved, Served};
 pub use pak::{RegionVerifyState, VerifyStats};
 pub use read_order::mount_order;
 
