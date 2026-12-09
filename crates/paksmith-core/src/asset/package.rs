@@ -462,6 +462,23 @@ pub(crate) fn missing_companion_loader(
     companion_loader(|_: &str| Ok(None), String::new(), asset_path, kind)
 }
 
+/// `path`'s bytes from `owner` when it holds them, else from the mount
+/// `set` resolves `path` to. `path` is a virtual path.
+fn mounted_fetch(set: &MountedSet, owner: &Mount, path: &str) -> crate::Result<Option<Vec<u8>>> {
+    if let Some(bytes) = missing_as_none(owner.read_entry(path))? {
+        return Ok(Some(bytes));
+    }
+    let Some(served) = set.read(path)? else {
+        return Ok(None);
+    };
+    tracing::debug!(
+        companion = &*clamp_path(path),
+        archive = clamp_fs_path(served.mount().source()),
+        "companion served by another archive"
+    );
+    Ok(Some(served.into_bytes()))
+}
+
 /// The `.ubulk` and `.uptnl` [`companion_loader`]s of the package at
 /// `asset_path`, both over `fetch`.
 fn bulk_loaders<F>(
@@ -1131,9 +1148,8 @@ impl Package {
     }
 
     /// Parse the package at `virtual_path`, which `owner` serves, taking
-    /// its `.uexp` from `owner` when it holds one and otherwise from `set`
-    /// through [`MountedSet::read`]. Its `.ubulk` and `.uptnl` come from
-    /// `owner`.
+    /// each `.uexp`, `.ubulk` and `.uptnl` from `owner` when it holds one
+    /// and otherwise from `set` through [`MountedSet::read`].
     ///
     /// `virtual_path` is the set's path, the one [`MountedSet::resolve`]
     /// takes, not [`Resolved::meta`](crate::container::Resolved::meta)'s
@@ -1141,10 +1157,12 @@ impl Package {
     /// `owner` alone. The set is asked for a `.uexp` only after `owner`
     /// reports `EntryNotFound` for it and the parse needs one, so a
     /// package whose exports fit its `.uasset` never reads another
-    /// archive's. Any other owner error is final: a `.uexp` error ends the
-    /// read, and a `.ubulk` or `.uptnl` error is reported by the bulk
-    /// resolve that needs it, as in [`Self::read_from_reader_with`]. Paths
-    /// compare exactly and case-sensitively.
+    /// archive's. A bulk companion is asked of the set only after `owner`
+    /// reports `EntryNotFound` for it. Any other owner error is final: a
+    /// `.uexp` error ends the read, and a `.ubulk` or `.uptnl` error is
+    /// reported by the bulk resolve that needs it, as in
+    /// [`Self::read_from_reader_with`]. Paths compare exactly and
+    /// case-sensitively.
     ///
     /// # Errors
     /// - [`PaksmithError::EntryNotFound`] naming `virtual_path` when it is
@@ -1164,8 +1182,10 @@ impl Package {
         let uasset = owner.read_entry(virtual_path)?;
         let uexp_path = derive_companion_path(virtual_path, ".uexp");
         let uexp = missing_as_none(owner.read_entry(&uexp_path))?;
-        let home = owner.clone();
-        let fetch = move |path: &str| missing_as_none(home.read_entry(path));
+        let fetch = {
+            let (set, owner) = (Arc::clone(set), owner.clone());
+            move |path: &str| mounted_fetch(&set, &owner, path)
+        };
         let (ubulk, uptnl) = bulk_loaders(fetch, virtual_path);
         let parse = |uexp: Option<&[u8]>| {
             let (ubulk, uptnl) = (ubulk.clone(), uptnl.clone());
@@ -2692,6 +2712,40 @@ mod tests {
             ("m.uptnl", OPTIONAL_SEPARATE_FILE_NO_FIXUP),
         ]
     };
+
+    #[tracing_test::traced_test]
+    #[test]
+    fn an_owner_bulk_miss_reads_the_set() {
+        use crate::untrusted::test_support::lines_carrying;
+        for (name, flags) in BULK {
+            let (uasset, blob) = one_streamed_mesh(flags);
+            let (owner, _) = game_mount("own.pak", files(&[("m.uasset", &uasset)]));
+            let (base, _) = game_mount("base.pak", files(&[(name, &blob)]));
+            assert!(decoded_a_mesh(
+                &read_mounted(vec![base, owner.clone()], 1).unwrap()
+            ));
+            assert!(!decoded_a_mesh(&read_mounted(vec![owner], 0).unwrap()));
+        }
+        logs_assert(lines_carrying("companion served by", "base.pak"));
+    }
+
+    #[tracing_test::traced_test]
+    #[test]
+    fn a_set_bulk_read_error_degrades_the_export() {
+        for (name, flags) in BULK {
+            let (uasset, blob) = one_streamed_mesh(flags);
+            let (owner, _) = game_mount("own.pak", files(&[("m.uasset", &uasset)]));
+            let reader = BytesReader {
+                read_fails: Some(name),
+                ..files(&[(name, &blob)])
+            };
+            let (base, _) = game_mount("base.pak", reader);
+            let pkg = read_mounted(vec![base, owner], 1).unwrap();
+            assert!(!decoded_a_mesh(&pkg));
+        }
+        assert!(logs_contain("typed reader failed"));
+        assert!(!logs_contain("missing required"));
+    }
 
     #[tracing_test::traced_test]
     #[test]
