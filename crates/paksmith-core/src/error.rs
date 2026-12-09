@@ -193,7 +193,7 @@ pub enum PaksmithError {
     /// ([`PakReader::with_read_budget`](crate::container::pak::PakReader::with_read_budget))
     /// refuses a read or can't reserve its read counts, or
     /// [`MountedSet::winning_paths`](crate::container::MountedSet::winning_paths)
-    /// can't reserve its winner lists or served-path set. The structured
+    /// can't reserve its winner lists, virtual paths or served-path set. The structured
     /// `fault` carries category-specific detail so consumers can match
     /// exhaustively rather than substring-scanning a `String` reason; the
     /// [`Display`] impl on [`IndexParseFault`] reproduces the same
@@ -1741,6 +1741,9 @@ pub enum AllocationContext {
     /// `MountedSet::winning_paths`' per-mount path lists and its set of
     /// paths a later mount already serves.
     MountedSetWinners,
+    /// `MountedSet::winning_paths`' room for a mount's virtual root in
+    /// front of one entry's path.
+    MountedSetPathBytes,
 }
 
 impl AllocationContext {
@@ -1762,7 +1765,8 @@ impl AllocationContext {
             | Self::FStringUtf8Bytes
             | Self::FdiFullPathBytes
             | Self::EncryptedIndexBytes
-            | Self::ByPathKeyBytes => BoundsUnit::Bytes,
+            | Self::ByPathKeyBytes
+            | Self::MountedSetPathBytes => BoundsUnit::Bytes,
             Self::InlineCompressionBlocks
             | Self::EncodedCompressionBlocks
             | Self::FlatIndexEntries
@@ -1809,6 +1813,7 @@ impl fmt::Display for AllocationContext {
             Self::ByPathKeyBytes => "by-path lookup key",
             Self::EntryReadCounts => "read counts for entries",
             Self::MountedSetWinners => "mounted-set winner entries",
+            Self::MountedSetPathBytes => "mounted-set virtual path",
         };
         f.write_str(s)
     }
@@ -5888,9 +5893,9 @@ pub enum MappingsParseFault {
 /// partial function. Those direct-call variants never reach this
 /// helper, and neither do `FdiFullPath` and `ByPathKey` (through
 /// [`try_index_string`]) or `DedupTracker`, `ByPathLookup`,
-/// `FstringUtf16` and `FstringUtf8` (through [`check_index_reserve`]
-/// directly), so the remaining 12 helper-routed variants do pair 1:1
-/// with their contexts — but the structural binding lives in
+/// `MountedSetPathBytes`, `FstringUtf16` and `FstringUtf8` (through
+/// [`check_index_reserve`] directly), so the remaining 12 helper-routed
+/// variants do pair 1:1 with their contexts — but the structural binding lives in
 /// [`crate::seams::PakSeam`]'s per-variant doc-comments rather than
 /// a `const fn` accessor. Future cleanup path: split `PakSeam` into
 /// `PakIndexSeam` + `PakDirectSeam` so the type system rejects
@@ -5915,8 +5920,8 @@ pub(crate) fn try_reserve_index<T>(
 /// `Vec` and [`try_index_string`] for a `String`; the pak index's
 /// FString reads call it with the shared decoder's reservation, and
 /// `PakIndex::from_entries` with its hash tables', and
-/// `MountedSet::winning_paths` with its winner lists' and served-path
-/// set's.
+/// `MountedSet::winning_paths` with its winner lists', virtual paths' and
+/// served-path set's.
 pub(crate) fn check_index_reserve(
     reserve: Result<(), std::collections::TryReserveError>,
     count: usize,
@@ -8498,6 +8503,10 @@ mod tests {
                 AllocationContext::MountedSetWinners,
                 "mounted-set winner entries",
             ),
+            (
+                AllocationContext::MountedSetPathBytes,
+                "mounted-set virtual path",
+            ),
         ];
         for (context, expected) in cases {
             assert_eq!(context.to_string(), *expected);
@@ -8547,6 +8556,7 @@ mod tests {
             (AllocationContext::ByPathKeyBytes, BoundsUnit::Bytes),
             (AllocationContext::EntryReadCounts, BoundsUnit::Items),
             (AllocationContext::MountedSetWinners, BoundsUnit::Items),
+            (AllocationContext::MountedSetPathBytes, BoundsUnit::Bytes),
         ];
         for (context, expected) in cases {
             assert_eq!(
