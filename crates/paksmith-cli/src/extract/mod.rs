@@ -15,7 +15,7 @@ use rayon::prelude::*;
 
 use paksmith_core::asset::Package;
 use paksmith_core::asset::ParseInputs;
-use paksmith_core::container::ContainerReader;
+use paksmith_core::container::{Mount, MountedSet};
 use paksmith_core::export::HandlerRegistry;
 use paksmith_core::{StagedReplace, StagedReplaceError};
 
@@ -336,8 +336,10 @@ fn verify_resolves_inside_root(cfg: &ExtractConfig, path: &Path) -> Result<(), S
 }
 
 pub(crate) struct ExtractJob<'a> {
-    /// Type-erased container handle — any container format.
-    pub(crate) reader: Arc<dyn ContainerReader>,
+    /// The mount whose entries this job extracts.
+    pub(crate) owner: &'a Mount,
+    /// Every mounted archive, asked for a companion `owner` lacks.
+    pub(crate) set: &'a Arc<MountedSet>,
     pub(crate) registry: &'a HandlerRegistry,
     pub(crate) cfg: &'a ExtractConfig,
     /// Effective `.usmap` mappings (explicit `--mappings` or the
@@ -362,7 +364,7 @@ impl ExtractJob<'_> {
 
     fn extract_asset(&self, entry_path: &str) -> EntryOutcome {
         let opts = self.inputs.read_options();
-        let pkg = match Package::read_from_reader_with(&self.reader, entry_path, &opts) {
+        let pkg = match Package::read_from_mounted_with(self.set, self.owner, entry_path, &opts) {
             Ok(p) => p,
             Err(e) => return failed(entry_path, e),
         };
@@ -370,7 +372,7 @@ impl ExtractJob<'_> {
             Some((idx, handler)) => self.convert(entry_path, &pkg, idx, handler),
             // All payloads were Generic (no typed handler). Fall back to a
             // second raw read. 4a accepted trade-off: optimizing this away
-            // requires read_from_reader to also return the raw bytes, which
+            // requires the package read to also return the raw bytes, which
             // is a core API change deferred past 4a.
             None => self.extract_raw(entry_path),
         }
@@ -420,7 +422,7 @@ impl ExtractJob<'_> {
     /// must not fail the batch, and the raw bytes stay available for
     /// offline analysis.
     fn extract_locres(&self, entry_path: &str) -> EntryOutcome {
-        let bytes = match self.reader.read_entry(entry_path) {
+        let bytes = match self.owner.read_entry(entry_path) {
             Ok(b) => b,
             Err(e) => return failed(entry_path, e),
         };
@@ -444,7 +446,7 @@ impl ExtractJob<'_> {
     }
 
     fn extract_raw(&self, entry_path: &str) -> EntryOutcome {
-        let bytes = match self.reader.read_entry(entry_path) {
+        let bytes = match self.owner.read_entry(entry_path) {
             Ok(b) => b,
             Err(e) => return failed(entry_path, e),
         };

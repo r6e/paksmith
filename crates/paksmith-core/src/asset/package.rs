@@ -1085,9 +1085,9 @@ impl Package {
     ///
     /// Identical to [`Self::read_from_pak`] but reuses the caller's
     /// `Arc` instead of opening (and re-parsing the index of) the
-    /// container on every call. Batch callers (the CLI `extract`
-    /// command, the GUI) open once and share the `Arc` across worker
-    /// threads (`ContainerReader` is `Send + Sync` by supertrait).
+    /// container on every call. Batch callers (the GUI) open once and
+    /// share the `Arc` across worker threads (`ContainerReader` is
+    /// `Send + Sync` by supertrait).
     ///
     /// # Errors
     /// Any [`PaksmithError`] from the container layer (find entry,
@@ -1808,7 +1808,8 @@ mod tests {
         build_minimal_ue4_27_with_data_table_rows,
         build_minimal_ue4_27_with_valid_and_corrupt_data_tables, build_minimal_ue5_1010,
         build_minimal_ue5_1010_with_data_resources, build_minimal_ue5_1012, build_minimal_ue5_1013,
-        build_minimal_with_texture2d,
+        build_minimal_with_texture2d, static_mesh_package, streamed_static_mesh,
+        streamed_static_mesh_with,
     };
 
     /// One package draws on one derived-string budget, and a trip in a
@@ -2687,18 +2688,6 @@ mod tests {
         top_reader.assert_untouched();
     }
 
-    /// A package of one `StaticMesh` streaming a triangle with `flags`
-    /// from its `.ubulk` or `.uptnl`, and that companion's bytes.
-    fn one_streamed_mesh(flags: u32) -> (Vec<u8>, Vec<u8>) {
-        use crate::asset::exports::mesh::lod::test_support::{
-            cooked_static_mesh_ue4_23, non_inlined_lod_ue4_23, serialize_buffers_blob_ue4_23,
-        };
-        let blob = serialize_buffers_blob_ue4_23([0, 1, 2]);
-        let lod = non_inlined_lod_ue4_23(flags, blob.len(), 0);
-        let body = cooked_static_mesh_ue4_23(&[lod]);
-        (static_mesh_package(vec![body]), blob)
-    }
-
     fn decoded_a_mesh(pkg: &Package) -> bool {
         matches!(&pkg.payloads[..], [crate::asset::Asset::StaticMesh(_)])
     }
@@ -2718,7 +2707,7 @@ mod tests {
     fn an_owner_bulk_miss_reads_the_set() {
         use crate::untrusted::test_support::lines_carrying;
         for (name, flags) in BULK {
-            let (uasset, blob) = one_streamed_mesh(flags);
+            let (uasset, blob) = streamed_static_mesh_with(flags);
             let (owner, _) = game_mount("own.pak", files(&[("m.uasset", &uasset)]));
             let (base, _) = game_mount("base.pak", files(&[(name, &blob)]));
             assert!(decoded_a_mesh(
@@ -2733,7 +2722,7 @@ mod tests {
     #[test]
     fn a_set_bulk_read_error_degrades_the_export() {
         for (name, flags) in BULK {
-            let (uasset, blob) = one_streamed_mesh(flags);
+            let (uasset, blob) = streamed_static_mesh_with(flags);
             let (owner, _) = game_mount("own.pak", files(&[("m.uasset", &uasset)]));
             let reader = BytesReader {
                 read_fails: Some(name),
@@ -2751,7 +2740,7 @@ mod tests {
     #[test]
     fn the_owners_bulk_companion_or_its_error_is_used_first() {
         for (name, flags) in BULK {
-            let (uasset, blob) = one_streamed_mesh(flags);
+            let (uasset, blob) = streamed_static_mesh_with(flags);
             let held = [("m.uasset", &uasset[..]), (name, &blob[..])];
             for owner_fails in [None, Some(name)] {
                 let reader = BytesReader {
@@ -3167,29 +3156,6 @@ mod tests {
         bytes
     }
 
-    /// A package whose exports are `StaticMesh`es with `bodies` as their
-    /// payloads, at object version 517 (UE 4.23) for the 2-bool LOD layout.
-    fn static_mesh_package(bodies: Vec<Vec<u8>>) -> Vec<u8> {
-        let mut spec = MinimalPackageSpec {
-            file_version_ue4: 517,
-            ..MinimalPackageSpec::default()
-        };
-        spec.imports.imports[0].object_name = u32::try_from(spec.names.names.len()).unwrap();
-        spec.names
-            .names
-            .push(crate::asset::FName::new("StaticMesh"));
-        let template = spec.exports.exports[0];
-        spec.exports.exports = bodies
-            .iter()
-            .map(|body| ObjectExport {
-                serial_size: i64::try_from(body.len()).unwrap(),
-                ..template
-            })
-            .collect();
-        spec.payloads = bodies;
-        build_minimal(spec).bytes
-    }
-
     /// Two `StaticMesh` exports, each streaming one `len`-byte LOD from
     /// its offset in the `.ubulk`.
     fn streamed_meshes(len: usize, offsets: [usize; 2]) -> Vec<u8> {
@@ -3228,6 +3194,15 @@ mod tests {
             missing_companion_loader(CompanionFileKind::Uptnl, "m.uasset".into()),
         )
         .unwrap()
+    }
+
+    /// The shared streamed-mesh fixture decodes with its `.ubulk` and only
+    /// with it.
+    #[test]
+    fn a_streamed_static_mesh_needs_its_ubulk() {
+        let (bytes, ubulk) = streamed_static_mesh();
+        assert!(decoded_a_mesh(&read_with_ubulk(&bytes, ubulk)));
+        assert!(!decoded_a_mesh(&read_with_ubulk(&bytes, Vec::new())));
     }
 
     /// Streamed static-mesh LODs decode through a full package read: the

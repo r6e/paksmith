@@ -86,6 +86,69 @@ fn winner(paks: &[(&str, &[u8])]) -> Vec<u8> {
     extract_overlap(&paks, &["*.pak"]).1
 }
 
+/// A profile-paks extract over a base pak holding `base` and a patch pak
+/// holding `patch`, which must skip one companion and fail none: its
+/// output directory and JSON summary.
+fn extract_base_patch(
+    base: &[(&str, &[u8])],
+    patch: &[(&str, &[u8])],
+) -> (tempfile::TempDir, serde_json::Value) {
+    let outdir = tempdir().unwrap();
+    let paks = [
+        ("b.pak", common::distinct_v5_pak(base)),
+        ("a_P.pak", common::distinct_v5_pak(patch)),
+    ];
+    let args = ["extract".as_ref(), "-o".as_ref(), outdir.path().as_os_str()];
+    let doc = run_profile_json(&paks, &["*.pak"], &args);
+    assert_eq!(doc["counts"]["failed"], 0, "{doc}");
+    assert_eq!(doc["counts"]["skipped_companion"], 1, "{doc}");
+    (outdir, doc)
+}
+
+/// [`extract_base_patch`], which must also copy one entry raw.
+fn extract_patched(base: &[(&str, &[u8])], patch: &[(&str, &[u8])]) {
+    let (_outdir, doc) = extract_base_patch(base, patch);
+    assert_eq!(doc["counts"]["raw_copied"], 1, "{doc}");
+}
+
+#[test]
+fn extract_takes_a_patch_assets_uexp_from_the_base() {
+    let (uasset, uexp) = paksmith_core::testing::uasset::build_minimal_ue4_27_split();
+    let base = [
+        ("Content/A.uasset", &uasset[..]),
+        ("Content/A.uexp", &uexp[..]),
+    ];
+    extract_patched(&base, &base[..1]);
+}
+
+#[test]
+fn extract_keeps_the_base_pair_over_a_patch_only_uexp() {
+    let (uasset, uexp) = paksmith_core::testing::uasset::build_minimal_ue4_27_split();
+    let base = [
+        ("Content/A.uasset", &uasset[..]),
+        ("Content/A.uexp", &uexp[..]),
+    ];
+    extract_patched(&base, &[("Content/A.uexp", &uexp[..4])]);
+}
+
+/// A patch's streamed mesh converts with the `.ubulk` only the base pak
+/// holds; a single-archive read would degrade it to a raw copy.
+#[test]
+fn extract_converts_a_patch_mesh_whose_ubulk_the_base_holds() {
+    let (uasset, ubulk) = paksmith_core::testing::uasset::streamed_static_mesh();
+    let base = [("Content/M.ubulk", &ubulk[..])];
+    let (outdir, doc) = extract_base_patch(&base, &[("Content/M.uasset", &uasset)]);
+    assert_eq!(doc["outputs"].as_array().unwrap().len(), 1, "{doc}");
+    let converted = &doc["outputs"][0];
+    assert_eq!(converted["entry"], "Content/M.uasset", "{doc}");
+    assert_eq!(converted["kind"], "converted", "{doc}");
+    assert_eq!(converted["handler"], "glb", "{doc}");
+    let glb = outdir.path().join("Content").join("M.glb");
+    let output = converted["output"].as_str().unwrap();
+    assert_eq!(std::path::Path::new(output), glb, "{doc}");
+    assert!(std::fs::read(&glb).unwrap().starts_with(b"glTF"));
+}
+
 #[test]
 fn list_over_profile_paks_merges_archives_with_source() {
     let cfg = tempdir().unwrap();
