@@ -58,6 +58,9 @@ The load-bearing library. All format knowledge, parsing logic, and data models l
     compare as each mount's virtual root followed by the raw entry path;
     `Mount::new` gives an empty root, and `Mount::at_mount_point` opts in
     to the root the archive's mount point names.
+  - `container/read_order.rs` — `mount_order`: sorts archive paths into
+    UE's read order, `_P` patches by patch number above plain archives,
+    with path order breaking ties.
 - `asset/` — UAsset deserialization. The structural header parser
   (`PackageSummary`, `NameTable` with dual CityHash16 trailer,
   `ImportTable`, `ExportTable`, and the `AssetContext` bundle threaded

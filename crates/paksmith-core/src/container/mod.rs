@@ -10,11 +10,13 @@
 
 mod mounted;
 pub mod pak;
+mod read_order;
 
 #[cfg(feature = "__test_utils")]
 pub use mounted::max_mount_point_bytes;
 pub use mounted::{Mount, MountedSet, Resolved};
 pub use pak::{RegionVerifyState, VerifyStats};
+pub use read_order::mount_order;
 
 use std::io::Write;
 use std::ops::Range;
