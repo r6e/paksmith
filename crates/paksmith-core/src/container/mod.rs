@@ -18,7 +18,7 @@ pub use mounted::max_mount_point_bytes;
 #[cfg(all(test, feature = "__test_utils"))]
 pub(crate) use mounted::test_support;
 pub use mounted::{Mount, MountedSet, Resolved, Served};
-pub use open_set::{SkipNotice, SkipReason};
+pub use open_set::{OpenedArchives, SkipNotice, SkipReason, open_archives};
 pub use pak::{RegionVerifyState, VerifyStats};
 pub use read_order::mount_order;
 
@@ -982,9 +982,11 @@ const _: fn() = || {
 /// [`pak::PakReader::read_footer_guid`] — consumed by both
 /// `profile::resolve::resolve_pak_context` and the CLI `profile test`
 /// command — and the key-verification path `profile::key_test::test_key`
-/// (`PakReader::open_with_key` + `verify_index`). IoStore stores the same
-/// key GUID in the `.utoc` header, so Phase 8 wants format-dispatching
-/// siblings for both probe shapes next to this factory.
+/// (`PakReader::open_with_key` + `verify_index`). [`open_archives`] already
+/// reads its GUIDs through the crate-private `probe_key_guid` beside this
+/// factory. IoStore stores the same key GUID in the `.utoc` header,
+/// so Phase 8 wants format-dispatching siblings for both probe shapes next
+/// to this factory.
 ///
 /// # Errors
 ///
@@ -1018,6 +1020,13 @@ impl OpenOptions {
         self.read_budget = true;
         self
     }
+}
+
+/// The key GUID `path` records, read without a key: a pak's v7+ footer
+/// GUID, `None` before v7. The pre-open probe [`open_archives`] uses, and
+/// where Phase 8 dispatches IoStore's `.utoc` header GUID.
+pub(crate) fn probe_key_guid(path: &std::path::Path) -> crate::Result<Option<[u8; 16]>> {
+    pak::PakReader::read_footer_guid(path)
 }
 
 /// [`open`] with `options`.

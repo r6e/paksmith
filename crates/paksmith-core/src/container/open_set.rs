@@ -3,8 +3,161 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::PaksmithError;
-use crate::error::IndexParseFault;
+use super::{Mount, OpenOptions};
+use crate::error::{IndexParseFault, ProfileFault};
+use crate::untrusted::clamp_fs_path;
+use crate::{AesKey, KeyGuid, PaksmithError};
+
+/// The archives [`open_archives`] opened, and those it left out.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct OpenedArchives {
+    /// A mount for each archive that opened, in `sources` order, at an
+    /// empty virtual root ([`Mount::new`]).
+    pub mounts: Vec<Mount>,
+    /// A notice for each archive left out, in `sources` order.
+    pub skipped: Vec<SkipNotice>,
+}
+
+/// Open each of `sources` with `options`, leaving out each archive that
+/// won't open with a notice saying why, also logged as a warning. An
+/// archive's own failure (a missing or wrong key, an unsupported version or
+/// feature, damage) never stops the others; a failure that says nothing
+/// about the archive ends the open (see `# Errors`).
+///
+/// For each archive: read its key GUID without a key (a pak's v7+ footer
+/// GUID), ask `key_for(source, guid)` for its key, and open it with that.
+/// When `key_for` answers `Profile { NoKeyForGuid }`, the archive is opened
+/// with no key: one whose index is not encrypted mounts, and its encrypted
+/// entries, if any, fail when read; one whose index is encrypted is left
+/// out as [`SkipReason::NoKey`] with the `NoKeyForGuid` error.
+///
+/// Wrong-key detection is best-effort. An encrypted index that won't parse
+/// under the key is [`SkipReason::WrongKey`], which a damaged encrypted
+/// index also produces; a wrong key for a plaintext index isn't detected.
+///
+/// # Errors
+///
+/// Returned unchanged, ending the open: an error from `key_for` other than
+/// `Profile { NoKeyForGuid }`; and an open error that says nothing about
+/// the archive, which is `InvalidArgument`, `Internal`, an index
+/// allocation fault (`InvalidIndex` with `AllocationFailed` or
+/// `U64ExceedsPlatformUsize`), an `Io` error of a kind other than
+/// `NotFound`, `PermissionDenied`, `UnexpectedEof`, `InvalidData` or
+/// `IsADirectory` (running out of memory or file handles, say), or a
+/// variant this version doesn't classify.
+/// No archive opening is not an error; the caller decides what it means.
+pub fn open_archives<F>(
+    sources: &[PathBuf],
+    options: &OpenOptions,
+    mut key_for: F,
+) -> crate::Result<OpenedArchives>
+where
+    F: FnMut(&Path, Option<[u8; 16]>) -> crate::Result<Option<AesKey>>,
+{
+    let mut opened = OpenedArchives {
+        mounts: Vec::new(),
+        skipped: Vec::new(),
+    };
+    for source in sources {
+        opened.open(source, options, &mut key_for)?;
+    }
+    Ok(opened)
+}
+
+impl OpenedArchives {
+    /// Open `source` into [`Self::mounts`], or leave it out in
+    /// [`Self::skipped`], as [`open_archives`] describes.
+    fn open<F>(
+        &mut self,
+        source: &Path,
+        options: &OpenOptions,
+        key_for: &mut F,
+    ) -> crate::Result<()>
+    where
+        F: FnMut(&Path, Option<[u8; 16]>) -> crate::Result<Option<AesKey>>,
+    {
+        let guid = match super::probe_key_guid(source) {
+            Ok(guid) => guid,
+            Err(error) => return self.skip(source, None, error, false),
+        };
+        let key = match key_for(source, guid) {
+            Ok(key) => key,
+            Err(
+                no_key @ PaksmithError::Profile {
+                    fault: ProfileFault::NoKeyForGuid { .. },
+                },
+            ) => return self.open_keyless(source, guid, options, no_key),
+            Err(error) => return Err(error),
+        };
+        match super::open_with(source, key.as_ref(), options) {
+            Ok(reader) => self.mounts.push(Mount::new(source, reader)),
+            Err(error) => return self.skip(source, guid, error, key.is_some()),
+        }
+        Ok(())
+    }
+
+    /// Open `source`, which has no key for its GUID, without one. An
+    /// encrypted index is left out as `NoKey` with `no_key`, the lookup's
+    /// error.
+    fn open_keyless(
+        &mut self,
+        source: &Path,
+        guid: Option<[u8; 16]>,
+        options: &OpenOptions,
+        no_key: PaksmithError,
+    ) -> crate::Result<()> {
+        match super::open_with(source, None, options) {
+            Ok(reader) => self.mounts.push(Mount::new(source, reader)),
+            Err(PaksmithError::Decryption { .. }) => {
+                self.leave_out(source, guid, SkipReason::NoKey, no_key);
+            }
+            Err(error) => return self.skip(source, guid, error, false),
+        }
+        Ok(())
+    }
+
+    /// Leave `source` out for `error`, or return it when [`classify`] says
+    /// it ends the open.
+    fn skip(
+        &mut self,
+        source: &Path,
+        guid: Option<[u8; 16]>,
+        error: PaksmithError,
+        key_supplied: bool,
+    ) -> crate::Result<()> {
+        match classify(&error, key_supplied) {
+            Disposition::Skip(reason) => {
+                self.leave_out(source, guid, reason, error);
+                Ok(())
+            }
+            Disposition::Abort => Err(error),
+        }
+    }
+
+    /// Log a warning that `source` is left out, then record its notice.
+    fn leave_out(
+        &mut self,
+        source: &Path,
+        guid: Option<[u8; 16]>,
+        reason: SkipReason,
+        error: PaksmithError,
+    ) {
+        tracing::warn!(
+            archive = clamp_fs_path(source),
+            reason = reason.as_str(),
+            guid = guid.map(|g| KeyGuid::from_bytes(g).to_hex()),
+            error = error.to_string(),
+            "archive skipped"
+        );
+        self.skipped.push(SkipNotice {
+            source: source.to_path_buf(),
+            guid,
+            reason,
+            error,
+        });
+    }
+}
 
 /// Why an archive was left out of a set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,10 +234,6 @@ impl SkipNotice {
 }
 
 /// What opening a set does with an archive that failed to open.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the set opener in the next change calls it")
-)]
 #[derive(Debug, PartialEq, Eq)]
 enum Disposition {
     /// Leave the archive out, for this reason.
@@ -97,14 +246,6 @@ enum Disposition {
 
 /// Classify the error opening one archive failed with, `key_supplied`
 /// saying whether a key was given.
-///
-/// An I/O error skips the archive only when its kind describes the archive
-/// ([`io_error_describes_the_archive`]); any other kind, such as running
-/// out of memory or file handles, aborts.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the set opener in the next change calls it")
-)]
 fn classify(error: &PaksmithError, key_supplied: bool) -> Disposition {
     let reason = match error {
         PaksmithError::Decryption { .. } if key_supplied => SkipReason::WrongKey,
@@ -144,6 +285,7 @@ fn io_error_describes_the_archive(kind: io::ErrorKind) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::container::pak::version::FOOTER_SIZE_V8B_PLUS;
     use crate::error::{
         AllocationContext, BoundsUnit, HashTarget, InvalidFooterFault, MountPointFault,
         ProfileFault, WireField,
@@ -309,5 +451,230 @@ mod tests {
         assert_eq!(n.guid(), None);
         assert_eq!(n.reason(), SkipReason::Unreadable);
         assert_ne!(n.source(), Path::new(""));
+    }
+
+    const KEY: &str = "94d25bc3aeb420e0be914edc9d5435a1eaab5f2864e09e94019ac205b727a7de";
+
+    fn fixture(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures")
+            .join(name)
+    }
+
+    /// `name`'s bytes with `edit` applied, written to a file in `dir`.
+    fn patched(dir: &Path, name: &str, edit: impl FnOnce(&mut Vec<u8>)) -> PathBuf {
+        let mut bytes = std::fs::read(fixture(name)).unwrap();
+        edit(&mut bytes);
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    /// Where a v8b footer's key GUID, its first field, starts.
+    fn v8b_footer_start(pak: &[u8]) -> usize {
+        pak.len() - usize::try_from(FOOTER_SIZE_V8B_PLUS).unwrap()
+    }
+
+    /// The index offset's place in a v8b footer, after the key GUID (16),
+    /// the encrypted flag (1), the magic (4) and the version (4).
+    const V8B_INDEX_OFFSET_AT: usize = 16 + 1 + 4 + 4;
+
+    /// Set a v8b footer's key GUID.
+    fn set_guid(byte: u8) -> impl FnOnce(&mut Vec<u8>) {
+        move |pak| {
+            let footer = v8b_footer_start(pak);
+            pak[footer..footer + 16].fill(byte);
+        }
+    }
+
+    fn no_key_for_guid() -> PaksmithError {
+        PaksmithError::Profile {
+            fault: ProfileFault::NoKeyForGuid {
+                id: "hero".into(),
+                guid: "00".repeat(16),
+            },
+        }
+    }
+
+    /// Open `sources` with a key lookup that always answers `key`.
+    fn open_all(
+        sources: &[PathBuf],
+        key: impl Fn() -> crate::Result<Option<AesKey>>,
+    ) -> crate::Result<OpenedArchives> {
+        open_archives(sources, &OpenOptions::new(), |_, _| key())
+    }
+
+    fn mounted(opened: &OpenedArchives) -> Vec<&Path> {
+        opened.mounts.iter().map(Mount::source).collect()
+    }
+
+    fn one_skip(skipped: Vec<SkipNotice>) -> SkipNotice {
+        let [notice]: [SkipNotice; 1] = skipped.try_into().unwrap();
+        notice
+    }
+
+    fn only_skip(opened: OpenedArchives) -> SkipNotice {
+        assert!(opened.mounts.is_empty(), "{:?}", opened.mounts);
+        one_skip(opened.skipped)
+    }
+
+    #[test]
+    fn archives_that_open_mount_in_order_and_the_rest_are_left_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let junk = dir.path().join("junk.pak");
+        std::fs::write(&junk, b"not a pak").unwrap();
+        let sources = [
+            fixture("real_v8b_multi.pak"),
+            junk.clone(),
+            fixture("real_v3_minimal.pak"),
+        ];
+        let opened = open_all(&sources, || Ok(None)).unwrap();
+        assert_eq!(mounted(&opened), [&*sources[0], &*sources[2]]);
+        let notice = one_skip(opened.skipped);
+        assert_eq!(notice.source(), junk);
+        assert_eq!(notice.reason(), SkipReason::Unreadable);
+        assert_eq!(notice.guid(), None);
+        assert!(
+            notice
+                .into_error()
+                .to_string()
+                .starts_with("invalid pak footer"),
+            "the error opening it alone gives"
+        );
+    }
+
+    #[test]
+    fn an_encrypted_index_is_no_key_without_a_key_and_wrong_key_with_the_wrong_one() {
+        let sources = [fixture("real_v8b_encrypted_index.pak")];
+        let notice = only_skip(open_all(&sources, || Ok(None)).unwrap());
+        assert_eq!(
+            (notice.reason(), notice.guid()),
+            (SkipReason::NoKey, Some([0; 16]))
+        );
+        let wrong = || Ok(Some(AesKey::new([0; 32])));
+        let notice = only_skip(open_all(&sources, wrong).unwrap());
+        assert_eq!(notice.reason(), SkipReason::WrongKey);
+        let right = || Ok(Some(AesKey::from_hex(KEY).unwrap()));
+        assert_eq!(open_all(&sources, right).unwrap().mounts.len(), 1);
+    }
+
+    /// A skipped archive is logged with its path, reason and GUID, and never
+    /// with the key it was tried with.
+    #[test]
+    #[tracing_test::traced_test]
+    fn a_skip_is_logged_without_the_key() {
+        let sources = [fixture("real_v8b_encrypted_index.pak")];
+        let wrong = || Ok(Some(AesKey::new([0xab; 32])));
+        let _ = only_skip(open_all(&sources, wrong).unwrap());
+        assert!(logs_contain("archive skipped"));
+        assert!(logs_contain("real_v8b_encrypted_index.pak"));
+        assert!(logs_contain("wrong_key"));
+        assert!(logs_contain(&format!("guid=\"{}\"", "00".repeat(16))));
+        assert!(!logs_contain(&"ab".repeat(32)));
+        assert!(!logs_contain("171, 171"));
+    }
+
+    /// No key for the GUID still mounts an archive whose index isn't
+    /// encrypted, pre-v7 included, and one whose entries alone are.
+    #[test]
+    fn no_key_for_the_guid_still_mounts_a_plaintext_index() {
+        let sources = [
+            fixture("real_v8b_multi.pak"),
+            fixture("real_v3_minimal.pak"),
+            fixture("real_v8b_encrypted_entries.pak"),
+        ];
+        let opened = open_all(&sources, || Err(no_key_for_guid())).unwrap();
+        assert_eq!(
+            mounted(&opened),
+            sources.iter().map(PathBuf::as_path).collect::<Vec<_>>()
+        );
+        assert!(opened.skipped.is_empty());
+    }
+
+    #[test]
+    fn no_key_for_the_guid_leaves_out_an_encrypted_index_with_that_error() {
+        let sources = [fixture("real_v8b_encrypted_index.pak")];
+        let notice = only_skip(open_all(&sources, || Err(no_key_for_guid())).unwrap());
+        assert_eq!(
+            (notice.reason(), notice.guid()),
+            (SkipReason::NoKey, Some([0; 16]))
+        );
+        assert!(
+            matches!(
+                notice.error(),
+                PaksmithError::Profile {
+                    fault: ProfileFault::NoKeyForGuid { .. }
+                }
+            ),
+            "{}",
+            notice.error()
+        );
+    }
+
+    /// A keyless open that fails other than to decrypt is classified on its
+    /// own error.
+    #[test]
+    fn a_keyless_open_that_fails_otherwise_is_classified_on_that_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let pak = patched(dir.path(), "real_v8b_multi.pak", |pak| {
+            let at = v8b_footer_start(pak) + V8B_INDEX_OFFSET_AT;
+            let index = u64::from_le_bytes(pak[at..at + 8].try_into().unwrap());
+            let index = usize::try_from(index).unwrap();
+            pak[index..index + 4].copy_from_slice(&i32::MAX.to_le_bytes());
+        });
+        let notice = only_skip(open_all(&[pak], || Err(no_key_for_guid())).unwrap());
+        assert_eq!(notice.reason(), SkipReason::Unreadable);
+        assert!(
+            matches!(notice.error(), PaksmithError::InvalidIndex { .. }),
+            "{}",
+            notice.error()
+        );
+    }
+
+    #[test]
+    fn a_key_lookup_failure_other_than_no_key_ends_the_open() {
+        let sources = [fixture("real_v8b_multi.pak")];
+        let err = open_all(&sources, || {
+            Err(PaksmithError::Profile {
+                fault: ProfileFault::ProfileNotFound { id: "hero".into() },
+            })
+        })
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                PaksmithError::Profile {
+                    fault: ProfileFault::ProfileNotFound { .. }
+                }
+            ),
+            "{err}"
+        );
+    }
+
+    /// `key_for` gets each archive's path and footer GUID, and a notice
+    /// keeps the GUID.
+    #[test]
+    fn the_key_lookup_and_the_notice_see_the_archives_guid() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = patched(dir.path(), "real_v8b_multi.pak", set_guid(0x22));
+        let locked = patched(dir.path(), "real_v8b_encrypted_index.pak", set_guid(0x33));
+        let v3 = fixture("real_v3_minimal.pak");
+        let sources = [plain.clone(), locked.clone(), v3.clone()];
+        let mut asked = Vec::new();
+        let opened = open_archives(&sources, &OpenOptions::new(), |path, guid| {
+            asked.push((path.to_path_buf(), guid));
+            Ok(None)
+        })
+        .unwrap();
+        assert_eq!(
+            asked,
+            [
+                (plain, Some([0x22; 16])),
+                (locked, Some([0x33; 16])),
+                (v3, None)
+            ]
+        );
+        let notice = one_skip(opened.skipped);
+        assert_eq!(notice.guid(), Some([0x33; 16]));
     }
 }

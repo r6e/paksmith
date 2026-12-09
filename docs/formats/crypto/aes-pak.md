@@ -127,8 +127,8 @@ The encoding of the `Key` field is writer-dependent:
 
 Both encode the same 32-byte (256-bit) AES key; the prefix (or its absence)
 tells the consumer which encoding to use. The `Guid` field matches the pak
-footer's `encryption_key_guid`: when paksmith adds key support, the lookup
-flow will be "footer GUID → `Crypto.json` entry → 32-byte key".
+footer's `encryption_key_guid`, so a reader's lookup flow is "footer GUID
+→ `Crypto.json` entry → 32-byte key"[^5].
 
 ### Block-cipher details
 
@@ -215,7 +215,7 @@ Generating a runnable encrypted fixture would require either:
 
 1. **Synthetic encrypted fixture with a published test-only key**, which
    the test suite would carry in source. This is the natural shape for
-   adding end-to-end decryption coverage when paksmith implements AES.
+   end-to-end decryption coverage.
 2. **A real cooked encrypted pak**, which would expose a production
    AES key in the repo. Out of bounds.
 
@@ -243,15 +243,12 @@ See Paksmith implementation for the precise rejection points per combination.
 
 Cooked games sometimes ship multiple keys (DLC pack X uses key 1,
 DLC pack Y uses key 2). The footer's GUID identifies which key was
-used. With key support, the reader flow becomes:
+used. A reader holding several keys picks one this way[^5]:
 
 1. Read footer → get GUID.
 2. Look up GUID in the key registry (loaded from `Crypto.json` or
    equivalent).
 3. Use the matched 32-byte key to decrypt.
-
-paksmith stores the GUID via `PakFooter::encryption_key_guid()` but
-doesn't yet act on it.
 
 ## Caps & limits
 
@@ -296,7 +293,7 @@ A reader that performs AES decryption (as paksmith now does) MUST:
   A `Crypto.json` key of any length other than 32 bytes (after
   hex / base64 decode) is invalid; reject with a typed error before
   attempting decryption.
-- **Cap the key registry** when key support lands (number of loaded
+- **Cap the key registry** (number of loaded
   keys, total bytes per `Crypto.json`) to bound memory from a
   malicious key file.
 
@@ -460,3 +457,4 @@ outstanding (issue #688).
 [^2]: `FabianFG/CUE4Parse/CUE4Parse/Encryption/Aes/Aes.cs@cf74fc32fe1b40e9fd3440032508c5e1d50cf58d` — secondary oracle for the AES-256 ECB block-cipher specifics (confirms ECB mode, no padding, no IV, 16-byte block size). `FabianFG/CUE4Parse/CUE4Parse/Encryption/Aes/FAesKey.cs@cf74fc32fe1b40e9fd3440032508c5e1d50cf58d` — key-wrapping type; implements the `0x`-prefixed hex-string parser and 32-byte validation cited in the `Crypto.json` §Key field encoding. NIST FIPS 197 is the upstream reference for AES itself; not cited inline as it is external to UE.
 [^3]: `trumank/repak/repak/src/entry.rs@e215472c51db69328b1ce77be2db24d24c1d646b::read_file` — oracle for the read-side decrypt-then-decompress entry framing (aligned ciphertext read, ECB-decrypt, truncate to `compressed_size`, per-block inflate). This is the git-dep rev pinned in `crates/paksmith-fixture-gen/Cargo.toml` and the source commit recorded in `tests/fixtures/PROVENANCE-encrypted.md`; the vendored encrypted+compressed fixtures were produced against it.
 [^4]: `trumank/repak/repak/src/lib.rs@355b5f62f51959c7cc6dd5a51708646ef483065d` L68-L92 — `Version::size`: 44 bytes, one more from V4 for the flag, 16 more from V7 for the GUID. `repak/src/footer.rs` L26-L30 at the same revision reads the GUID (V7+), then the flag (V4+), then the magic.
+[^5]: `FabianFG/CUE4Parse/CUE4Parse/FileProvider/Vfs/AbstractVfsFileProvider.cs@1f1b7ae6dc1f6e9675bccaaad05f3df12293c3a6` L349-L360 (<https://github.com/FabianFG/CUE4Parse/blob/1f1b7ae6dc1f6e9675bccaaad05f3df12293c3a6/CUE4Parse/FileProvider/Vfs/AbstractVfsFileProvider.cs#L349-L360>) — `SubmitKeysAsync` picks the readers a submitted key applies to by `submittedKeyGuids.Contains(reader.EncryptionKeyGuid)`, then pairs each key with the readers whose `EncryptionKeyGuid == guid`: an exact GUID match, with no fallback for a zero GUID.
