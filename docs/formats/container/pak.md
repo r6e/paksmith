@@ -823,7 +823,7 @@ a plain archive, 1 for `_P` and `_0_P`, and N + 1 for `_N_P` with N from
 1 to `i32::MAX`, written as ASCII digits after an optional `+`. A `-`
 sign or a number above `i32::MAX` leaves a `_P` name at 1, as in
 CUE4Parse. A name outside the `_P.<ext>` shape, such as `Mod_P_1.pak`,
-is a plain archive. It parts from CUE4Parse in two places:
+is a plain archive. `mount_order` differs from CUE4Parse in two places:
 
 - Whitespace around N leaves a `_P` name at 1, where CUE4Parse's
   `int.TryParse` accepts it, so `x_ 1_P.pak` is one level higher to
