@@ -169,6 +169,22 @@ pub fn block_past_the_file_pak(healthy: &[u8]) -> Vec<u8> {
     finish_v5_pak(pak, &entries)
 }
 
+/// A v5 pak holding each `(name, payload)` of `entries` stored once, in
+/// order. Like [`aliased_v5_pak`], it claims no SHA-1 and no index hash.
+pub fn distinct_v5_pak(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut pak = Vec::new();
+    let mut records = Vec::new();
+    for (_, payload) in entries {
+        let size = u64::try_from(payload.len()).unwrap();
+        records.push(v5_record(u64::try_from(pak.len()).unwrap(), size, &[]));
+        pak.extend_from_slice(&v5_record(0, size, &[]));
+        pak.extend_from_slice(payload);
+    }
+    let named = entries.iter().zip(&records);
+    let index: Vec<_> = named.map(|((name, _), r)| (*name, r.as_slice())).collect();
+    finish_v5_pak(pak, &index)
+}
+
 /// A v5 entry record at `offset` for a `size`-byte payload: stored when
 /// `blocks` is empty, else zlib over `blocks`, each a `(start, end)` from
 /// `offset`. It claims no SHA-1.

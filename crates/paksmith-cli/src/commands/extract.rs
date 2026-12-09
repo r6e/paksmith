@@ -168,7 +168,8 @@ pub(crate) fn run(
     let mut all_outcomes = Vec::new();
     for (mount, entries) in opened.set.mounts().iter().zip(&winning) {
         let job = ExtractJob {
-            reader: Arc::clone(mount.reader()),
+            owner: mount,
+            set: &opened.set,
             registry: &registry,
             cfg: &cfg,
             inputs: &opened.inputs,
@@ -208,7 +209,7 @@ pub(crate) fn run(
 /// (#656).
 struct OpenedSources {
     inputs: paksmith_core::asset::ParseInputs,
-    set: MountedSet,
+    set: Arc<MountedSet>,
 }
 
 /// Phase 1 of a (possibly multi-archive) extract: resolve and open
@@ -248,7 +249,7 @@ fn open_sources(
     }
     Ok(OpenedSources {
         inputs,
-        set: MountedSet::new(mounts),
+        set: Arc::new(MountedSet::new(mounts)),
     })
 }
 

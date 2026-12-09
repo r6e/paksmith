@@ -190,7 +190,9 @@ budget or a failed allocation). Paksmith differs from CUE4Parse here:
 A patch `.uasset` paired with a base `.uexp` is checked only for the
 `.uexp` being too short for the export table: a stale `.uexp` of
 sufficient length misparses silently, and the warning is the only
-signal.
+signal. `paksmith extract` reads through `read_from_mounted_with`;
+`paksmith inspect` and the GUI still read one archive, so extract can
+succeed on a patch-only package they fail on.
 
 ## Variants
 

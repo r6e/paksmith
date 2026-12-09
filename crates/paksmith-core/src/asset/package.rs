@@ -1085,9 +1085,9 @@ impl Package {
     ///
     /// Identical to [`Self::read_from_pak`] but reuses the caller's
     /// `Arc` instead of opening (and re-parsing the index of) the
-    /// container on every call. Batch callers (the CLI `extract`
-    /// command, the GUI) open once and share the `Arc` across worker
-    /// threads (`ContainerReader` is `Send + Sync` by supertrait).
+    /// container on every call. Batch callers (the GUI) open once and
+    /// share the `Arc` across worker threads (`ContainerReader` is
+    /// `Send + Sync` by supertrait).
     ///
     /// # Errors
     /// Any [`PaksmithError`] from the container layer (find entry,

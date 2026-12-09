@@ -86,6 +86,42 @@ fn winner(paks: &[(&str, &[u8])]) -> Vec<u8> {
     extract_overlap(&paks, &["*.pak"]).1
 }
 
+/// A profile-paks extract over a base pak holding `base` and a patch pak
+/// holding `patch`, which must copy one entry raw, skip one companion and
+/// fail none.
+fn extract_patched(base: &[(&str, &[u8])], patch: &[(&str, &[u8])]) {
+    let outdir = tempdir().unwrap();
+    let paks = [
+        ("b.pak", common::distinct_v5_pak(base)),
+        ("a_P.pak", common::distinct_v5_pak(patch)),
+    ];
+    let args = ["extract".as_ref(), "-o".as_ref(), outdir.path().as_os_str()];
+    let doc = run_profile_json(&paks, &["*.pak"], &args);
+    assert_eq!(doc["counts"]["failed"], 0, "{doc}");
+    assert_eq!(doc["counts"]["raw_copied"], 1, "{doc}");
+    assert_eq!(doc["counts"]["skipped_companion"], 1, "{doc}");
+}
+
+#[test]
+fn extract_takes_a_patch_assets_uexp_from_the_base() {
+    let (uasset, uexp) = paksmith_core::testing::uasset::build_minimal_ue4_27_split();
+    let base = [
+        ("Content/A.uasset", &uasset[..]),
+        ("Content/A.uexp", &uexp[..]),
+    ];
+    extract_patched(&base, &base[..1]);
+}
+
+#[test]
+fn extract_keeps_the_base_pair_over_a_patch_only_uexp() {
+    let (uasset, uexp) = paksmith_core::testing::uasset::build_minimal_ue4_27_split();
+    let base = [
+        ("Content/A.uasset", &uasset[..]),
+        ("Content/A.uexp", &uexp[..]),
+    ];
+    extract_patched(&base, &[("Content/A.uexp", &uexp[..4])]);
+}
+
 #[test]
 fn list_over_profile_paks_merges_archives_with_source() {
     let cfg = tempdir().unwrap();
