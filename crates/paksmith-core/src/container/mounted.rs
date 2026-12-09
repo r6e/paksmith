@@ -173,7 +173,8 @@ impl<'a> Resolved<'a> {
 /// Archives in the caller's priority order, a later mount overriding an
 /// earlier one on a path both hold.
 ///
-/// Mounts are never re-sorted or deduplicated. Paths compare as each
+/// Mounts are never re-sorted or deduplicated; sort archive paths with
+/// [`super::mount_order`] for UE's conventional order. Paths compare as each
 /// mount's [`Mount::virtual_root`] followed by the member's raw
 /// [`EntryMetadata::path`], exactly and case-sensitively; a
 /// [`Mount::new`] mount's root is empty.
