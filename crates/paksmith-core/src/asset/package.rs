@@ -43,7 +43,6 @@ use serde::ser::SerializeStruct;
 
 use crate::asset::bulk_data::{
     BulkData, BulkDataResolver, FByteBulkData, MAX_BULK_DATA_RECORDS_PER_EXPORT,
-    missing_companion_loader,
 };
 use crate::asset::export_table::{ExportTable, ObjectExport};
 use crate::asset::import_table::{ImportTable, ObjectImport};
@@ -417,30 +416,71 @@ fn check_uexp_size(uexp_len: usize, asset_path: &str) -> crate::Result<()> {
     Ok(())
 }
 
-/// Build a `BulkDataResolver` companion-loader closure that reads
-/// `companion_path` out of any [`crate::container::ContainerReader`]
-/// via the shared `Arc<R>` handle. `EntryNotFound` from the container
-/// layer maps to a typed `MissingCompanionFile { kind }` fault so
-/// callers see the bulk-data tier context (Ubulk / Uptnl) rather than
-/// an opaque "entry missing".
+/// `read`'s bytes, or `Ok(None)` when it failed with `EntryNotFound`.
+/// Every other read error passes through.
+fn missing_as_none(read: crate::Result<Vec<u8>>) -> crate::Result<Option<Vec<u8>>> {
+    match read {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(PaksmithError::EntryNotFound { .. }) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// A `BulkDataResolver` companion loader: `fetch` of `companion_path`,
+/// with a miss reported as the typed `MissingCompanionFile { kind }` so
+/// callers see the bulk-data tier (Ubulk / Uptnl) rather than an opaque
+/// "entry missing". `fetch`'s errors pass through.
 ///
-/// The returned closure satisfies the resolver's `Fn + Send + Sync +
-/// 'static` bounds: it closes only over its by-value arguments
-/// (`Arc<R>`, two owned `String`s, `CompanionFileKind`).
-fn companion_loader<R: crate::container::ContainerReader + ?Sized + 'static>(
-    reader: Arc<R>,
+/// The loader is `Clone` when `fetch` is, so one package read can hand
+/// a second parse the same loaders.
+fn companion_loader<F>(
+    fetch: F,
     companion_path: String,
     asset_path: String,
     kind: CompanionFileKind,
-) -> impl Fn() -> crate::Result<Vec<u8>> + Send + Sync + 'static {
-    move || match reader.read_entry(&companion_path) {
-        Ok(bytes) => Ok(bytes),
-        Err(PaksmithError::EntryNotFound { .. }) => Err(PaksmithError::AssetParse {
+) -> impl Fn() -> crate::Result<Vec<u8>> + Clone + Send + Sync + 'static
+where
+    F: Fn(&str) -> crate::Result<Option<Vec<u8>>> + Clone + Send + Sync + 'static,
+{
+    move || {
+        fetch(&companion_path)?.ok_or_else(|| PaksmithError::AssetParse {
             asset_path: asset_path.clone(),
             fault: AssetParseFault::MissingCompanionFile { kind },
-        }),
-        Err(e) => Err(e),
+        })
     }
+}
+
+/// A loader that always fails with `MissingCompanionFile { kind }` for
+/// `asset_path`, for tests and test constructors that must not reach a
+/// companion.
+#[cfg(feature = "__test_utils")]
+pub(crate) fn missing_companion_loader(
+    kind: CompanionFileKind,
+    asset_path: String,
+) -> impl Fn() -> crate::Result<Vec<u8>> + Send + Sync + 'static {
+    companion_loader(|_: &str| Ok(None), String::new(), asset_path, kind)
+}
+
+/// The `.ubulk` and `.uptnl` [`companion_loader`]s of the package at
+/// `asset_path`, both over `fetch`.
+fn bulk_loaders<F>(
+    fetch: F,
+    asset_path: &str,
+) -> (
+    impl Fn() -> crate::Result<Vec<u8>> + Clone + Send + Sync + 'static,
+    impl Fn() -> crate::Result<Vec<u8>> + Clone + Send + Sync + 'static,
+)
+where
+    F: Fn(&str) -> crate::Result<Option<Vec<u8>>> + Clone + Send + Sync + 'static,
+{
+    let loader = |ext, kind| {
+        let path = derive_companion_path(asset_path, ext);
+        companion_loader(fetch.clone(), path, asset_path.to_owned(), kind)
+    };
+    (
+        loader(".ubulk", CompanionFileKind::Ubulk),
+        loader(".uptnl", CompanionFileKind::Uptnl),
+    )
 }
 
 /// Optional inputs to a package read: the `.usmap` schema registry
@@ -588,13 +628,9 @@ impl Package {
         // If any 3e/3g/3h typed reader pushes a streaming-tier
         // record into `Package::bulk_data` and a downstream consumer
         // calls `resolve_bulk_for_export`, the stub loaders fire
-        // `MissingCompanionFile`. The container entry point
-        // (`read_from_reader`) overrides both with real
-        // `Arc<R>`-backed loaders.
-        let ubulk_loader =
-            missing_companion_loader(CompanionFileKind::Ubulk, asset_path.to_string());
-        let uptnl_loader =
-            missing_companion_loader(CompanionFileKind::Uptnl, asset_path.to_string());
+        // `MissingCompanionFile`. The container entry points pass
+        // loaders over their own archives.
+        let (ubulk_loader, uptnl_loader) = bulk_loaders(|_: &str| Ok(None), asset_path);
         Self::read_from_inner(uasset, uexp, opts, asset_path, ubulk_loader, uptnl_loader)
     }
 
@@ -1072,34 +1108,16 @@ impl Package {
     ) -> crate::Result<Self> {
         let uasset_bytes = reader.read_entry(virtual_path)?;
 
-        // Look up the `.uexp` companion. Absence is normal for
-        // monolithic assets; any other error from the container layer
-        // propagates.
+        // A missing `.uexp` means a monolithic asset; any other error
+        // from the container layer propagates.
         let uexp_path = derive_companion_path(virtual_path, ".uexp");
-        let uexp_bytes = match reader.read_entry(&uexp_path) {
-            Ok(bytes) => Some(bytes),
-            Err(PaksmithError::EntryNotFound { .. }) => None,
-            Err(e) => return Err(e),
-        };
+        let uexp_bytes = missing_as_none(reader.read_entry(&uexp_path))?;
 
-        // Phase 3b: build the `.ubulk` / `.uptnl` loader closures via
-        // the shared `companion_loader` helper (see its doc for the
-        // `EntryNotFound` -> `MissingCompanionFile` mapping). Closures capture
-        // `Arc<R>` clones (NOT `&reader`) to satisfy the
-        // `'static + Send + Sync` bounds the resolver imposes for
-        // Phase 5 async / Phase 7 GUI thread crossings.
-        let ubulk_loader = companion_loader(
-            Arc::clone(reader),
-            derive_companion_path(virtual_path, ".ubulk"),
-            virtual_path.to_string(),
-            CompanionFileKind::Ubulk,
-        );
-        let uptnl_loader = companion_loader(
-            Arc::clone(reader),
-            derive_companion_path(virtual_path, ".uptnl"),
-            virtual_path.to_string(),
-            CompanionFileKind::Uptnl,
-        );
+        // The loaders capture an `Arc<R>` clone (NOT `&reader`) to satisfy
+        // the `'static + Send + Sync` bounds the resolver imposes.
+        let reader = Arc::clone(reader);
+        let fetch = move |path: &str| missing_as_none(reader.read_entry(path));
+        let (ubulk_loader, uptnl_loader) = bulk_loaders(fetch, virtual_path);
 
         Self::read_from_inner(
             &uasset_bytes,
@@ -1696,6 +1714,7 @@ mod tests {
         assert_derived_budget_exceeded, with_derived_budget, write_fname, write_none_tag,
         write_object_end, write_suffixed_int_property,
     };
+    use crate::container::ContainerReader as _;
     use crate::error::{AssetAllocationContext, CompanionFileKind};
     use crate::testing::uasset::{
         MinimalPackage, MinimalPackageSpec, build_minimal, build_minimal_ue4_27,
@@ -2435,6 +2454,71 @@ mod tests {
             ),
             "got: {err:?}"
         );
+    }
+
+    /// A reader holding `p` and `bad`, whose read fails with `Io`.
+    fn fetch_reader() -> crate::container::test_support::BytesReader {
+        crate::container::test_support::BytesReader {
+            files: vec![("p", b"p".to_vec()), ("bad", Vec::new())],
+            read_fails: Some("bad"),
+            ..Default::default()
+        }
+    }
+
+    fn io_message(got: crate::Result<impl std::fmt::Debug>) -> String {
+        match got {
+            Err(PaksmithError::Io(e)) => e.to_string(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn missing_as_none_maps_only_entry_not_found_to_none() {
+        let reader = fetch_reader();
+        let fetch = |path| missing_as_none(reader.read_entry(path));
+        assert_eq!(fetch("p").unwrap(), Some(b"p".to_vec()));
+        assert_eq!(fetch("q").unwrap(), None);
+        assert_eq!(io_message(fetch("bad")), "bad");
+    }
+
+    #[test]
+    fn companion_loader_maps_a_miss_to_its_kind() {
+        let (ubulk, uptnl) = bulk_loaders(|_: &str| Ok(None), "m.uasset");
+        let stub = missing_companion_loader(CompanionFileKind::Uptnl, "m.uasset".into());
+        for (got, want) in [
+            (ubulk(), CompanionFileKind::Ubulk),
+            (uptnl(), CompanionFileKind::Uptnl),
+            (stub(), CompanionFileKind::Uptnl),
+        ] {
+            match got {
+                Err(PaksmithError::AssetParse {
+                    asset_path,
+                    fault: AssetParseFault::MissingCompanionFile { kind },
+                }) => assert_eq!((asset_path.as_str(), kind), ("m.uasset", want)),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn bulk_loaders_fetch_their_companion_paths() {
+        let fetch = |path: &str| Ok(Some(path.as_bytes().to_vec()));
+        let (ubulk, uptnl) = bulk_loaders(fetch, "m.uasset");
+        assert_eq!(ubulk().unwrap(), b"m.ubulk");
+        assert_eq!(uptnl().unwrap(), b"m.uptnl");
+    }
+
+    #[test]
+    fn companion_loader_passes_errors_through() {
+        let reader = Arc::new(fetch_reader());
+        let fetch = move |path: &str| missing_as_none(reader.read_entry(path));
+        let load = companion_loader(
+            fetch,
+            "bad".into(),
+            "m.uasset".into(),
+            CompanionFileKind::Ubulk,
+        );
+        assert_eq!(io_message(load()), "bad");
     }
 
     #[test]

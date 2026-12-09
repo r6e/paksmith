@@ -29,6 +29,8 @@
 //! the constant. The plan's `seams.rs` location is rejected —
 //! `seams.rs` is OOM-injection-only.
 
+#[cfg(feature = "__test_utils")]
+use crate::asset::package::missing_companion_loader;
 use crate::error::CompanionFileKind;
 
 /// Maximum decompressed bulk-data payload size (8 GiB). Shares the
@@ -1735,23 +1737,6 @@ fn load_companion<'a>(
         })
         .as_deref()
         .map_err(crate::PaksmithError::replay)
-}
-
-/// Build a closure that always fires `MissingCompanionFile { kind }`
-/// for `asset_path`. Used by the non-pak `Package::read_from` path
-/// (no companion bytes available) and the `__test_utils` constructors
-/// (tests not exercising streaming / optional-streaming tiers fail
-/// loud if they accidentally route through a companion loader).
-pub(crate) fn missing_companion_loader(
-    kind: crate::error::CompanionFileKind,
-    asset_path: String,
-) -> impl Fn() -> crate::Result<Vec<u8>> + Send + Sync + 'static {
-    move || {
-        Err(crate::PaksmithError::AssetParse {
-            asset_path: asset_path.clone(),
-            fault: crate::error::AssetParseFault::MissingCompanionFile { kind },
-        })
-    }
 }
 
 /// Read one `FCompressedChunkInfo` (two little-endian i64s) from
