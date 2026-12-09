@@ -3,6 +3,7 @@
 use std::collections::TryReserveError;
 use std::fmt;
 use std::io;
+use std::path::PathBuf;
 
 // Layering note: this top-level error module imports
 // `CompressionMethod` from the pak container, while
@@ -42,7 +43,7 @@ use std::io;
 //   - The `compression` module grows a non-trivial dep that would
 //     transitively pollute consumers of `error::DecompressionFault`.
 use crate::container::pak::index::CompressionMethod;
-use crate::untrusted::{clamp, clamp_path};
+use crate::untrusted::{clamp, clamp_fs_path, clamp_path};
 
 /// Render the optional path on `Decryption`. `Some(p)` → ` for `<p>``;
 /// `None` → empty string (so the message reads "decryption failed:
@@ -210,6 +211,22 @@ pub enum PaksmithError {
     EntryNotFound {
         /// Path that was looked up.
         path: String,
+    },
+
+    /// An archive's mount point cannot name a virtual root.
+    #[error(
+        "invalid mount point `{}` in `{}`: {fault}",
+        clamp_path(.mount_point),
+        clamp_fs_path(.archive)
+    )]
+    MountPoint {
+        /// The archive that names the mount point.
+        archive: PathBuf,
+        /// The mount point as read; paksmith's producers clamp it past
+        /// 1,024 characters.
+        mount_point: String,
+        /// What is wrong with it.
+        fault: MountPointFault,
     },
 
     /// A user-supplied argument was invalid.
@@ -1220,6 +1237,15 @@ impl PaksmithError {
                 fault: fault.clone(),
             },
             Self::EntryNotFound { path } => Self::EntryNotFound { path: path.clone() },
+            Self::MountPoint {
+                archive,
+                mount_point,
+                fault,
+            } => Self::MountPoint {
+                archive: archive.clone(),
+                mount_point: mount_point.clone(),
+                fault: *fault,
+            },
             Self::InvalidArgument { arg, reason } => Self::InvalidArgument {
                 arg,
                 reason: reason.clone(),
@@ -1300,6 +1326,29 @@ impl IndexParseFault {
             | Self::ShortEntryRead { .. } => {}
         }
     }
+}
+
+/// Why [`PaksmithError::MountPoint`] refuses a mount point.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum MountPointFault {
+    /// Longer than the cap, which is checked before any other rule.
+    #[error("{len} bytes, over the {max}-byte limit")]
+    TooLong {
+        /// The mount point's length in bytes.
+        len: usize,
+        /// The cap in bytes.
+        max: usize,
+    },
+    /// Its first three segments are not `..`.
+    #[error("does not start with `../../../`")]
+    NotEngineRelative,
+    /// A `..` segment follows the leading three.
+    #[error("has a `..` segment after the leading `../../../`")]
+    EscapesRoot,
+    /// A segment is `.`, or holds `\`, `:` or a control character.
+    #[error("has a `.` segment, or one holding `\\`, `:` or a control character")]
+    InvalidSegment,
 }
 
 /// Structured category + payload for [`PaksmithError::Profile`].
@@ -6123,6 +6172,11 @@ mod tests {
             PaksmithError::EntryNotFound {
                 path: "a/b.uasset".into(),
             },
+            PaksmithError::MountPoint {
+                archive: "a.pak".into(),
+                mount_point: "/Game/".into(),
+                fault: MountPointFault::TooLong { len: 9, max: 8 },
+            },
             PaksmithError::InvalidArgument {
                 arg: "key",
                 reason: "not hex".into(),
@@ -6636,11 +6690,51 @@ mod tests {
             }
             .to_string(),
             HashTarget::Entry { path: long_path() }.to_string(),
+            mount_point_error(long_path().into(), "m").to_string(),
+            mount_point_error("a.pak".into(), &long_path()).to_string(),
         ];
 
         for message in shown {
             assert_message_clamps_long_path(&message);
         }
+    }
+
+    fn mount_point_error(archive: PathBuf, mount_point: &str) -> PaksmithError {
+        PaksmithError::MountPoint {
+            archive,
+            mount_point: mount_point.to_owned(),
+            fault: MountPointFault::EscapesRoot,
+        }
+    }
+
+    #[test]
+    fn mount_point_display_names_each_fault() {
+        let cases = [
+            (
+                MountPointFault::TooLong { len: 300, max: 256 },
+                "300 bytes, over the 256-byte limit",
+            ),
+            (
+                MountPointFault::NotEngineRelative,
+                "does not start with `../../../`",
+            ),
+            (
+                MountPointFault::EscapesRoot,
+                "has a `..` segment after the leading `../../../`",
+            ),
+            (
+                MountPointFault::InvalidSegment,
+                "has a `.` segment, or one holding `\\`, `:` or a control character",
+            ),
+        ];
+        for (fault, want) in cases {
+            assert_eq!(fault.to_string(), want);
+        }
+        assert_eq!(
+            mount_point_error("a/b.pak".into(), "../../../G/../").to_string(),
+            "invalid mount point `../../../G/../` in `a/b.pak`: has a `..` segment \
+             after the leading `../../../`"
+        );
     }
 
     /// A long entry path is clamped in every pak index fault message that
