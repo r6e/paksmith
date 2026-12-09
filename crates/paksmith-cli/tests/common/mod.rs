@@ -19,6 +19,23 @@ use paksmith_core::testing::wire::{write_fstring, write_legacy_footer, write_pak
 pub const FIXTURE_AES_KEY_HEX: &str =
     "94d25bc3aeb420e0be914edc9d5435a1eaab5f2864e09e94019ac205b727a7de";
 
+/// Length of a v8b pak footer, which starts with the 16-byte key GUID.
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "a footer of a few hundred bytes fits any usize"
+)]
+pub const V8B_FOOTER_LEN: usize =
+    paksmith_core::container::pak::version::FOOTER_SIZE_V8B_PLUS as usize;
+
+/// The v8b fixture `name`'s bytes with its footer's key GUID filled with
+/// `guid`.
+pub fn v8b_with_guid(name: &str, guid: u8) -> Vec<u8> {
+    let mut pak = std::fs::read(fixture_path(name)).unwrap();
+    let footer = pak.len() - V8B_FOOTER_LEN;
+    pak[footer..footer + 16].fill(guid);
+    pak
+}
+
 /// Repo-root `tests/fixtures/<name>` (two parents up from the crate
 /// manifest).
 pub fn fixture_path(name: &str) -> std::path::PathBuf {

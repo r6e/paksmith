@@ -7,7 +7,7 @@ use assert_cmd::Command;
 use tempfile::tempdir;
 
 mod common;
-use common::{add_pak_path_profile, fixture_path};
+use common::{add_pak_path_profile, fixture_path, v8b_with_guid};
 
 fn paksmith(config_dir: &std::path::Path) -> Command {
     let mut c = Command::cargo_bin("paksmith").unwrap();
@@ -601,4 +601,67 @@ fn list_shows_every_shadowed_copy() {
         assert_eq!(row["path"], "Content/x.bin", "{doc}");
         assert!(row["source"].as_str().unwrap().ends_with(pak), "{doc}");
     }
+}
+
+/// A profile `hero` keyed only for GUID `11…` whose `pak_paths` match, in
+/// mount order: `a.pak`, plaintext under that GUID; `b.pak`, plaintext under
+/// the zero GUID; `c.pak`, not a pak; and `d.pak`, an encrypted index under
+/// GUID `22…`.
+fn mixed_profile_set(cfg: &std::path::Path) -> tempfile::TempDir {
+    let paks = tempdir().unwrap();
+    for (name, bytes) in [
+        ("a.pak", v8b_with_guid("real_v8b_multi.pak", 0x11)),
+        (
+            "b.pak",
+            std::fs::read(fixture_path("real_v8b_multi.pak")).unwrap(),
+        ),
+        ("c.pak", b"not a pak".to_vec()),
+        ("d.pak", v8b_with_guid("real_v8b_encrypted_index.pak", 0x22)),
+    ] {
+        std::fs::write(paks.path().join(name), bytes).unwrap();
+    }
+    add_pak_path_profile(cfg, "hero", &paks.path().join("*.pak").to_string_lossy());
+    let _ = common::paksmith_table(cfg)
+        .args(["profile", "key", "add", "hero", "--key", &"ab".repeat(32)])
+        .args(["--guid", &"11".repeat(16)])
+        .assert()
+        .success();
+    paks
+}
+
+/// `paksmith --game hero <args>` over [`mixed_profile_set`] must exit 2 with
+/// no document and `b.pak`'s error, the first archive that won't open.
+fn assert_mixed_set_fails_fast(args: &[&std::ffi::OsStr]) {
+    let cfg = tempdir().unwrap();
+    let _paks = mixed_profile_set(cfg.path());
+    let out = paksmith(cfg.path())
+        .args(["--game", "hero", "--format", "json"])
+        .args(args)
+        .assert()
+        .code(2);
+    let out = out.get_output();
+    assert!(out.stdout.is_empty(), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.starts_with("paksmith: error: profile error: profile `hero` has no key for GUID"),
+        "{stderr}"
+    );
+}
+
+/// A profile-paks extract opens every archive before it writes, and the first
+/// one that won't open ends the run before the output directory is created.
+#[test]
+fn profile_set_extract_stops_at_the_first_archive_that_wont_open() {
+    let root = tempdir().unwrap();
+    let output = root.path().join("out");
+    assert_mixed_set_fails_fast(&["extract".as_ref(), "-o".as_ref(), output.as_os_str()]);
+    assert!(!output.exists());
+}
+
+/// `list` and `search` over a profile's archives stop at the first archive
+/// that won't open.
+#[test]
+fn profile_set_list_and_search_stop_at_the_first_archive_that_wont_open() {
+    assert_mixed_set_fails_fast(&["list".as_ref()]);
+    assert_mixed_set_fails_fast(&["search".as_ref(), "--type".as_ref(), "uasset".as_ref()]);
 }

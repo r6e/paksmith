@@ -9,7 +9,7 @@ mod common;
 use common::{
     HOSTILE_ENTRY, add_pak_path_profile, assert_closed_stdout_exits_clean, assert_envelope_first,
     assert_neutralized, assert_no_raw_json_hazards, finish_v5_pak, fixture_path, paksmith_table,
-    paksmith_unpinned, v5_record_with,
+    paksmith_unpinned, v5_record_with, v8b_with_guid,
 };
 
 /// Run `verify` on `paths` with `--format format`, expecting `code`.
@@ -403,10 +403,7 @@ fn a_profile_archive_whose_key_or_footer_fails_fails_alone() {
     let cfg = tempfile::tempdir().unwrap();
     let paks = tempfile::tempdir().unwrap();
     let pak = std::fs::read(fixture_path("real_v8b_multi.pak")).unwrap();
-    // A v8b footer is 221 bytes and starts with the key GUID.
-    let mut keyed = pak.clone();
-    let footer = keyed.len() - 221;
-    keyed[footer..footer + 16].fill(0x11);
+    let keyed = v8b_with_guid("real_v8b_multi.pak", 0x11);
     let _ = write(paks.path(), "a.pak", &keyed);
     let _ = write(paks.path(), "b.pak", &pak);
     let _ = write(paks.path(), "c.pak", b"not a pak");
