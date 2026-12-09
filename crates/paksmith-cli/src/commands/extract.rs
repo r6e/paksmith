@@ -31,11 +31,11 @@ pub(crate) const MAX_JOBS: i64 = 1024;
 pub(crate) struct ExtractArgs {
     /// Path to the .pak file. Optional when `--game`/`--detect` selects
     /// a profile with `pak_paths` patterns — then every matching
-    /// archive is extracted. Archives mount in sorted path order, and a
-    /// virtual path present in several archives extracts from the LAST
-    /// one only, matching UE's conventional alphabetical mount order
-    /// where later mounts override; shadowed copies are skipped, not
-    /// collisions.
+    /// archive is extracted. Archives mount in UE patch order (`_P`
+    /// patches after base archives, a higher `_N_P` after a lower one,
+    /// otherwise path order), and a virtual path present in several
+    /// archives extracts from the LAST one only; shadowed copies are
+    /// skipped, not collisions.
     ///
     /// Each archive is read under a read budget: an entry's first read is
     /// charged the part of the archive it can touch. A read whose charge
@@ -202,10 +202,9 @@ pub(crate) fn run(
     Ok(u8::from(summary.had_failures()))
 }
 
-/// Phase 1's yield: every source archive open, mounted in the sorted
-/// `sources` order (paks mount alphabetically and a later one overrides,
-/// the UE convention community references like FModel document), and the
-/// once-resolved parse inputs — the usmap and the engine-version hint
+/// Phase 1's yield: every source archive open, mounted in `sources` order
+/// (`mount_order` for a profile's archives; a later one overrides), and
+/// the once-resolved parse inputs — the usmap and the engine-version hint
 /// (#656).
 struct OpenedSources {
     inputs: paksmith_core::asset::ParseInputs,
