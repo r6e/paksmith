@@ -6,26 +6,115 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::{ContainerReader, EntryIntegrity, EntryMetadata};
-use crate::error::{AllocationContext, check_index_reserve, try_reserve_index};
+use crate::PaksmithError;
+use crate::error::{AllocationContext, MountPointFault, check_index_reserve, try_reserve_index};
 use crate::seams::PakSeam;
+use crate::untrusted::clamp_path;
 
-/// One archive in a [`MountedSet`]: a reader the caller opened, and the
-/// file it came from.
+/// Bytes a mount point may hold for [`Mount::at_mount_point`] to apply it.
+const MAX_MOUNT_POINT_BYTES: usize = 256;
+
+/// The `..` segments a mount point starts with, climbing from the
+/// engine's binaries directory to the root the rest of it names.
+const ENGINE_DEPTH: usize = 3;
+
+/// Test-only accessor for `MAX_MOUNT_POINT_BYTES`.
+#[cfg(feature = "__test_utils")]
+#[must_use]
+pub fn max_mount_point_bytes() -> usize {
+    MAX_MOUNT_POINT_BYTES
+}
+
+/// The virtual root `mount` names: empty, or segments each followed by
+/// `/`. Empty segments are skipped.
+fn virtual_root_of(mount: &str) -> Result<Box<str>, MountPointFault> {
+    if mount.len() > MAX_MOUNT_POINT_BYTES {
+        let (len, max) = (mount.len(), MAX_MOUNT_POINT_BYTES);
+        return Err(MountPointFault::TooLong { len, max });
+    }
+    let mut segments = mount.split('/').filter(|s| !s.is_empty());
+    for _ in 0..ENGINE_DEPTH {
+        if segments.next() != Some("..") {
+            return Err(MountPointFault::NotEngineRelative);
+        }
+    }
+    let mut root = String::new();
+    for segment in segments {
+        if segment == ".." {
+            return Err(MountPointFault::EscapesRoot);
+        }
+        if segment == "." || segment.contains(['\\', ':']) || segment.chars().any(char::is_control)
+        {
+            return Err(MountPointFault::InvalidSegment);
+        }
+        root.push_str(segment);
+        root.push('/');
+    }
+    Ok(root.into_boxed_str())
+}
+
+/// One archive in a [`MountedSet`]: a reader the caller opened, the file
+/// it came from, and the virtual root its paths sit under.
 #[derive(Clone)]
 pub struct Mount {
     source: PathBuf,
     reader: Arc<dyn ContainerReader>,
+    root: Box<str>,
 }
 
 impl Mount {
-    /// Pairs `reader` with `source`. Opens nothing: the key and the read
-    /// budget are the caller's, set when it opened `reader`.
+    /// Pairs `reader` with `source` at an empty virtual root, its mount
+    /// point unapplied. Opens nothing: the key and the read budget are the
+    /// caller's, set when it opened `reader`.
     #[must_use]
     pub fn new(source: impl Into<PathBuf>, reader: Arc<dyn ContainerReader>) -> Self {
         Self {
             source: source.into(),
             reader,
+            root: Box::default(),
         }
+    }
+
+    /// Pairs `reader` with `source` under the virtual root its
+    /// [`ContainerReader::mount_point`] names: the mount point without its
+    /// leading `../../../`, empty or ending in `/`. Opens nothing.
+    /// A [`MountedSet`] does not apply the root yet.
+    ///
+    /// # Errors
+    ///
+    /// [`PaksmithError::MountPoint`] when the mount point is over 256
+    /// bytes, does not start with three `..` segments, or has a further
+    /// `..`, a `.`, or a segment holding `\`, `:` or a control character.
+    pub fn at_mount_point(
+        source: impl Into<PathBuf>,
+        reader: Arc<dyn ContainerReader>,
+    ) -> crate::Result<Self> {
+        let source = source.into();
+        match virtual_root_of(reader.mount_point()) {
+            Ok(root) => Ok(Self {
+                source,
+                reader,
+                root,
+            }),
+            Err(fault) => Err(PaksmithError::MountPoint {
+                archive: source,
+                mount_point: clamp_path(reader.mount_point()).into_owned(),
+                fault,
+            }),
+        }
+    }
+
+    /// The virtual root the mount point names: empty, or ending in `/`.
+    #[must_use]
+    pub fn virtual_root(&self) -> &str {
+        &self.root
+    }
+
+    /// `path` without [`Self::virtual_root`]: the name this mount's reader
+    /// takes, or `None` when `path` is not under the root.
+    #[must_use]
+    pub fn member_path<'p>(&self, path: &'p str) -> Option<&'p str> {
+        path.strip_prefix(&*self.root)
     }
 
     /// The file this mount was opened from.
@@ -46,6 +135,7 @@ impl fmt::Debug for Mount {
         f.debug_struct("Mount")
             .field("source", &self.source)
             .field("format", &self.reader.format())
+            .field("root", &self.root)
             .finish_non_exhaustive()
     }
 }
@@ -172,7 +262,6 @@ mod tests {
     use std::io::Write;
 
     use super::*;
-    use crate::PaksmithError;
     use crate::container::{ContainerFormat, EntryFlags};
     use crate::digest::Sha1Digest;
 
@@ -408,12 +497,112 @@ mod tests {
         assert_eq!(first.source(), Path::new("first.pak"));
         assert_eq!(
             format!("{first:?}"),
-            r#"Mount { source: "first.pak", format: Pak, .. }"#
+            r#"Mount { source: "first.pak", format: Pak, root: "", .. }"#
         );
+
+        assert_eq!(first.virtual_root(), "");
+        assert_eq!(first.member_path("Game/a"), Some("Game/a"));
 
         let set = MountedSet::new(vec![first, mount("second.pak", "", &[])]);
         let sources: Vec<_> = set.mounts().iter().map(Mount::source).collect();
         assert_eq!(sources, [Path::new("first.pak"), Path::new("second.pak")]);
+    }
+
+    fn at(source: &str, mount: &'static str, paths: &[&'static str]) -> crate::Result<Mount> {
+        let paths = paths.to_vec();
+        let reader = PathsReader {
+            mount,
+            paths,
+            ..PathsReader::default()
+        };
+        Mount::at_mount_point(source, Arc::new(reader))
+    }
+
+    const MOUNT_POINTS: &[(&str, Result<&str, MountPointFault>)] = {
+        use MountPointFault::{EscapesRoot, InvalidSegment, NotEngineRelative};
+        &[
+            ("../../../", Ok("")),
+            ("../../..", Ok("")),
+            ("../../../Game/Content", Ok("Game/Content/")),
+            ("../../..//G//", Ok("G/")),
+            ("/../../../G/", Ok("G/")),
+            ("../../../.hidden/", Ok(".hidden/")),
+            ("", Err(NotEngineRelative)),
+            ("/", Err(NotEngineRelative)),
+            ("/Game/", Err(NotEngineRelative)),
+            ("../../", Err(NotEngineRelative)),
+            ("../mount/point/root/", Err(NotEngineRelative)),
+            ("..\\..\\..\\G\\", Err(NotEngineRelative)),
+            ("C:/x/", Err(NotEngineRelative)),
+            ("../../..x/", Err(NotEngineRelative)),
+            ("../../../../", Err(EscapesRoot)),
+            ("../../../a/../x/", Err(EscapesRoot)),
+            ("../../.././G/", Err(InvalidSegment)),
+            ("../../../G\\..\\x/", Err(InvalidSegment)),
+            ("../../../C:/", Err(InvalidSegment)),
+            ("../../../a\u{1}/", Err(InvalidSegment)),
+        ]
+    };
+
+    #[test]
+    fn mount_points_name_their_virtual_root() {
+        for (mount_point, want) in MOUNT_POINTS {
+            let got = virtual_root_of(mount_point);
+            assert_eq!(got.as_deref(), want.as_ref().map(|r| *r), "{mount_point:?}");
+        }
+    }
+
+    #[test]
+    fn mount_point_length_is_capped_before_other_rules() {
+        let max = MAX_MOUNT_POINT_BYTES;
+        let fill = |len: usize| format!("../../../{}", "a".repeat(len - 9));
+        let at_max = format!("{}/", &fill(max)[9..]);
+        assert_eq!(virtual_root_of(&fill(max)).as_deref(), Ok(at_max.as_str()));
+        let fault = Err(MountPointFault::TooLong { len: max + 1, max });
+        assert_eq!(virtual_root_of(&fill(max + 1)), fault);
+        assert_eq!(virtual_root_of(&"/".repeat(max + 1)), fault);
+    }
+
+    #[cfg(feature = "__test_utils")]
+    #[test]
+    fn max_mount_point_bytes_is_256() {
+        assert_eq!(max_mount_point_bytes(), 256);
+    }
+
+    #[test]
+    fn member_paths_strip_only_their_own_root() {
+        let game = at("g.pak", "../../../Game/", &[]).unwrap();
+        let other = at("o.pak", "../../../Other/x/", &[]).unwrap();
+        for (mount, own, foreign) in [(&game, "Game/", "Other/x/"), (&other, "Other/x/", "Game/")] {
+            assert_eq!(mount.virtual_root(), own);
+            assert_eq!(mount.member_path(&format!("{own}a/b")), Some("a/b"));
+            assert_eq!(mount.member_path(own), Some(""));
+            assert_eq!(mount.member_path(&format!("{foreign}a/b")), None);
+            assert_eq!(mount.member_path(own.trim_end_matches('/')), None);
+        }
+        assert_eq!(game.member_path("GameA"), None);
+    }
+
+    #[test]
+    fn at_mount_point_names_archive_and_mount() {
+        let long = String::leak(format!("../../../{}", "x".repeat(2000)));
+        let (len, max) = (2009, 256);
+        let faults = [
+            MountPointFault::NotEngineRelative,
+            MountPointFault::TooLong { len, max },
+        ];
+        for (mount_point, want) in ["/Game/", long].into_iter().zip(faults) {
+            let Err(PaksmithError::MountPoint {
+                archive,
+                mount_point: kept,
+                fault,
+            }) = at("bad.pak", mount_point, &[])
+            else {
+                panic!("{mount_point:.20}");
+            };
+            let want = (Path::new("bad.pak"), clamp_path(mount_point), want);
+            assert_eq!((archive.as_path(), kept.into(), fault), want);
+        }
     }
 
     /// Each reservation, armed in the order `winning_paths` makes them,
