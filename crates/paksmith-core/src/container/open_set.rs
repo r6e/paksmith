@@ -246,6 +246,10 @@ enum Disposition {
 
 /// Classify the error opening one archive failed with, `key_supplied`
 /// saying whether a key was given.
+///
+/// An I/O error skips the archive only when its kind describes the archive
+/// ([`io_error_describes_the_archive`]); any other kind, such as running
+/// out of memory or file handles, aborts.
 fn classify(error: &PaksmithError, key_supplied: bool) -> Disposition {
     let reason = match error {
         PaksmithError::Decryption { .. } if key_supplied => SkipReason::WrongKey,
