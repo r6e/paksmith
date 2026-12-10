@@ -87,7 +87,6 @@ pub mod index;
 pub mod version;
 pub use crypto::{AesKey, AesKeyHexError};
 
-use std::fs::File;
 use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::Mutex;
@@ -108,6 +107,7 @@ use crate::error::{
     IndexParseFault, IndexRegionKind, OffsetPastFileSizeKind, OverflowSite, PaksmithError,
     WireField, check_region_bounds,
 };
+use crate::regular_file::open_regular_file;
 use crate::seams::PakSeam;
 use crate::untrusted::clamp_path;
 
@@ -276,6 +276,9 @@ impl std::fmt::Debug for PakReader {
 impl PakReader {
     /// Open and parse a `.pak` file at the given path. Filesystem
     /// entry point; the symlink-warn defense-in-depth gate runs here.
+    /// A path that isn't a regular file (a directory, FIFO, socket or
+    /// device) is refused, without blocking on a FIFO, as
+    /// [`PaksmithError::Io`] of kind `InvalidInput`.
     ///
     /// For in-memory bytes (tests, fuzz harnesses, network sources),
     /// prefer [`Self::from_bytes`] or [`Self::from_reader`] — both
@@ -311,7 +314,8 @@ impl PakReader {
     /// works on an encrypted pak without a key — it is how `--game`
     /// resolution learns which key a pak needs before opening it.
     ///
-    /// Returns `None` for pre-v7 paks that have no GUID field.
+    /// Returns `None` for pre-v7 paks that have no GUID field. Refuses a
+    /// path that isn't a regular file as [`Self::open`] does.
     ///
     /// # Implementation note
     ///
@@ -324,14 +328,14 @@ impl PakReader {
         // Open the file and delegate entirely to PakFooter::read_from —
         // the same call used by from_reader_inner, so footer-seek logic
         // cannot drift between this helper and the open path.
-        let mut file = File::open(path.as_ref())?;
+        let mut file = open_regular_file(path.as_ref())?;
         let footer = PakFooter::read_from(&mut file)?;
         Ok(footer.encryption_key_guid().copied())
     }
 
     /// Shared filesystem entry point for [`Self::open`] /
     /// [`Self::open_with_key`]: the symlink-warn defense-in-depth gate,
-    /// the `File::open`, and the `Decryption { path: None }` →
+    /// the regular-file open, and the `Decryption { path: None }` →
     /// `Some(path)` diagnostic upgrade. The only difference between the
     /// two public callers is whether a key is threaded through.
     #[tracing::instrument(
@@ -352,11 +356,12 @@ impl PakReader {
         //
         // `symlink_metadata` returns the link's own metadata (does not
         // traverse), so a broken symlink still gets the warn before
-        // `File::open` surfaces the eventual NotFound via `#[from]
-        // io::Error`. There is a TOCTOU race window between the
-        // `symlink_metadata` check and `File::open`, but it is only
-        // exploitable by an attacker with write access to the parent
-        // directory — which is outside the threat model for this gate.
+        // `open_regular_file` surfaces the eventual NotFound via
+        // `#[from] io::Error`. There is a TOCTOU race window from the
+        // `symlink_metadata` check to that open (its fstat narrows it),
+        // but it is only exploitable by an attacker with write access to
+        // the parent directory — which is outside the threat model for
+        // this gate.
         if let Ok(metadata) = std::fs::symlink_metadata(path)
             && metadata.file_type().is_symlink()
         {
@@ -365,7 +370,7 @@ impl PakReader {
                 "opening pak via symbolic link; defense-in-depth: future daemon mode will require explicit opt-in"
             );
         }
-        let file = File::open(path)?;
+        let file = open_regular_file(path)?;
         // `from_reader_inner` emits `Decryption { path: None }` since it
         // has no filesystem path to attach. Upgrade `None` → the real
         // path so operators get a useful diagnostic on this code path.
@@ -4604,6 +4609,55 @@ mod tests {
             !logs_contain("opening pak via symbolic link"),
             "regular-file open should not emit the symlink warn"
         );
+    }
+
+    fn assert_not_a_regular_file(err: &PaksmithError) {
+        let PaksmithError::Io(e) = err else {
+            panic!("{err:?}");
+        };
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{e}");
+        assert!(e.to_string().ends_with("is not a regular file"), "{e}");
+    }
+
+    #[test]
+    fn open_and_the_footer_probe_refuse_a_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_not_a_regular_file(&PakReader::open(dir.path()).unwrap_err());
+        assert_not_a_regular_file(&PakReader::read_footer_guid(dir.path()).unwrap_err());
+    }
+
+    /// `open`'s error for the FIFO `fifo`. A reader blocked in the open is
+    /// released by opening the FIFO for writing, so a regression fails
+    /// rather than hangs.
+    #[cfg(unix)]
+    fn open_error_without_blocking<T: Send + 'static>(
+        fifo: &Path,
+        open: fn(&Path) -> crate::Result<T>,
+    ) -> PaksmithError {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let path = fifo.to_path_buf();
+        let _ = std::thread::spawn(move || tx.send(open(&path).err()));
+        let Ok(err) = rx.recv_timeout(std::time::Duration::from_secs(10)) else {
+            let _ = std::fs::OpenOptions::new().write(true).open(fifo);
+            panic!("blocked opening a FIFO");
+        };
+        err.expect("a FIFO must not open")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_and_the_footer_probe_refuse_a_fifo_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("f.pak");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        assert_not_a_regular_file(&open_error_without_blocking(&fifo, |p| PakReader::open(p)));
+        assert_not_a_regular_file(&open_error_without_blocking(&fifo, |p| {
+            PakReader::read_footer_guid(p)
+        }));
     }
 
     /// A failed reservation logs its `TryReserveError` with `?`, rather than
