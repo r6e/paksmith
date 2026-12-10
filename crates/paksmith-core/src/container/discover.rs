@@ -25,6 +25,44 @@ const ARCHIVE_EXTENSION: &[u8] = b"pak";
 /// The last extension of an IoStore table of contents, ASCII case ignored.
 const IOSTORE_TOC_EXTENSION: &[u8] = b"utoc";
 
+/// The OS error code for a symbolic-link loop, which `std` reports as
+/// `ErrorKind::FilesystemLoop`, a kind not yet stable to match on.
+const LINK_LOOP_CODE: Option<i32> = if cfg!(any(
+    all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "mips",
+            target_arch = "mips32r6",
+            target_arch = "mips64",
+            target_arch = "mips64r6"
+        )
+    ),
+    target_os = "illumos",
+    target_os = "solaris"
+)) {
+    Some(90)
+} else if cfg!(all(
+    target_os = "linux",
+    any(target_arch = "sparc", target_arch = "sparc64")
+)) {
+    Some(62)
+} else if cfg!(any(target_os = "linux", target_os = "android")) {
+    Some(40)
+} else if cfg!(any(
+    target_vendor = "apple",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "dragonfly"
+)) {
+    Some(62)
+} else if cfg!(windows) {
+    // ERROR_CANT_RESOLVE_FILENAME
+    Some(1921)
+} else {
+    None
+};
+
 /// Test-only accessor for `MAX_DISCOVERY_ENTRIES`.
 #[cfg(feature = "__test_utils")]
 #[must_use]
@@ -51,13 +89,18 @@ pub fn max_discovery_path_bytes() -> usize {
 #[non_exhaustive]
 pub struct DiscoveredArchives {
     /// Each regular file under the root whose last extension is `pak`,
-    /// ASCII case ignored, as the root joined with the names on disk. In
-    /// no particular order: sort them with [`mount_order`](super::mount_order),
-    /// then `dedup`, before opening them.
+    /// ASCII case ignored, as the root joined with the names on disk. A
+    /// symbolic link to a regular file is listed at its own path, so a
+    /// link and its target may both be listed: `dedup` doesn't collapse
+    /// them. In no particular order: sort them with
+    /// [`mount_order`](super::mount_order), then `dedup`, before opening
+    /// them.
     pub archives: Vec<PathBuf>,
     /// Each IoStore table of contents under the root (last extension
     /// `utoc`, ASCII case ignored, so `.o.utoc` too), which this version
-    /// finds but can't read yet. Sorted by path. Not left out for a fault.
+    /// finds but can't read yet. A symbolic link to a regular file is
+    /// listed at its own path, so a link and its target may both be
+    /// listed. Sorted by path. Not left out for a fault.
     pub unsupported: Vec<PathBuf>,
     /// A notice for each entry left out, sorted by path.
     pub skipped: Vec<DiscoverNotice>,
@@ -69,15 +112,24 @@ pub struct DiscoveredArchives {
 pub enum DiscoverReason {
     /// The entry, or the directory, couldn't be read.
     Unreadable,
+    /// The entry is a symbolic link (or a Windows junction) to a
+    /// directory, which discovery doesn't descend.
+    SymlinkedDirectory,
+    /// The entry is named like an archive but is neither a regular file
+    /// nor a directory (a FIFO, socket or device), or a link to one.
+    NotARegularFile,
 }
 
 impl DiscoverReason {
-    /// The reason's token: `unreadable`. Wire vocabulary: renaming one is
-    /// a breaking change.
+    /// The reason's token: `unreadable`, `symlinked_directory` or
+    /// `not_a_regular_file`. Wire vocabulary: renaming one is a breaking
+    /// change.
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Unreadable => "unreadable",
+            Self::SymlinkedDirectory => "symlinked_directory",
+            Self::NotARegularFile => "not_a_regular_file",
         }
     }
 }
@@ -112,13 +164,30 @@ impl DiscoverNotice {
 }
 
 /// Find the archives under `root`, a directory, descending its
-/// subdirectories. Symbolic links and special files below the root are
-/// passed over.
+/// subdirectories.
+///
+/// Below the root, a symbolic link to a regular file is listed at the
+/// link's path. A link to a directory, or a Windows junction, found while
+/// listing is not descended but left out with a
+/// [`DiscoverReason::SymlinkedDirectory`] notice. An entry named like an
+/// archive that is neither a regular file nor a directory (a FIFO, socket
+/// or device), or a link to one, is left out with a
+/// [`DiscoverReason::NotARegularFile`] notice, and a link named like one
+/// that can't be followed (dangling, or a loop) with a
+/// [`DiscoverReason::Unreadable`] notice; one named like an IoStore table
+/// of contents is passed over without a notice. Nothing found is opened
+/// for reading.
+///
+/// These checks are made when an entry is listed. A subdirectory swapped
+/// for a link to a directory after that is still read through the link,
+/// since `std` can't open a directory without following one; one swapped
+/// for a looping link is left out.
 ///
 /// A subdirectory or entry below the root that can't be read is left out
 /// with a [`DiscoverReason::Unreadable`] notice, also logged as a
 /// warning, when the I/O error's kind is one
-/// [`open_archives`](super::open_archives) leaves an archive out for.
+/// [`open_archives`](super::open_archives) leaves an archive out for, or
+/// the error is a symbolic-link loop.
 /// Archives already found in a subdirectory whose listing then fails are
 /// kept.
 ///
@@ -143,6 +212,47 @@ pub fn discover_archives(root: &Path) -> crate::Result<DiscoveredArchives> {
             path_bytes: MAX_DISCOVERY_PATH_BYTES,
         },
     )
+}
+
+/// Which list a regular file belongs in, by its name.
+#[derive(Debug, Clone, Copy)]
+enum Listing {
+    Archive,
+    Unsupported,
+}
+
+/// The list `path`'s last extension, ASCII case ignored, says it
+/// belongs in, if any.
+fn listing(path: &Path) -> Option<Listing> {
+    let extension = path.extension()?.as_encoded_bytes();
+    if extension.eq_ignore_ascii_case(ARCHIVE_EXTENSION) {
+        Some(Listing::Archive)
+    } else if extension.eq_ignore_ascii_case(IOSTORE_TOC_EXTENSION) {
+        Some(Listing::Unsupported)
+    } else {
+        None
+    }
+}
+
+/// Whether `error` is a symbolic-link loop.
+fn is_link_loop(error: &io::Error) -> bool {
+    LINK_LOOP_CODE.is_some_and(|code| error.raw_os_error() == Some(code))
+}
+
+/// Whether `error` describes the path it was raised for, so the walk
+/// leaves that path out rather than ending: a kind
+/// [`open_archives`](super::open_archives) leaves an archive out for, or a
+/// link loop.
+fn describes_the_path(error: &io::Error) -> bool {
+    super::io_error_describes_the_path(error.kind()) || is_link_loop(error)
+}
+
+/// Log that `path`, a link, is passed over without a notice.
+fn pass_over(path: &Path) {
+    tracing::debug!(
+        path = clamp_fs_path(path),
+        "link passed over during discovery"
+    );
 }
 
 /// The caps a walk applies.
@@ -243,12 +353,13 @@ impl<'a> Walk<'a> {
             if file_type.is_dir() {
                 self.descend(path, depth + 1)?;
             } else if file_type.is_file() {
-                self.list(path)?;
-            } else {
-                tracing::debug!(
-                    path = clamp_fs_path(&path),
-                    "entry not followed during discovery"
-                );
+                if let Some(listing) = listing(&path) {
+                    self.keep(path, listing)?;
+                }
+            } else if file_type.is_symlink() {
+                self.follow(path)?;
+            } else if matches!(listing(&path), Some(Listing::Archive)) {
+                self.skip(path, DiscoverReason::NotARegularFile, None)?;
             }
         }
         Ok(())
@@ -264,20 +375,54 @@ impl<'a> Walk<'a> {
         Ok(())
     }
 
-    /// Keep `path`, a regular file, if its name says it is an archive or
-    /// an IoStore table of contents.
-    fn list(&mut self, path: PathBuf) -> crate::Result<()> {
-        let Some(extension) = path.extension() else {
-            return Ok(());
-        };
-        let extension = extension.as_encoded_bytes();
-        if extension.eq_ignore_ascii_case(ARCHIVE_EXTENSION) {
-            self.charge(&path)?;
-            self.found.archives.push(path);
-        } else if extension.eq_ignore_ascii_case(IOSTORE_TOC_EXTENSION) {
-            self.charge(&path)?;
-            self.found.unsupported.push(path);
+    /// Keep `path`, a regular file, in the list its name says.
+    fn keep(&mut self, path: PathBuf, listing: Listing) -> crate::Result<()> {
+        self.charge(&path)?;
+        match listing {
+            Listing::Archive => self.found.archives.push(path),
+            Listing::Unsupported => self.found.unsupported.push(path),
         }
+        Ok(())
+    }
+
+    /// Keep or leave out `path`, a symbolic link, by what it points to,
+    /// never descending a directory.
+    fn follow(&mut self, path: PathBuf) -> crate::Result<()> {
+        let listing = listing(&path);
+        let target = match fs::metadata(&path) {
+            Ok(target) => target,
+            Err(e) => return self.unfollowable(path, listing, e),
+        };
+        if target.is_dir() {
+            return self.skip(path, DiscoverReason::SymlinkedDirectory, None);
+        }
+        match listing {
+            Some(listing) if target.is_file() => self.keep(path, listing),
+            Some(Listing::Archive) => self.skip(path, DiscoverReason::NotARegularFile, None),
+            _ => {
+                pass_over(&path);
+                Ok(())
+            }
+        }
+    }
+
+    /// Leave out `path`, a link `error` kept from being followed: with a
+    /// notice when it is named like an archive, else without one. The
+    /// error ends the walk instead, whatever the name, unless its kind
+    /// describes the link or it is a loop.
+    fn unfollowable(
+        &mut self,
+        path: PathBuf,
+        listing: Option<Listing>,
+        error: io::Error,
+    ) -> crate::Result<()> {
+        if !describes_the_path(&error) {
+            return Err(self.unreadable(&path, &error));
+        }
+        if matches!(listing, Some(Listing::Archive)) {
+            return self.skip(path, DiscoverReason::Unreadable, Some(error));
+        }
+        pass_over(&path);
         Ok(())
     }
 
@@ -296,14 +441,21 @@ impl<'a> Walk<'a> {
     }
 
     /// Leave `path` out as unreadable for `error`, or end the walk, naming
-    /// the path, when the error says nothing about it.
+    /// the path, when the error says nothing about it. A directory swapped
+    /// for a looping link after it was listed is left out; one swapped for
+    /// a link to a directory is read through it, the link checks being
+    /// made only when an entry is listed.
     fn leave_out(&mut self, path: PathBuf, error: io::Error) -> crate::Result<()> {
-        if !super::io_error_describes_the_path(error.kind()) {
-            let message = format!("reading `{}`: {error}", clamp_fs_path(&path));
-            let source = io::Error::new(error.kind(), message);
-            return Err(discovery(self.root, DiscoveryFault::Unreadable { source }));
+        if !describes_the_path(&error) {
+            return Err(self.unreadable(&path, &error));
         }
         self.skip(path, DiscoverReason::Unreadable, Some(error))
+    }
+
+    /// A failure reading `path` that ends the walk, naming the path.
+    fn unreadable(&self, path: &Path, e: &io::Error) -> PaksmithError {
+        let source = io::Error::new(e.kind(), format!("reading `{}`: {e}", clamp_fs_path(path)));
+        discovery(self.root, DiscoveryFault::Unreadable { source })
     }
 
     /// Log a warning that `path` is left out, then record its notice.
@@ -579,7 +731,28 @@ mod tests {
 
     #[test]
     fn reason_tokens_are_distinct_and_stable() {
-        assert_eq!(DiscoverReason::Unreadable.as_str(), "unreadable");
+        let tokens = [
+            DiscoverReason::Unreadable,
+            DiscoverReason::SymlinkedDirectory,
+            DiscoverReason::NotARegularFile,
+        ]
+        .map(DiscoverReason::as_str);
+        assert_eq!(
+            tokens,
+            ["unreadable", "symlinked_directory", "not_a_regular_file"]
+        );
+    }
+
+    /// The negative cases: no error, and a reason other than the first.
+    #[test]
+    fn a_notice_without_an_error_reports_none() {
+        let notice = DiscoverNotice {
+            path: "Paks/up".into(),
+            reason: DiscoverReason::SymlinkedDirectory,
+            error: None,
+        };
+        assert!(notice.error().is_none());
+        assert_eq!(notice.reason(), DiscoverReason::SymlinkedDirectory);
     }
 
     fn walk(root: &Path) -> Walk<'_> {
@@ -600,11 +773,24 @@ mod tests {
         assert_eq!(kind, Some(io::ErrorKind::PermissionDenied));
     }
 
+    /// `err` ended `walk`, under the root `Paks`, as an error of the
+    /// process: its kind kept, the path in its message clamped, nothing
+    /// left out.
+    fn assert_ended_the_walk(walk: Walk<'_>, err: PaksmithError, kind: io::ErrorKind) {
+        use crate::untrusted::test_support::assert_message_clamps_long_path;
+
+        assert_message_clamps_long_path(&err);
+        let (root, source) = unreadable(err);
+        assert_eq!(root, Path::new("Paks"));
+        assert_eq!(source.kind(), kind);
+        assert!(walk.finish().skipped.is_empty());
+    }
+
     /// An error that says nothing about the path ends the walk, keeping
     /// its kind and naming the path, clamped.
     #[test]
     fn an_error_of_the_process_ends_the_walk() {
-        use crate::untrusted::test_support::{assert_message_clamps_long_path, long_path};
+        use crate::untrusted::test_support::long_path;
 
         // EMFILE on unix; an unmapped raw code elsewhere.
         for error in [
@@ -614,11 +800,7 @@ mod tests {
             let kind = error.kind();
             let mut walk = walk(Path::new("Paks"));
             let err = walk.leave_out(long_path().into(), error).unwrap_err();
-            assert_message_clamps_long_path(&err);
-            let (root, source) = unreadable(err);
-            assert_eq!(root, Path::new("Paks"));
-            assert_eq!(source.kind(), kind);
-            assert!(walk.finish().skipped.is_empty());
+            assert_ended_the_walk(walk, err, kind);
         }
     }
 
@@ -754,5 +936,208 @@ mod tests {
         let kind = notice.error().map(io::Error::kind);
         assert_eq!(kind, Some(io::ErrorKind::InvalidFilename));
         root.close().unwrap();
+    }
+
+    const PASSED_OVER: &str = "link passed over during discovery";
+
+    fn notices(found: &DiscoveredArchives) -> Vec<(&Path, DiscoverReason)> {
+        found
+            .skipped
+            .iter()
+            .map(|n| (n.path(), n.reason()))
+            .collect()
+    }
+
+    #[cfg(unix)]
+    fn link(target: impl AsRef<Path>, at: &Path) {
+        std::os::unix::fs::symlink(target, at).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn fifo(at: &Path) {
+        let made = std::process::Command::new("mkfifo").arg(at).status();
+        assert!(made.unwrap().success());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_file_is_listed_at_the_link_path() {
+        let outside = tree(&["real.dat"]);
+        let root = tree(&[]);
+        link(outside.path().join("real.dat"), &root.path().join("l.pak"));
+        link(outside.path().join("real.dat"), &root.path().join("l.utoc"));
+        link(outside.path().join("real.dat"), &root.path().join("l.txt"));
+        let found = discover_archives(root.path()).unwrap();
+        assert_eq!(found.archives, joined(root.path(), &["l.pak"]));
+        assert_eq!(found.unsupported, joined(root.path(), &["l.utoc"]));
+        assert!(found.skipped.is_empty());
+    }
+
+    /// A link to a directory found while listing is not descended,
+    /// whatever its name, so a link back to the root ends rather than
+    /// loops, and one to the root's parent doesn't leave the tree.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_directory_is_left_out_not_descended() {
+        let root = tree(&["a.pak", "sub/"]);
+        link("..", &root.path().join("sub/up"));
+        link("../..", &root.path().join("sub/out"));
+        link("sub", &root.path().join("d.pak"));
+        let found = discover_archives(root.path()).unwrap();
+        assert_eq!(found.archives, joined(root.path(), &["a.pak"]));
+        let [d, out, up] = ["d.pak", "sub/out", "sub/up"].map(|name| root.path().join(name));
+        assert_eq!(
+            notices(&found),
+            [
+                (&*d, DiscoverReason::SymlinkedDirectory),
+                (&*out, DiscoverReason::SymlinkedDirectory),
+                (&*up, DiscoverReason::SymlinkedDirectory),
+            ]
+        );
+        assert!(found.skipped.iter().all(|n| n.error().is_none()));
+    }
+
+    /// A dangling or looping link named like an archive is left out with
+    /// a notice. One named otherwise, a table of contents included, gets
+    /// none.
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_or_looping_archive_link_is_unreadable() {
+        let root = tree(&[]);
+        link("missing", &root.path().join("ghost.pak"));
+        link("loop.pak", &root.path().join("loop.pak"));
+        link("missing", &root.path().join("ghost.txt"));
+        link("missing", &root.path().join("ghost.utoc"));
+        link("loop.utoc", &root.path().join("loop.utoc"));
+        let found = discover_archives(root.path()).unwrap();
+        assert_eq!(found.archives, Vec::<PathBuf>::new());
+        let (ghost, looping) = (root.path().join("ghost.pak"), root.path().join("loop.pak"));
+        assert_eq!(
+            notices(&found),
+            [
+                (&*ghost, DiscoverReason::Unreadable),
+                (&*looping, DiscoverReason::Unreadable),
+            ]
+        );
+        let kind = found.skipped[0].error().map(io::Error::kind);
+        assert_eq!(kind, Some(io::ErrorKind::NotFound));
+        let code = found.skipped[1].error().and_then(io::Error::raw_os_error);
+        assert_eq!(code, LINK_LOOP_CODE);
+    }
+
+    /// A link to a regular file not named like an archive, and a dangling
+    /// one, are passed over with a debug line and no notice.
+    #[cfg(unix)]
+    #[test]
+    #[tracing_test::traced_test]
+    fn a_link_passed_over_is_logged() {
+        let root = tree(&["target.dat"]);
+        link("target.dat", &root.path().join("to_file.txt"));
+        link("missing", &root.path().join("dangling.txt"));
+        let found = discover_archives(root.path()).unwrap();
+        assert!(found.skipped.is_empty());
+        for name in ["to_file.txt", "dangling.txt"] {
+            logs_assert(|lines: &[&str]| {
+                let logged = lines
+                    .iter()
+                    .any(|l| l.contains(PASSED_OVER) && l.contains(name));
+                logged.then_some(()).ok_or(format!("`{name}` not logged"))
+            });
+        }
+    }
+
+    #[test]
+    #[tracing_test::traced_test]
+    fn a_link_passed_over_is_logged_with_its_path_clamped() {
+        use crate::untrusted::test_support::{hostile_path, lines_clamped};
+
+        let mut walk = walk(Path::new("Paks"));
+        let error = io::Error::from(io::ErrorKind::NotFound);
+        walk.unfollowable(hostile_path("D").into(), None, error)
+            .unwrap();
+        assert!(walk.finish().skipped.is_empty());
+        logs_assert(lines_clamped(PASSED_OVER, "D"));
+    }
+
+    /// A directory swapped for a looping link between its listing and its
+    /// read is left out with a notice, as a looping link is.
+    #[test]
+    fn a_loop_reading_a_directory_leaves_it_out() {
+        let Some(code) = LINK_LOOP_CODE else {
+            eprintln!("skipped: no link-loop code on this platform");
+            return;
+        };
+        let mut walk = walk(Path::new("Paks"));
+        let error = io::Error::from_raw_os_error(code);
+        walk.leave_out("Paks/sub".into(), error).unwrap();
+        let [notice]: [DiscoverNotice; 1] = walk.finish().skipped.try_into().unwrap();
+        assert_eq!(notice.path(), Path::new("Paks/sub"));
+        assert_eq!(notice.reason(), DiscoverReason::Unreadable);
+        let code_kept = notice.error().and_then(io::Error::raw_os_error);
+        assert_eq!(code_kept, Some(code));
+    }
+
+    /// A link whose target can't be checked for a reason that says
+    /// nothing about the link ends the walk, whatever its name.
+    #[test]
+    fn an_error_of_the_process_following_a_link_ends_the_walk() {
+        use crate::untrusted::test_support::long_path;
+
+        for listing in [Some(Listing::Archive), Some(Listing::Unsupported), None] {
+            let mut walk = walk(Path::new("Paks"));
+            let error = io::Error::from(io::ErrorKind::OutOfMemory);
+            let err = walk
+                .unfollowable(long_path().into(), listing, error)
+                .unwrap_err();
+            assert_ended_the_walk(walk, err, io::ErrorKind::OutOfMemory);
+        }
+    }
+
+    /// A FIFO named like an archive, or a link to one, is left out
+    /// without being opened, which would block. One named like a table
+    /// of contents is passed over without a notice.
+    #[cfg(unix)]
+    #[test]
+    fn a_special_file_named_like_an_archive_is_left_out() {
+        let root = tree(&[]);
+        fifo(&root.path().join("pipe.pak"));
+        fifo(&root.path().join("pipe.utoc"));
+        fifo(&root.path().join("pipe"));
+        link("pipe", &root.path().join("to_pipe.pak"));
+        link("pipe", &root.path().join("to_pipe"));
+        link("pipe", &root.path().join("to_pipe.utoc"));
+        let found = discover_archives(root.path()).unwrap();
+        assert_eq!(found.archives, Vec::<PathBuf>::new());
+        assert_eq!(found.unsupported, Vec::<PathBuf>::new());
+        let pipe = root.path().join("pipe.pak");
+        let to_pipe = root.path().join("to_pipe.pak");
+        assert_eq!(
+            notices(&found),
+            [
+                (&*pipe, DiscoverReason::NotARegularFile),
+                (&*to_pipe, DiscoverReason::NotARegularFile),
+            ]
+        );
+        assert!(found.skipped.iter().all(|n| n.error().is_none()));
+    }
+
+    /// A junction needs no privilege to make, unlike a symbolic link.
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_is_left_out_not_descended() {
+        let root = tree(&["real/x.pak"]);
+        let junction = root.path().join("j");
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(root.path().join("real"))
+            .status();
+        assert!(made.unwrap().success());
+        let found = discover_archives(root.path()).unwrap();
+        assert_eq!(found.archives, joined(root.path(), &["real/x.pak"]));
+        assert_eq!(
+            notices(&found),
+            [(&*junction, DiscoverReason::SymlinkedDirectory)]
+        );
     }
 }
