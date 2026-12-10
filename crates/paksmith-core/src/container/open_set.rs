@@ -83,7 +83,7 @@ impl SkipNotice {
 /// What opening a set does with an archive that failed to open.
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "the set opener in the next change calls it")
+    allow(dead_code, reason = "the set opener in the next change calls it")
 )]
 #[derive(Debug, PartialEq, Eq)]
 enum Disposition {
@@ -103,7 +103,7 @@ enum Disposition {
 /// out of memory or file handles, aborts.
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "the set opener in the next change calls it")
+    allow(dead_code, reason = "the set opener in the next change calls it")
 )]
 fn classify(error: &PaksmithError, key_supplied: bool) -> Disposition {
     let reason = match error {
