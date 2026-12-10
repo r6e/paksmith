@@ -276,10 +276,7 @@ async fn selected_profile(store: &ProfileStore, id: &str) -> crate::Result<Selec
     let mut cache = load_cache_lenient();
     let cfg = RegistryConfig::load()?;
     let now = now_unix()?;
-    let fresh = cache
-        .as_ref()
-        .is_some_and(|c| !c.is_stale(now, cfg.staleness_hours) && c.get(id).is_some());
-    if !fresh {
+    if needs_fetch(cache.as_ref(), id, now, cfg.staleness_hours) {
         match try_fetch(&cfg, now).await {
             Ok(fetched) => {
                 // Best-effort save; don't propagate a save error.
@@ -297,6 +294,12 @@ async fn selected_profile(store: &ProfileStore, id: &str) -> crate::Result<Selec
         }
     }
     selected_profile_in(store, cache.as_ref(), id)
+}
+
+/// Whether [`selected_profile`] fetches the registry before looking `id` up:
+/// when there is no cache, it is stale at `now`, or it lacks `id`.
+fn needs_fetch(cache: Option<&RegistryCache>, id: &str, now: u64, staleness_hours: u64) -> bool {
+    cache.is_none_or(|c| c.is_stale(now, staleness_hours) || c.get(id).is_none())
 }
 
 /// The profile `id` names in `store`, else in `cache`, with no network.
@@ -1282,6 +1285,59 @@ mod tests {
         );
     }
 
+    /// A registry cache fetched at `FETCHED_AT` holding only `hero`.
+    fn hero_cache() -> RegistryCache {
+        RegistryCache {
+            fetched_at_unix: FETCHED_AT,
+            doc: crate::profile::registry::RegistryDoc {
+                profiles: vec![crate::profile::registry::RegistryProfile {
+                    id: "hero".into(),
+                    name: "Hero".into(),
+                    engine_version: None,
+                    keys: BTreeMap::new(),
+                    detect: None,
+                }],
+            },
+        }
+    }
+
+    const FETCHED_AT: u64 = 1_000_000;
+    const STALENESS_HOURS: u64 = 1;
+
+    #[test]
+    fn a_fresh_cache_holding_the_id_needs_no_fetch() {
+        let cache = hero_cache();
+        assert!(!needs_fetch(
+            Some(&cache),
+            "hero",
+            FETCHED_AT,
+            STALENESS_HOURS
+        ));
+    }
+
+    #[test]
+    fn a_stale_cache_needs_a_fetch_even_holding_the_id() {
+        let cache = hero_cache();
+        let later = FETCHED_AT + 3601;
+        assert!(needs_fetch(Some(&cache), "hero", later, STALENESS_HOURS));
+    }
+
+    #[test]
+    fn a_fresh_cache_lacking_the_id_needs_a_fetch() {
+        let cache = hero_cache();
+        assert!(needs_fetch(
+            Some(&cache),
+            "villain",
+            FETCHED_AT,
+            STALENESS_HOURS
+        ));
+    }
+
+    #[test]
+    fn no_cache_needs_a_fetch() {
+        assert!(needs_fetch(None, "hero", FETCHED_AT, STALENESS_HOURS));
+    }
+
     #[test]
     fn engine_version_parses_from_a_local_profile() {
         let mut store = hero_store_with_detect(None);
@@ -2092,14 +2148,22 @@ mod tests {
         );
     }
 
+    /// A selected local profile's set context answers with the profile's
+    /// keys and carries its mappings and engine version.
     #[test]
-    fn set_context_carries_a_local_profiles_parse_inputs() {
+    fn set_context_carries_a_local_profiles_keys_and_parse_inputs() {
         let mappings = MappingsSource::Path("/maps/hero.usmap".into());
         let mut store = hero_store_with_detect(Some(mappings.clone()));
-        store.profiles.get_mut("hero").unwrap().engine_version = Some("5.3".into());
+        let hero = store.profiles.get_mut("hero").unwrap();
+        hero.engine_version = Some("5.3".into());
+        let _ = hero
+            .keys
+            .insert(KeyGuid::from_bytes([0x11; 16]), AesKey::new([0xcd; 32]));
         let ctx = selected_profile_in(&store, None, "hero")
             .unwrap()
             .into_set_context("hero".into());
+        assert_eq!(set_key_hex(&ctx, Some([0x11; 16])), Some("cd".repeat(32)));
+        assert!(ctx.key_for(Some([0x22; 16])).is_err());
         let version = crate::asset::UeVersion::parse_lenient("5.3");
         assert!(version.is_some());
         assert_eq!(ctx.mappings, Some(mappings));
