@@ -402,6 +402,7 @@ impl SetOpenContext {
 /// As [`resolve_pak_context`], less its pak-footer errors: an unknown id is
 /// [`ProfileFault::ProfileNotFound`]; a `--detect` that isn't a directory
 /// or doesn't match one profile, and a store that won't load, fail too.
+#[tracing::instrument(level = "debug", name = "profile_resolve", skip_all)]
 pub async fn resolve_set_context(
     aes_key: Option<&AesKey>,
     game: Option<&str>,
@@ -1989,6 +1990,28 @@ mod tests {
                 .is_some_and(|p| p.contains("x.pak")),
             "profile_resolve carries the pak path"
         );
+    }
+
+    /// A set's resolution is the same operation boundary as one archive's,
+    /// and names no archive. The no-selector arm touches no store.
+    #[tokio::test]
+    async fn resolve_set_context_emits_a_profile_resolve_span_without_a_path() {
+        let rec = crate::test_spans::SpanRecorder::capture_until_async(
+            || async {
+                let _ = resolve_set_context(None, None, None)
+                    .await
+                    .expect("no-selector resolution");
+            },
+            |r| r.count("profile_resolve") == 1,
+        )
+        .await;
+        assert_eq!(
+            rec.count("profile_resolve"),
+            1,
+            "set resolution must emit exactly one profile_resolve span; got {:?}",
+            rec.names()
+        );
+        assert_eq!(rec.field("profile_resolve", "path"), None);
     }
 
     #[tokio::test]
