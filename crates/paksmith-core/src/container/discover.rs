@@ -500,6 +500,8 @@ impl<'a> Walk<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use crate::regular_file::test_support::make_fifo;
 
     /// A tempdir holding `paths`: a file each, or a directory for a path
     /// ending `/`.
@@ -917,17 +919,19 @@ mod tests {
         let name = "d".repeat(NAME_BYTES);
         let shallow = root.path().join(&name);
         fs::create_dir(&shallow).unwrap();
-        // A create on the full path fails once it passes PATH_MAX, so the
-        // deep levels are made relative to a directory still short of it.
-        let tail = vec![name.as_str(); LEVELS - 1].join("/");
-        let status = Command::new("mkdir")
-            .arg("-p")
-            .arg(&tail)
+        // A create on a path past PATH_MAX fails, so a shell makes each
+        // deep level by name and steps into it.
+        let status = Command::new("sh")
+            .arg("-c")
+            .arg(r#"for _ in $(seq "$1"); do mkdir "$2" && cd "$2" || exit 1; done"#)
+            .arg("sh")
+            .arg((LEVELS - 1).to_string())
+            .arg(&name)
             .current_dir(&shallow)
             .status()
             .unwrap();
-        assert!(status.success(), "mkdir -p: {status}");
-        let deep = shallow.join(&tail);
+        assert!(status.success(), "mkdir: {status}");
+        let deep = shallow.join(vec![name.as_str(); LEVELS - 1].join("/"));
 
         let found = discover_archives(root.path()).unwrap();
         assert_eq!(found.archives, joined(root.path(), &["x.pak"]));
@@ -956,12 +960,6 @@ mod tests {
     #[cfg(unix)]
     fn link(target: impl AsRef<Path>, at: &Path) {
         std::os::unix::fs::symlink(target, at).unwrap();
-    }
-
-    #[cfg(unix)]
-    fn fifo(at: &Path) {
-        let made = std::process::Command::new("mkfifo").arg(at).status();
-        assert!(made.unwrap().success());
     }
 
     #[cfg(unix)]
@@ -1120,9 +1118,9 @@ mod tests {
     #[test]
     fn a_special_file_named_like_an_archive_is_left_out() {
         let root = tree(&[]);
-        fifo(&root.path().join("pipe.pak"));
-        fifo(&root.path().join("pipe.utoc"));
-        fifo(&root.path().join("pipe"));
+        make_fifo(&root.path().join("pipe.pak"));
+        make_fifo(&root.path().join("pipe.utoc"));
+        make_fifo(&root.path().join("pipe"));
         link("pipe", &root.path().join("to_pipe.pak"));
         link("pipe", &root.path().join("to_pipe"));
         link("pipe", &root.path().join("to_pipe.utoc"));
