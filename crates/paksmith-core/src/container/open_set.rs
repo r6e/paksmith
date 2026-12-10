@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use super::{Mount, OpenOptions};
 use crate::error::{IndexParseFault, ProfileFault};
-use crate::untrusted::clamp_fs_path;
+use crate::untrusted::{clamp_fs_path, clamp_path};
 use crate::{AesKey, KeyGuid, PaksmithError};
 
 /// The archives [`open_archives`] opened, and those it left out.
@@ -43,9 +43,9 @@ pub struct OpenedArchives {
 /// the archive, which is `InvalidArgument`, `Internal`, an index
 /// allocation fault (`InvalidIndex` with `AllocationFailed` or
 /// `U64ExceedsPlatformUsize`), an `Io` error of a kind other than
-/// `NotFound`, `PermissionDenied`, `UnexpectedEof`, `InvalidData` or
-/// `IsADirectory` (running out of memory or file handles, say), or a
-/// variant this version doesn't classify.
+/// `NotFound`, `PermissionDenied`, `UnexpectedEof`, `InvalidData`,
+/// `IsADirectory` or `NotADirectory` (running out of memory or file
+/// handles, say), or a variant this version doesn't classify.
 /// No archive opening is not an error; the caller decides what it means.
 pub fn open_archives<F>(
     sources: &[PathBuf],
@@ -147,7 +147,7 @@ impl OpenedArchives {
             archive = clamp_fs_path(source),
             reason = reason.as_str(),
             guid = guid.map(|g| KeyGuid::from_bytes(g).to_hex()),
-            error = error.to_string(),
+            error = clamp_path(&error.to_string()).into_owned(),
             "archive skipped"
         );
         self.skipped.push(SkipNotice {
@@ -269,8 +269,8 @@ fn classify(error: &PaksmithError, key_supplied: bool) -> Disposition {
 }
 
 /// Whether an I/O error of `kind` is about the archive (missing,
-/// unreadable to this user, truncated, malformed, a directory) rather than
-/// about the process.
+/// unreadable to this user, truncated, malformed, a directory, under a
+/// path component that is a file) rather than about the process.
 fn io_error_describes_the_archive(kind: io::ErrorKind) -> bool {
     matches!(
         kind,
@@ -279,6 +279,7 @@ fn io_error_describes_the_archive(kind: io::ErrorKind) -> bool {
             | io::ErrorKind::UnexpectedEof
             | io::ErrorKind::InvalidData
             | io::ErrorKind::IsADirectory
+            | io::ErrorKind::NotADirectory
     )
 }
 
@@ -290,6 +291,7 @@ mod tests {
         AllocationContext, BoundsUnit, HashTarget, InvalidFooterFault, MountPointFault,
         ProfileFault, WireField,
     };
+    use crate::untrusted::test_support::{hostile_path, lines_clamped};
 
     fn index_fault(fault: IndexParseFault) -> PaksmithError {
         PaksmithError::InvalidIndex { fault }
@@ -348,6 +350,7 @@ mod tests {
             PaksmithError::Io(io::Error::from(io::ErrorKind::InvalidData)),
             PaksmithError::Io(io::Error::from(io::ErrorKind::PermissionDenied)),
             PaksmithError::Io(io::Error::from(io::ErrorKind::IsADirectory)),
+            PaksmithError::Io(io::Error::from(io::ErrorKind::NotADirectory)),
             PaksmithError::MountPoint {
                 archive: "a.pak".into(),
                 mount_point: "x".into(),
@@ -487,10 +490,10 @@ mod tests {
         }
     }
 
-    fn no_key_for_guid() -> PaksmithError {
+    fn no_key_for_guid(id: &str) -> PaksmithError {
         PaksmithError::Profile {
             fault: ProfileFault::NoKeyForGuid {
-                id: "hero".into(),
+                id: id.into(),
                 guid: "00".repeat(16),
             },
         }
@@ -574,6 +577,18 @@ mod tests {
         assert!(!logs_contain("171, 171"));
     }
 
+    /// The skip's logged error is bounded: a `NoKeyForGuid` naming an
+    /// overlong profile id is cut, its tail never logged.
+    #[test]
+    #[tracing_test::traced_test]
+    fn a_skips_logged_error_is_clamped() {
+        let sources = [fixture("real_v8b_encrypted_index.pak")];
+        let id = hostile_path("I");
+        let notice = only_skip(open_all(&sources, || Err(no_key_for_guid(&id))).unwrap());
+        assert_eq!(notice.reason(), SkipReason::NoKey);
+        logs_assert(lines_clamped("archive skipped", "I"));
+    }
+
     /// No key for the GUID still mounts an archive whose index isn't
     /// encrypted, pre-v7 included, and one whose entries alone are.
     #[test]
@@ -583,7 +598,7 @@ mod tests {
             fixture("real_v3_minimal.pak"),
             fixture("real_v8b_encrypted_entries.pak"),
         ];
-        let opened = open_all(&sources, || Err(no_key_for_guid())).unwrap();
+        let opened = open_all(&sources, || Err(no_key_for_guid("hero"))).unwrap();
         assert_eq!(
             mounted(&opened),
             sources.iter().map(PathBuf::as_path).collect::<Vec<_>>()
@@ -594,7 +609,7 @@ mod tests {
     #[test]
     fn no_key_for_the_guid_leaves_out_an_encrypted_index_with_that_error() {
         let sources = [fixture("real_v8b_encrypted_index.pak")];
-        let notice = only_skip(open_all(&sources, || Err(no_key_for_guid())).unwrap());
+        let notice = only_skip(open_all(&sources, || Err(no_key_for_guid("hero"))).unwrap());
         assert_eq!(
             (notice.reason(), notice.guid()),
             (SkipReason::NoKey, Some([0; 16]))
@@ -622,7 +637,7 @@ mod tests {
             let index = usize::try_from(index).unwrap();
             pak[index..index + 4].copy_from_slice(&i32::MAX.to_le_bytes());
         });
-        let notice = only_skip(open_all(&[pak], || Err(no_key_for_guid())).unwrap());
+        let notice = only_skip(open_all(&[pak], || Err(no_key_for_guid("hero"))).unwrap());
         assert_eq!(notice.reason(), SkipReason::Unreadable);
         assert!(
             matches!(notice.error(), PaksmithError::InvalidIndex { .. }),
