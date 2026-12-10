@@ -915,7 +915,9 @@ out with a notice. These checks are made when an entry is listed: a
 subdirectory swapped for a link to a directory after that is still read
 through the link, since Rust's standard library can't open a directory
 without following one, while one swapped for a looping link is left out.
-An entry named like an archive that is neither a regular file nor a
+paksmith recognizes a loop by its OS error code on Linux, Android, Apple
+platforms, the BSDs, illumos, Solaris and Windows; elsewhere a looping
+link ends the walk. An entry named like an archive that is neither a regular file nor a
 directory, a FIFO say, is left out with a notice and never opened. A
 subdirectory or entry it can't read, including one whose path is longer
 than the platform allows, is left out with a notice, while a failure
