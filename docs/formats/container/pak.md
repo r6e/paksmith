@@ -917,8 +917,8 @@ through the link, since Rust's standard library can't open a directory
 without following one, while one swapped for a looping link is left out.
 An entry named like an archive that is neither a regular file nor a
 directory, a FIFO say, is left out with a notice and never opened. A
-subdirectory or entry it can't read, one whose path is longer than the
-platform allows included, is left out with a notice, while a failure
+subdirectory or entry it can't read, including one whose path is longer
+than the platform allows, is left out with a notice, while a failure
 that says nothing about the entry, such as running out of file handles,
 ends the walk, as does any failure reading the root. The archives come
 back in no order; `mount_order`, above, gives them one.
