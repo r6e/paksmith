@@ -228,50 +228,55 @@ pub async fn resolve_pak_context(
     if let Some(k) = aes_key {
         return explicit_key_context(k, game, detect);
     }
-    // Effective profile id: --game (explicit) wins over --detect (auto).
-    let id: String = if let Some(g) = game {
+    let Some(id) = selected_id(game, detect)? else {
+        return Ok(ProfileParseSources::default().into_context(None));
+    };
+    let store = ProfileStore::load()?;
+    let pak_guid = PakReader::read_footer_guid(path)?;
+    let profile = selected_profile(&store, &id).await?;
+    Ok(profile
+        .inputs
+        .into_context(resolve_within(&profile.keys, &id, pak_guid)?))
+}
+
+/// The profile id `--game` or `--detect` selects: `--game` wins, `--detect`
+/// needs a directory and one detection match, and neither gives `None`.
+fn selected_id(game: Option<&str>, detect: Option<&Path>) -> crate::Result<Option<String>> {
+    if let Some(g) = game {
         if detect.is_some() {
             tracing::debug!("--game overrides --detect");
         }
-        g.to_string()
-    } else if let Some(dir) = detect {
-        if !dir.is_dir() {
-            return Err(PaksmithError::InvalidArgument {
-                arg: "--detect",
-                reason: format!("not a directory: {}", dir.display()),
-            });
-        }
-        unique_detect_id(detect_matches(dir)?, dir)?
-    } else {
-        return Ok(ProfileParseSources::default().into_context(None));
-    };
-    let id = id.as_str();
-
-    let store = ProfileStore::load()?;
-    let pak_guid = PakReader::read_footer_guid(path)?;
-
-    // 1. Local profiles.toml wins — no network ever when the id is local.
-    if let Some(profile) = store.profiles.get(id) {
-        // Through `from_resolved` like every other site: the mapping
-        // from a resolved profile to its parse inputs lives in exactly
-        // one place (a duplicated arm here is what let the registry
-        // `--detect` path silently drop the engine version).
-        let inputs = ProfileParseSources::from_resolved(&ResolvedProfile::Local(profile), id);
-        return Ok(inputs.into_context(resolve_within(&profile.keys, id, pak_guid)?));
+        return Ok(Some(g.to_string()));
     }
+    let Some(dir) = detect else {
+        return Ok(None);
+    };
+    if !dir.is_dir() {
+        return Err(PaksmithError::InvalidArgument {
+            arg: "--detect",
+            reason: format!("not a directory: {}", dir.display()),
+        });
+    }
+    unique_detect_id(detect_matches(dir)?, dir).map(Some)
+}
 
-    // 2. Determine whether the cache is fresh enough to skip a fetch.
+/// A selected profile's keys and the parse inputs it contributes.
+struct SelectedProfile {
+    keys: BTreeMap<KeyGuid, AesKey>,
+    inputs: ProfileParseSources,
+}
+
+/// The profile `id` names: from the local store with no network, otherwise
+/// from the registry cache, fetched first when it is missing, stale or lacks
+/// `id`. A failed fetch only warns, leaving the cache as it was.
+async fn selected_profile(store: &ProfileStore, id: &str) -> crate::Result<SelectedProfile> {
+    if store.profiles.contains_key(id) {
+        return selected_profile_in(store, None, id);
+    }
     let mut cache = load_cache_lenient();
     let cfg = RegistryConfig::load()?;
     let now = now_unix()?;
-    let fresh = cache
-        .as_ref()
-        .is_some_and(|c| !c.is_stale(now, cfg.staleness_hours) && c.get(id).is_some());
-
-    // 3. Auto-fetch when the id is absent locally AND the cache is missing/stale
-    //    or doesn't contain this id. On fetch failure, keep the existing cache
-    //    (stale or absent) and warn — do not propagate the error.
-    if !fresh {
+    if needs_fetch(cache.as_ref(), id, now, cfg.staleness_hours) {
         match try_fetch(&cfg, now).await {
             Ok(fetched) => {
                 // Best-effort save; don't propagate a save error.
@@ -288,19 +293,33 @@ pub async fn resolve_pak_context(
             }
         }
     }
+    selected_profile_in(store, cache.as_ref(), id)
+}
 
-    // 4. Resolve id from local store + cache. `resolve_profile_layered` tries
-    //    local first (already handled above, so local always misses here), then
-    //    the cache.
-    match resolve_profile_layered(&store, cache.as_ref(), id) {
-        Some(p) => {
-            let key = resolve_within(p.keys(), id, pak_guid)?;
-            Ok(ProfileParseSources::from_resolved(&p, id).into_context(key))
-        }
-        None => Err(PaksmithError::Profile {
+/// Whether [`selected_profile`] fetches the registry before looking `id` up:
+/// when there is no cache, it is stale at `now`, or it lacks `id`.
+fn needs_fetch(cache: Option<&RegistryCache>, id: &str, now: u64, staleness_hours: u64) -> bool {
+    cache.is_none_or(|c| c.is_stale(now, staleness_hours) || c.get(id).is_none())
+}
+
+/// The profile `id` names in `store`, else in `cache`, with no network.
+///
+/// # Errors
+///
+/// `ProfileNotFound` when neither holds `id`.
+fn selected_profile_in(
+    store: &ProfileStore,
+    cache: Option<&RegistryCache>,
+    id: &str,
+) -> crate::Result<SelectedProfile> {
+    resolve_profile_layered(store, cache, id)
+        .map(|p| SelectedProfile {
+            keys: p.keys().clone(),
+            inputs: ProfileParseSources::from_resolved(&p, id),
+        })
+        .ok_or_else(|| PaksmithError::Profile {
             fault: ProfileFault::ProfileNotFound { id: id.to_string() },
-        }),
-    }
+        })
 }
 
 /// A profile-paks selection (issue #655): the profile id plus its
@@ -511,11 +530,7 @@ fn named_profile_inputs_in(
     cache: Option<&RegistryCache>,
     id: &str,
 ) -> crate::Result<ProfileParseSources> {
-    resolve_profile_layered(store, cache, id)
-        .map(|p| ProfileParseSources::from_resolved(&p, id))
-        .ok_or_else(|| PaksmithError::Profile {
-            fault: ProfileFault::ProfileNotFound { id: id.to_string() },
-        })
+    selected_profile_in(store, cache, id).map(|p| p.inputs)
 }
 
 /// The parse-affecting state a selected profile contributes (#651
@@ -1147,6 +1162,59 @@ mod tests {
                 .mappings,
             None
         );
+    }
+
+    /// A registry cache fetched at `FETCHED_AT` holding only `hero`.
+    fn hero_cache() -> RegistryCache {
+        RegistryCache {
+            fetched_at_unix: FETCHED_AT,
+            doc: crate::profile::registry::RegistryDoc {
+                profiles: vec![crate::profile::registry::RegistryProfile {
+                    id: "hero".into(),
+                    name: "Hero".into(),
+                    engine_version: None,
+                    keys: BTreeMap::new(),
+                    detect: None,
+                }],
+            },
+        }
+    }
+
+    const FETCHED_AT: u64 = 1_000_000;
+    const STALENESS_HOURS: u64 = 1;
+
+    #[test]
+    fn a_fresh_cache_holding_the_id_needs_no_fetch() {
+        let cache = hero_cache();
+        assert!(!needs_fetch(
+            Some(&cache),
+            "hero",
+            FETCHED_AT,
+            STALENESS_HOURS
+        ));
+    }
+
+    #[test]
+    fn a_stale_cache_needs_a_fetch_even_holding_the_id() {
+        let cache = hero_cache();
+        let later = FETCHED_AT + 3601;
+        assert!(needs_fetch(Some(&cache), "hero", later, STALENESS_HOURS));
+    }
+
+    #[test]
+    fn a_fresh_cache_lacking_the_id_needs_a_fetch() {
+        let cache = hero_cache();
+        assert!(needs_fetch(
+            Some(&cache),
+            "villain",
+            FETCHED_AT,
+            STALENESS_HOURS
+        ));
+    }
+
+    #[test]
+    fn no_cache_needs_a_fetch() {
+        assert!(needs_fetch(None, "hero", FETCHED_AT, STALENESS_HOURS));
     }
 
     #[test]
@@ -1856,5 +1924,45 @@ mod tests {
             err.is_err(),
             "populated map without a match must stay Err(NoKeyForGuid)"
         );
+    }
+
+    /// `--game` wins without looking at the `--detect` directory.
+    #[test]
+    fn selected_id_prefers_game_over_detect() {
+        let got = selected_id(Some("hero"), Some(Path::new("/nonexistent/install"))).unwrap();
+        assert_eq!(got.as_deref(), Some("hero"));
+    }
+
+    #[test]
+    fn selected_id_without_a_selector_is_none() {
+        assert_eq!(selected_id(None, None).unwrap(), None);
+    }
+
+    #[test]
+    fn selected_id_refuses_a_detect_path_that_is_not_a_directory() {
+        let err = selected_id(None, Some(Path::new("/nonexistent/install"))).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                PaksmithError::InvalidArgument {
+                    arg: "--detect",
+                    ..
+                }
+            ),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn selected_profile_in_carries_the_profiles_keys() {
+        let mut store = hero_store_with_detect(None);
+        let hex = "ab".repeat(32);
+        let _ = store.profiles.get_mut("hero").unwrap().keys.insert(
+            KeyGuid::from_bytes([0x11; 16]),
+            crate::AesKey::from_hex(&hex).unwrap(),
+        );
+        let got = selected_profile_in(&store, None, "hero").unwrap();
+        let keys: Vec<_> = got.keys.iter().map(|(g, k)| (*g, k.to_hex())).collect();
+        assert_eq!(keys, [(KeyGuid::from_bytes([0x11; 16]), hex)]);
     }
 }
