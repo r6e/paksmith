@@ -276,10 +276,7 @@ async fn selected_profile(store: &ProfileStore, id: &str) -> crate::Result<Selec
     let mut cache = load_cache_lenient();
     let cfg = RegistryConfig::load()?;
     let now = now_unix()?;
-    let fresh = cache
-        .as_ref()
-        .is_some_and(|c| !c.is_stale(now, cfg.staleness_hours) && c.get(id).is_some());
-    if !fresh {
+    if needs_fetch(cache.as_ref(), id, now, cfg.staleness_hours) {
         match try_fetch(&cfg, now).await {
             Ok(fetched) => {
                 // Best-effort save; don't propagate a save error.
@@ -297,6 +294,12 @@ async fn selected_profile(store: &ProfileStore, id: &str) -> crate::Result<Selec
         }
     }
     selected_profile_in(store, cache.as_ref(), id)
+}
+
+/// Whether [`selected_profile`] fetches the registry before looking `id` up:
+/// when there is no cache, it is stale at `now`, or it lacks `id`.
+fn needs_fetch(cache: Option<&RegistryCache>, id: &str, now: u64, staleness_hours: u64) -> bool {
+    cache.is_none_or(|c| c.is_stale(now, staleness_hours) || c.get(id).is_none())
 }
 
 /// The profile `id` names in `store`, else in `cache`, with no network.
@@ -1280,6 +1283,59 @@ mod tests {
                 .mappings,
             None
         );
+    }
+
+    /// A registry cache fetched at `FETCHED_AT` holding only `hero`.
+    fn hero_cache() -> RegistryCache {
+        RegistryCache {
+            fetched_at_unix: FETCHED_AT,
+            doc: crate::profile::registry::RegistryDoc {
+                profiles: vec![crate::profile::registry::RegistryProfile {
+                    id: "hero".into(),
+                    name: "Hero".into(),
+                    engine_version: None,
+                    keys: BTreeMap::new(),
+                    detect: None,
+                }],
+            },
+        }
+    }
+
+    const FETCHED_AT: u64 = 1_000_000;
+    const STALENESS_HOURS: u64 = 1;
+
+    #[test]
+    fn a_fresh_cache_holding_the_id_needs_no_fetch() {
+        let cache = hero_cache();
+        assert!(!needs_fetch(
+            Some(&cache),
+            "hero",
+            FETCHED_AT,
+            STALENESS_HOURS
+        ));
+    }
+
+    #[test]
+    fn a_stale_cache_needs_a_fetch_even_holding_the_id() {
+        let cache = hero_cache();
+        let later = FETCHED_AT + 3601;
+        assert!(needs_fetch(Some(&cache), "hero", later, STALENESS_HOURS));
+    }
+
+    #[test]
+    fn a_fresh_cache_lacking_the_id_needs_a_fetch() {
+        let cache = hero_cache();
+        assert!(needs_fetch(
+            Some(&cache),
+            "villain",
+            FETCHED_AT,
+            STALENESS_HOURS
+        ));
+    }
+
+    #[test]
+    fn no_cache_needs_a_fetch() {
+        assert!(needs_fetch(None, "hero", FETCHED_AT, STALENESS_HOURS));
     }
 
     #[test]
