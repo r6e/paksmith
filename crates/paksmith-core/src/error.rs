@@ -352,6 +352,15 @@ pub enum PaksmithError {
         /// Structured category + payload.
         fault: ProfileFault,
     },
+
+    /// Finding the archives under a directory failed.
+    #[error("cannot discover archives under `{}`: {fault}", clamp_fs_path(.root))]
+    Discovery {
+        /// The directory searched.
+        root: PathBuf,
+        /// What went wrong.
+        fault: DiscoveryFault,
+    },
 }
 
 /// Structured category + payload for [`PaksmithError::InvalidFooter`].
@@ -1262,10 +1271,7 @@ impl PaksmithError {
             Self::IntegrityStripped { target } => Self::IntegrityStripped {
                 target: target.clone(),
             },
-            Self::Io(e) => Self::Io(e.raw_os_error().map_or_else(
-                || io::Error::new(e.kind(), e.to_string()),
-                io::Error::from_raw_os_error,
-            )),
+            Self::Io(e) => Self::Io(replay_io(e)),
             Self::Internal { context } => Self::Internal {
                 context: context.clone(),
             },
@@ -1274,6 +1280,10 @@ impl PaksmithError {
             },
             Self::Profile { fault } => Self::Profile {
                 fault: fault.clone(),
+            },
+            Self::Discovery { root, fault } => Self::Discovery {
+                root: root.clone(),
+                fault: fault.replay(),
             },
         }
     }
@@ -1349,6 +1359,63 @@ pub enum MountPointFault {
     /// A segment is `.`, or holds `\`, `:` or a control character.
     #[error("has a `.` segment, or one holding `\\`, `:` or a control character")]
     InvalidSegment,
+}
+
+/// Why [`PaksmithError::Discovery`] failed.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum DiscoveryFault {
+    /// The root isn't a directory.
+    #[error("not a directory")]
+    NotADirectory,
+    /// The root couldn't be read, or a read below it failed.
+    #[error("unreadable: {source}")]
+    Unreadable {
+        /// The I/O error.
+        source: io::Error,
+    },
+    /// The tree holds more directory entries than the cap.
+    #[error("more than {cap} directory entries")]
+    TooManyEntries {
+        /// The cap.
+        cap: usize,
+    },
+    /// The tree nests directories deeper than the cap below the root.
+    #[error("directories nested deeper than {cap}")]
+    TooDeep {
+        /// The cap.
+        cap: usize,
+    },
+    /// The paths discovery has queued or kept total more bytes than the cap.
+    #[error("more than {cap} bytes of paths")]
+    TooManyPathBytes {
+        /// The cap.
+        cap: usize,
+    },
+}
+
+impl DiscoveryFault {
+    /// An owned copy, as [`PaksmithError::replay`] makes one.
+    fn replay(&self) -> Self {
+        match self {
+            Self::NotADirectory => Self::NotADirectory,
+            Self::Unreadable { source } => Self::Unreadable {
+                source: replay_io(source),
+            },
+            Self::TooManyEntries { cap } => Self::TooManyEntries { cap: *cap },
+            Self::TooDeep { cap } => Self::TooDeep { cap: *cap },
+            Self::TooManyPathBytes { cap } => Self::TooManyPathBytes { cap: *cap },
+        }
+    }
+}
+
+/// A copy of `e` with its `ErrorKind`, message and OS error code, but
+/// not an inner error, which `io::Error` cannot clone.
+fn replay_io(e: &io::Error) -> io::Error {
+    e.raw_os_error().map_or_else(
+        || io::Error::new(e.kind(), e.to_string()),
+        io::Error::from_raw_os_error,
+    )
 }
 
 /// Structured category + payload for [`PaksmithError::Profile`].
@@ -6224,6 +6291,37 @@ mod tests {
         }
     }
 
+    #[test]
+    fn replay_keeps_a_discovery_fault_and_its_io_error() {
+        fn io_detail(err: &PaksmithError) -> Option<(io::ErrorKind, Option<i32>)> {
+            match err {
+                PaksmithError::Discovery {
+                    fault: DiscoveryFault::Unreadable { source },
+                    ..
+                } => Some((source.kind(), source.raw_os_error())),
+                _ => None,
+            }
+        }
+
+        let faults = [
+            DiscoveryFault::NotADirectory,
+            DiscoveryFault::TooManyEntries { cap: 3 },
+            DiscoveryFault::TooDeep { cap: 32 },
+            DiscoveryFault::TooManyPathBytes { cap: 64 },
+            DiscoveryFault::Unreadable {
+                source: io::Error::from_raw_os_error(13),
+            },
+            DiscoveryFault::Unreadable {
+                source: io::Error::new(io::ErrorKind::OutOfMemory, "reading `Paks/a`"),
+            },
+        ];
+        for err in faults.map(discovery_error) {
+            let replayed = err.replay();
+            assert_eq!(replayed.to_string(), err.to_string());
+            assert_eq!(io_detail(&replayed), io_detail(&err), "{err}");
+        }
+    }
+
     /// `with_index_path` MUST preserve any path the inner fault
     /// already carries. The FDI walk is one of potentially several
     /// future enrichment boundaries; if a deeper layer happens to
@@ -6696,12 +6794,70 @@ mod tests {
             .to_string(),
             HashTarget::Entry { path: long_path() }.to_string(),
             mount_point_error(long_path().into(), "m").to_string(),
+            PaksmithError::Discovery {
+                root: long_path().into(),
+                fault: DiscoveryFault::NotADirectory,
+            }
+            .to_string(),
             mount_point_error("a.pak".into(), &long_path()).to_string(),
         ];
 
         for message in shown {
             assert_message_clamps_long_path(&message);
         }
+    }
+
+    fn discovery_error(fault: DiscoveryFault) -> PaksmithError {
+        PaksmithError::Discovery {
+            root: "Game/Paks".into(),
+            fault,
+        }
+    }
+
+    #[test]
+    fn discovery_display_names_each_fault() {
+        let cases = [
+            (DiscoveryFault::NotADirectory, "not a directory"),
+            (
+                DiscoveryFault::Unreadable {
+                    source: io::Error::new(io::ErrorKind::NotFound, "gone"),
+                },
+                "unreadable: gone",
+            ),
+            (
+                DiscoveryFault::TooManyEntries { cap: 3 },
+                "more than 3 directory entries",
+            ),
+            (
+                DiscoveryFault::TooDeep { cap: 32 },
+                "directories nested deeper than 32",
+            ),
+            (
+                DiscoveryFault::TooManyPathBytes { cap: 64 },
+                "more than 64 bytes of paths",
+            ),
+        ];
+        for (fault, want) in cases {
+            assert_eq!(fault.to_string(), want);
+        }
+        assert_eq!(
+            discovery_error(DiscoveryFault::TooDeep { cap: 2 }).to_string(),
+            "cannot discover archives under `Game/Paks`: directories nested deeper than 2"
+        );
+    }
+
+    #[test]
+    fn an_unreadable_discovery_fault_chains_its_io_error() {
+        use std::error::Error as _;
+
+        let fault = DiscoveryFault::Unreadable {
+            source: io::Error::new(io::ErrorKind::PermissionDenied, "denied"),
+        };
+        assert_eq!(
+            fault.source().map(ToString::to_string).as_deref(),
+            Some("denied")
+        );
+        assert!(DiscoveryFault::NotADirectory.source().is_none());
     }
 
     fn mount_point_error(archive: PathBuf, mount_point: &str) -> PaksmithError {
