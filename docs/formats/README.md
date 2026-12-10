@@ -88,7 +88,7 @@ section "Format inventory" for column semantics.
 | `compression/zstd.md` | complete | complete | `codec/mod.rs` | repak @ `e215472c51db69328b1ce77be2db24d24c1d646b` + CUE4Parse @ `c7e78422ec4858036c9bba5d9d3c55eb197f93c9` | `a046352` |
 | `compression/gzip.md` | complete | complete | `codec/mod.rs` | repak @ `e215472c51db69328b1ce77be2db24d24c1d646b` + CUE4Parse @ `c7e78422ec4858036c9bba5d9d3c55eb197f93c9` | `ba0a891` |
 | `compression/oodle.md` | complete | partial | `container/pak/index/compression.rs` | CUE4Parse @ `ecc4878950336126f125af0747190edf474b2a21` + repak @ `355b5f62f51959c7cc6dd5a51708646ef483065d` | `00d98ba` |
-| `crypto/aes-pak.md` | complete | partial | `container/pak/footer.rs` | repak @ `355b5f62f51959c7cc6dd5a51708646ef483065d` | `b6c0b7e` |
+| `crypto/aes-pak.md` | complete | partial | `container/pak/footer.rs` | repak @ `355b5f62f51959c7cc6dd5a51708646ef483065d` + CUE4Parse @ `1f1b7ae6dc1f6e9675bccaaad05f3df12293c3a6` | `5a6b1fa` |
 
 Status enums (the `paksmith-doc-lint status-enum` check enforces these):
 

@@ -62,6 +62,10 @@ The load-bearing library. All format knowledge, parsing logic, and data models l
   - `container/read_order.rs` — `mount_order`: sorts archive paths into
     UE's read order, `_P` patches by patch number above plain archives,
     with path order breaking ties.
+  - `container/open_set.rs` — `open_archives`: opens a set of archives,
+    asking for each one's key by its GUID and leaving out, with a
+    `SkipNotice` saying why, each archive that fails for a reason of its
+    own.
 - `asset/` — UAsset deserialization. The structural header parser
   (`PackageSummary`, `NameTable` with dual CityHash16 trailer,
   `ImportTable`, `ExportTable`, and the `AssetContext` bundle threaded
