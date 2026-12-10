@@ -68,8 +68,9 @@ The load-bearing library. All format knowledge, parsing logic, and data models l
     own.
   - `container/discover.rs` — `discover_archives`: finds the `.pak`
     archives under a directory, walking it with caps on depth, entry
-    count and path bytes, and lists IoStore tables of contents apart as not yet
-    readable.
+    count and path bytes, lists IoStore tables of contents apart as not
+    yet readable, and leaves out, with a `DiscoverNotice` saying why,
+    each entry it can't read.
 - `asset/` — UAsset deserialization. The structural header parser
   (`PackageSummary`, `NameTable` with dual CityHash16 trailer,
   `ImportTable`, `ExportTable`, and the `AssetContext` bundle threaded

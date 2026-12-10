@@ -1368,7 +1368,9 @@ pub enum DiscoveryFault {
     /// The root isn't a directory.
     #[error("not a directory")]
     NotADirectory,
-    /// The root couldn't be read, or a read below it failed.
+    /// The root couldn't be read, or reading below it failed in a way
+    /// that says nothing about the entry being read, such as running out
+    /// of file handles.
     #[error("unreadable: {source}")]
     Unreadable {
         /// The I/O error.
