@@ -1044,6 +1044,7 @@ fn io_error_describes_the_path(kind: std::io::ErrorKind) -> bool {
             | ErrorKind::IsADirectory
             | ErrorKind::NotADirectory
             | ErrorKind::InvalidFilename
+            | ErrorKind::InvalidInput
     )
 }
 
