@@ -31,14 +31,14 @@ fn seeded_install(cfg: &std::path::Path) -> tempfile::TempDir {
     install
 }
 
-/// `paksmith --game hero <args> --format json`, which must exit 0, over a
-/// profile whose `pak_paths` are `patterns` under an install dir holding each
-/// `(relative path, pak bytes)` of `paks`. Returns its JSON output.
-fn run_profile_json(
+/// `paksmith --game hero <args>` over a profile whose `pak_paths` are
+/// `patterns` under an install dir holding each `(relative path, pak bytes)`
+/// of `paks`.
+fn run_profile(
     paks: &[(&str, Vec<u8>)],
     patterns: &[&str],
     args: &[&std::ffi::OsStr],
-) -> serde_json::Value {
+) -> assert_cmd::assert::Assert {
     let cfg = tempdir().unwrap();
     let install = tempdir().unwrap();
     for (name, bytes) in paks {
@@ -52,12 +52,21 @@ fn run_profile_json(
         let _ = add.arg("--pak-path").arg(install.path().join(pattern));
     }
     let _ = add.assert().success();
-    let out = paksmith(cfg.path())
+    paksmith(cfg.path())
         .args(["--game", "hero"])
         .args(args)
-        .args(["--format", "json"])
         .assert()
-        .success();
+}
+
+/// [`run_profile`] with `--format json` after `args`, which must exit 0.
+/// Returns its JSON output.
+fn run_profile_json(
+    paks: &[(&str, Vec<u8>)],
+    patterns: &[&str],
+    args: &[&std::ffi::OsStr],
+) -> serde_json::Value {
+    let args = [args, &["--format".as_ref(), "json".as_ref()]].concat();
+    let out = run_profile(paks, patterns, &args).success();
     serde_json::from_slice(&out.get_output().stdout).unwrap()
 }
 
@@ -648,14 +657,205 @@ fn assert_mixed_set_fails_fast(args: &[&std::ffi::OsStr]) {
     );
 }
 
-/// A profile-paks extract opens every archive before it writes, and the first
-/// one that won't open ends the run before the output directory is created.
+/// With `--fail-fast` a profile-paks extract opens every archive before it
+/// writes, and the first one that won't open ends the run before the output
+/// directory is created.
 #[test]
-fn profile_set_extract_stops_at_the_first_archive_that_wont_open() {
+fn profile_set_extract_with_fail_fast_stops_at_the_first_archive_that_wont_open() {
     let root = tempdir().unwrap();
     let output = root.path().join("out");
-    assert_mixed_set_fails_fast(&["extract".as_ref(), "-o".as_ref(), output.as_os_str()]);
+    let args = ["extract", "--fail-fast", "-o"].map(std::ffi::OsStr::new);
+    assert_mixed_set_fails_fast(&[&args[..], &[output.as_os_str()]].concat());
     assert!(!output.exists());
+}
+
+/// The file names in a summary's `key` array, or in each element's `field`.
+fn file_names<'a>(doc: &'a serde_json::Value, key: &str, field: Option<&str>) -> Vec<&'a str> {
+    doc[key]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| field.map_or(v, |f| &v[f]).as_str().unwrap())
+        .map(|p| p.rsplit(['/', '\\']).next().unwrap())
+        .collect()
+}
+
+/// By default a profile-paks extract leaves out the archives that won't
+/// open, names each with its reason, GUID and error, and exits 1. `b.pak`,
+/// which the profile has no key for, opens without one: its index isn't
+/// encrypted.
+#[test]
+fn profile_set_extract_skips_archives_that_wont_open() {
+    let cfg = tempdir().unwrap();
+    let _paks = mixed_profile_set(cfg.path());
+    let root = tempdir().unwrap();
+    let out = paksmith(cfg.path())
+        .args(["--game", "hero", "--format", "json", "extract", "-o"])
+        .arg(root.path().join("out"))
+        .assert()
+        .code(1);
+    let doc: serde_json::Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    assert_eq!(file_names(&doc, "sources", None), ["a.pak", "b.pak"]);
+    let label = doc["pak"].as_str().unwrap();
+    assert!(
+        !label.contains("c.pak") && !label.contains("d.pak"),
+        "{label}"
+    );
+    assert_eq!(
+        file_names(&doc, "skipped", Some("archive")),
+        ["c.pak", "d.pak"]
+    );
+    let skipped = doc["skipped"].as_array().unwrap();
+    for (record, reason, guid, error) in [
+        (&skipped[0], "unreadable", None, "invalid pak footer"),
+        (
+            &skipped[1],
+            "no_key",
+            Some("22".repeat(16)),
+            "profile error: profile `hero` has no key for GUID",
+        ),
+    ] {
+        assert_eq!(record["reason"], reason, "{doc}");
+        assert_eq!(record.get("guid").and_then(|g| g.as_str()), guid.as_deref());
+        assert!(
+            record["error"].as_str().unwrap().starts_with(error),
+            "{doc}"
+        );
+    }
+}
+
+/// Stdout of a `--quiet` extract in `format` over a profile set where
+/// `a.pak` mounts and `b.pak` is skipped, after checking the run exits 1
+/// with nothing on stderr: `--quiet` hides the skip's warning.
+fn quiet_extract_with_one_skip(format: &str) -> String {
+    let paks = [("a.pak", shared(b"A")), ("b.pak", b"not a pak".to_vec())];
+    let root = tempdir().unwrap();
+    let out = root.path().join("out");
+    let args = ["--quiet", "--format", format, "extract", "-o"].map(std::ffi::OsStr::new);
+    let run = run_profile(&paks, &["*.pak"], &[&args[..], &[out.as_os_str()]].concat()).code(1);
+    assert!(run.get_output().stderr.is_empty(), "{run:?}");
+    String::from_utf8(run.get_output().stdout.clone()).unwrap()
+}
+
+/// A skipped archive alone makes the run exit 1, and `--quiet` keeps it in
+/// the table summary.
+#[test]
+fn a_skipped_archive_alone_exits_1_and_stays_in_the_quiet_table() {
+    let stdout = quiet_extract_with_one_skip("table");
+    assert!(stdout.contains("  SKIPPED "), "{stdout}");
+    assert!(
+        stdout.contains("b.pak: unreadable: invalid pak footer"),
+        "{stdout}"
+    );
+}
+
+/// A skipped archive alone makes the run exit 1, and `--quiet` keeps it in
+/// the JSON summary, beside the mounted archive's clean extract.
+#[test]
+fn a_skipped_archive_alone_exits_1_and_stays_in_the_quiet_json() {
+    let doc: serde_json::Value =
+        serde_json::from_str(&quiet_extract_with_one_skip("json")).unwrap();
+    assert_eq!(doc["counts"]["failed"], 0, "{doc}");
+    assert_eq!(doc["counts"]["raw_copied"], 1, "{doc}");
+    assert_eq!(file_names(&doc, "skipped", Some("archive")), ["b.pak"]);
+}
+
+/// When no archive opens, the run fails with the first one's error before
+/// the output directory is created.
+#[test]
+fn a_profile_set_whose_archives_all_fail_to_open_fails_the_run() {
+    let root = tempdir().unwrap();
+    let out = root.path().join("out");
+    let paks = [
+        ("a.pak", b"not a pak".to_vec()),
+        ("b.pak", b"nor this".to_vec()),
+    ];
+    let args = ["extract".as_ref(), "-o".as_ref(), out.as_os_str()];
+    let run = run_profile(&paks, &["*.pak"], &args).code(2);
+    assert!(run.get_output().stdout.is_empty(), "{run:?}");
+    let stderr = String::from_utf8_lossy(&run.get_output().stderr);
+    let last = stderr.lines().last().unwrap();
+    assert!(
+        last.starts_with("paksmith: error: invalid pak footer: file too small (9 bytes)"),
+        "{stderr}"
+    );
+    assert!(!out.exists());
+}
+
+/// An explicit path keeps today's error: no archive is skipped, and none is
+/// opened without the key its GUID asks for.
+#[test]
+fn an_explicit_path_the_profile_has_no_key_for_still_fails() {
+    let cfg = tempdir().unwrap();
+    let paks = mixed_profile_set(cfg.path());
+    let root = tempdir().unwrap();
+    let run = paksmith(cfg.path())
+        .args(["--game", "hero", "extract", "-o"])
+        .arg(root.path().join("out"))
+        .arg(paks.path().join("b.pak"))
+        .assert()
+        .code(2);
+    let stderr = String::from_utf8_lossy(&run.get_output().stderr);
+    assert!(
+        stderr.starts_with("paksmith: error: profile error: profile `hero` has no key for GUID"),
+        "{stderr}"
+    );
+}
+
+/// The profile's mappings reach every archive even when the first one in
+/// mount order is skipped.
+#[test]
+fn profile_mappings_apply_when_the_first_archive_is_skipped() {
+    let cfg = tempdir().unwrap();
+    let paks = tempdir().unwrap();
+    std::fs::write(paks.path().join("a.pak"), b"not a pak").unwrap();
+    let _ = std::fs::copy(
+        fixture_path("real_v8b_unversioned.pak"),
+        paks.path().join("b.pak"),
+    )
+    .unwrap();
+    let _ = common::paksmith_table(cfg.path())
+        .args(["profile", "add", "hero", "--name", "hero", "--pak-path"])
+        .arg(paks.path().join("*.pak"))
+        .arg("--mappings")
+        .arg(fixture_path("external_minimal_v0.usmap"))
+        .assert()
+        .success();
+    let root = tempdir().unwrap();
+    let out = paksmith(cfg.path())
+        .args(["--game", "hero", "--format", "json", "extract", "-o"])
+        .arg(root.path().join("out"))
+        .assert()
+        .code(1);
+    let doc: serde_json::Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    assert_eq!(doc["counts"]["failed"], 0, "{doc}");
+    assert_eq!(file_names(&doc, "skipped", Some("archive")), ["a.pak"]);
+}
+
+/// A key that doesn't open an archive never reaches stdout or stderr, which
+/// still report the skip.
+#[test]
+fn a_wrong_key_skip_shows_no_key_material() {
+    let key = "ab".repeat(32);
+    let paks = [
+        (
+            "a.pak",
+            std::fs::read(fixture_path("real_v8b_multi.pak")).unwrap(),
+        ),
+        (
+            "b.pak",
+            std::fs::read(fixture_path("real_v8b_encrypted_index.pak")).unwrap(),
+        ),
+    ];
+    let root = tempdir().unwrap();
+    let out = root.path().join("out");
+    let args = ["--aes-key", &key, "--format", "json", "extract", "-o"].map(std::ffi::OsStr::new);
+    let run = run_profile(&paks, &["*.pak"], &[&args[..], &[out.as_os_str()]].concat()).code(1);
+    let stdout = String::from_utf8_lossy(&run.get_output().stdout);
+    let stderr = String::from_utf8_lossy(&run.get_output().stderr);
+    assert!(stdout.contains("\"wrong_key\""), "{stdout}");
+    assert!(stderr.contains("archive skipped"), "{stderr}");
+    assert!(!stdout.contains(&key) && !stderr.contains(&key));
 }
 
 /// `list` and `search` over a profile's archives stop at the first archive
