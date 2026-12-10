@@ -2092,14 +2092,22 @@ mod tests {
         );
     }
 
+    /// A selected local profile's set context answers with the profile's
+    /// keys and carries its mappings and engine version.
     #[test]
-    fn set_context_carries_a_local_profiles_parse_inputs() {
+    fn set_context_carries_a_local_profiles_keys_and_parse_inputs() {
         let mappings = MappingsSource::Path("/maps/hero.usmap".into());
         let mut store = hero_store_with_detect(Some(mappings.clone()));
-        store.profiles.get_mut("hero").unwrap().engine_version = Some("5.3".into());
+        let hero = store.profiles.get_mut("hero").unwrap();
+        hero.engine_version = Some("5.3".into());
+        let _ = hero
+            .keys
+            .insert(KeyGuid::from_bytes([0x11; 16]), AesKey::new([0xcd; 32]));
         let ctx = selected_profile_in(&store, None, "hero")
             .unwrap()
             .into_set_context("hero".into());
+        assert_eq!(set_key_hex(&ctx, Some([0x11; 16])), Some("cd".repeat(32)));
+        assert!(ctx.key_for(Some([0x22; 16])).is_err());
         let version = crate::asset::UeVersion::parse_lenient("5.3");
         assert!(version.is_some());
         assert_eq!(ctx.mappings, Some(mappings));
