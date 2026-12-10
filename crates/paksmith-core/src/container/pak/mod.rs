@@ -4649,11 +4649,7 @@ mod tests {
     fn open_and_the_footer_probe_refuse_a_fifo_without_blocking() {
         let dir = tempfile::tempdir().unwrap();
         let fifo = dir.path().join("f.pak");
-        let made = std::process::Command::new("mkfifo")
-            .arg(&fifo)
-            .status()
-            .unwrap();
-        assert!(made.success());
+        crate::regular_file::test_support::make_fifo(&fifo);
         assert_not_a_regular_file(&open_error_without_blocking(&fifo, |p| PakReader::open(p)));
         assert_not_a_regular_file(&open_error_without_blocking(&fifo, |p| {
             PakReader::read_footer_guid(p)

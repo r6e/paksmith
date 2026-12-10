@@ -497,6 +497,8 @@ impl<'a> Walk<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use crate::regular_file::test_support::make_fifo;
 
     /// A tempdir holding `paths`: a file each, or a directory for a path
     /// ending `/`.
@@ -958,12 +960,6 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn fifo(at: &Path) {
-        let made = std::process::Command::new("mkfifo").arg(at).status();
-        assert!(made.unwrap().success());
-    }
-
-    #[cfg(unix)]
     #[test]
     fn a_link_to_a_file_is_listed_at_the_link_path() {
         let outside = tree(&["real.dat"]);
@@ -1119,9 +1115,9 @@ mod tests {
     #[test]
     fn a_special_file_named_like_an_archive_is_left_out() {
         let root = tree(&[]);
-        fifo(&root.path().join("pipe.pak"));
-        fifo(&root.path().join("pipe.utoc"));
-        fifo(&root.path().join("pipe"));
+        make_fifo(&root.path().join("pipe.pak"));
+        make_fifo(&root.path().join("pipe.utoc"));
+        make_fifo(&root.path().join("pipe"));
         link("pipe", &root.path().join("to_pipe.pak"));
         link("pipe", &root.path().join("to_pipe"));
         link("pipe", &root.path().join("to_pipe.utoc"));
