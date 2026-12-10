@@ -512,6 +512,7 @@ fn extract_help_lists_flags() {
         "--jobs",
         "--game",
         "--mappings",
+        "--fail-fast",
     ] {
         assert!(out.contains(flag), "help missing {flag}");
     }

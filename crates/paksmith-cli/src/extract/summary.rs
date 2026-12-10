@@ -87,13 +87,14 @@ pub(crate) struct ExtractSummary {
     /// runs that used to exit 2).
     pub(crate) schema_version: u32,
     /// Source archive label. Explicit-path runs: the one path,
-    /// unchanged from pre-#655. Profile-paks runs: every source
+    /// unchanged from pre-#655. Profile-paks runs: every mounted
     /// archive, comma-joined — HUMAN display only (", " is a legal
-    /// path substring); machine consumers use `sources`.
+    /// path substring); machine consumers use `sources`. Archives left
+    /// out are under `skipped`.
     pub(crate) pak: String,
-    /// The source archives, one element per path — present only in
+    /// The mounted archives, one element per path — present only in
     /// profile-paks mode (#655); the machine-readable counterpart of
-    /// the joined `pak` label.
+    /// the joined `pak` label. Archives left out are under `skipped`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) sources: Vec<String>,
     pub(crate) output_dir: String,

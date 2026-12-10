@@ -159,6 +159,20 @@ per-entry `source` provenance:
 cargo run -p paksmith-cli -- --game hero list
 ```
 
+`extract` over a profile's archives leaves out any archive that won't open
+rather than failing the run: each is logged as a warning, listed under
+`skipped` in the summary (`{archive, reason, guid?, error}`, with `reason`
+one of `no_key`, `wrong_key`, `unsupported` or `unreadable`) and on a
+`SKIPPED` line of the table, which `--quiet` keeps, and the run exits 1. An
+archive the profile has no key for is opened without one and left out only
+if its index is encrypted; if it mounts, its encrypted entries fail as
+entries (under `failures`) and don't fall back to another archive's copy. A
+skipped archive's paths are served by the other archives, so a skipped
+patch can mean older data: pass `--fail-fast` to fail the run on the first
+archive that won't open instead, as an explicit pak path always does, and
+as before, to fail on an archive the profile has no key for even when its
+index isn't encrypted. `list`, `search` and `inspect` still fail on such an archive.
+
 `paksmith list` auto-detects whether stdout is a terminal — emits a human-readable
 table (with color; set `NO_COLOR` to disable) interactively, JSON when piped or
 redirected. Override with `--format table` or `--format json`. `--quiet` silences
