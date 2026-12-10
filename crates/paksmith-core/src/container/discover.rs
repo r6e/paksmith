@@ -1009,6 +1009,11 @@ mod tests {
         link("missing", &root.path().join("ghost.txt"));
         link("missing", &root.path().join("ghost.utoc"));
         link("loop.utoc", &root.path().join("loop.utoc"));
+        let Some(loop_code) = LINK_LOOP_CODE else {
+            // An unlisted target can't tell a loop apart, so the walk ends.
+            assert!(discover_archives(root.path()).is_err());
+            return;
+        };
         let found = discover_archives(root.path()).unwrap();
         assert_eq!(found.archives, Vec::<PathBuf>::new());
         let (ghost, looping) = (root.path().join("ghost.pak"), root.path().join("loop.pak"));
@@ -1022,7 +1027,7 @@ mod tests {
         let kind = found.skipped[0].error().map(io::Error::kind);
         assert_eq!(kind, Some(io::ErrorKind::NotFound));
         let code = found.skipped[1].error().and_then(io::Error::raw_os_error);
-        assert_eq!(code, LINK_LOOP_CODE);
+        assert_eq!(code, Some(loop_code));
     }
 
     /// A link to a regular file not named like an archive, and a dangling
@@ -1127,12 +1132,13 @@ mod tests {
     fn a_junction_is_left_out_not_descended() {
         let root = tree(&["real/x.pak"]);
         let junction = root.path().join("j");
+        // Relative names keep the temp path, which cmd would parse, off its command line.
         let made = std::process::Command::new("cmd")
-            .args(["/C", "mklink", "/J"])
-            .arg(&junction)
-            .arg(root.path().join("real"))
-            .status();
-        assert!(made.unwrap().success());
+            .args(["/C", "mklink", "/J", "j", "real"])
+            .current_dir(root.path())
+            .status()
+            .unwrap();
+        assert!(made.success(), "mklink /J failed: {made}");
         let found = discover_archives(root.path()).unwrap();
         assert_eq!(found.archives, joined(root.path(), &["real/x.pak"]));
         assert_eq!(
