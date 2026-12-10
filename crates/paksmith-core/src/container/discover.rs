@@ -181,7 +181,9 @@ impl DiscoverNotice {
 /// These checks are made when an entry is listed. A subdirectory swapped
 /// for a link to a directory after that is still read through the link,
 /// since `std` can't open a directory without following one; one swapped
-/// for a looping link is left out.
+/// for a looping link is left out. A loop is recognized by its OS error
+/// code on Linux, Android, Apple platforms, the BSDs, illumos, Solaris and
+/// Windows; elsewhere a looping link ends the walk.
 ///
 /// A subdirectory or entry below the root that can't be read is left out
 /// with a [`DiscoverReason::Unreadable`] notice, also logged as a
@@ -1014,7 +1016,9 @@ mod tests {
         link("loop.utoc", &root.path().join("loop.utoc"));
         let Some(loop_code) = LINK_LOOP_CODE else {
             // An unlisted target can't tell a loop apart, so the walk ends.
-            assert!(discover_archives(root.path()).is_err());
+            let (seen, source) = unreadable(discover_archives(root.path()).unwrap_err());
+            assert_eq!(seen, root.path());
+            assert!(source.to_string().contains("loop."), "{source}");
             return;
         };
         let found = discover_archives(root.path()).unwrap();
@@ -1065,6 +1069,14 @@ mod tests {
             .unwrap();
         assert!(walk.finish().skipped.is_empty());
         logs_assert(lines_clamped(PASSED_OVER, "D"));
+    }
+
+    /// The targets CI runs on recognize a link loop, so the loop tests take
+    /// their full path there.
+    #[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
+    #[test]
+    fn ci_targets_recognize_a_link_loop() {
+        assert!(LINK_LOOP_CODE.is_some());
     }
 
     /// A directory swapped for a looping link between its listing and its
