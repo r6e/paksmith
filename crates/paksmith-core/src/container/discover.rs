@@ -730,17 +730,19 @@ mod tests {
         let name = "d".repeat(NAME_BYTES);
         let shallow = root.path().join(&name);
         fs::create_dir(&shallow).unwrap();
-        // A create on the full path fails once it passes PATH_MAX, so the
-        // deep levels are made relative to a directory still short of it.
-        let tail = vec![name.as_str(); LEVELS - 1].join("/");
-        let status = Command::new("mkdir")
-            .arg("-p")
-            .arg(&tail)
+        // A create on a path past PATH_MAX fails, so a shell makes each
+        // deep level by name and steps into it.
+        let status = Command::new("sh")
+            .arg("-c")
+            .arg(r#"for _ in $(seq "$1"); do mkdir "$2" && cd "$2" || exit 1; done"#)
+            .arg("sh")
+            .arg((LEVELS - 1).to_string())
+            .arg(&name)
             .current_dir(&shallow)
             .status()
             .unwrap();
-        assert!(status.success(), "mkdir -p: {status}");
-        let deep = shallow.join(&tail);
+        assert!(status.success(), "mkdir: {status}");
+        let deep = shallow.join(vec![name.as_str(); LEVELS - 1].join("/"));
 
         let found = discover_archives(root.path()).unwrap();
         assert_eq!(found.archives, joined(root.path(), &["x.pak"]));
