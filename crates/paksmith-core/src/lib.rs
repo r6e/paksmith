@@ -57,6 +57,7 @@ pub mod staged_replace;
 mod codec;
 mod fallible_read;
 mod hex;
+mod regular_file;
 mod seams;
 mod untrusted;
 

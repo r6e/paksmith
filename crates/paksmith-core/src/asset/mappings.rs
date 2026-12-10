@@ -31,6 +31,7 @@ use crate::error::{
     FStringEncoding, FStringFault, MappingsAllocationContext, MappingsParseFault,
     check_mappings_reserve, mappings_alloc_failed,
 };
+use crate::regular_file::require_regular_file;
 use crate::seams::MappingsSeam;
 
 // `.usmap` file magic, per CUE4Parse `UsmapParser.cs`:
@@ -681,12 +682,7 @@ impl Usmap {
                 format!("failed to stat `{shown}`: {e}"),
             ))
         })?;
-        if !pre.is_file() {
-            return Err(PaksmithError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("`{shown}` is not a regular file"),
-            )));
-        }
+        require_regular_file(&pre, path)?;
         // AUTHORITATIVE check: fstat the opened handle — the stat→open
         // pair above is a TOCTOU window in which the path can be swapped;
         // this metadata targets the same file object the read will use.
@@ -704,12 +700,7 @@ impl Usmap {
                 format!("failed to stat `{shown}`: {e}"),
             ))
         })?;
-        if !metadata.is_file() {
-            return Err(PaksmithError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("`{shown}` is not a regular file"),
-            )));
-        }
+        require_regular_file(&metadata, path)?;
         let mut buf = Vec::new();
         // `_ = …` discards the byte count from `read_to_end`; the cap
         // check below uses `buf.len()`, not the returned value, so a

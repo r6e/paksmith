@@ -44,8 +44,9 @@ pub struct OpenedArchives {
 /// allocation fault (`InvalidIndex` with `AllocationFailed` or
 /// `U64ExceedsPlatformUsize`), an `Io` error of a kind other than
 /// `NotFound`, `PermissionDenied`, `UnexpectedEof`, `InvalidData`,
-/// `IsADirectory` or `NotADirectory` (running out of memory or file
-/// handles, say), or a variant this version doesn't classify.
+/// `IsADirectory`, `NotADirectory` or `InvalidInput` (running out of
+/// memory or file handles, say), or a variant this version doesn't
+/// classify.
 /// No archive opening is not an error; the caller decides what it means.
 pub fn open_archives<F>(
     sources: &[PathBuf],
@@ -274,7 +275,8 @@ fn classify(error: &PaksmithError, key_supplied: bool) -> Disposition {
 
 /// Whether an I/O error of `kind` is about the archive (missing,
 /// unreadable to this user, truncated, malformed, a directory, under a
-/// path component that is a file) rather than about the process.
+/// path component that is a file, not a regular file) rather than about
+/// the process.
 fn io_error_describes_the_archive(kind: io::ErrorKind) -> bool {
     matches!(
         kind,
@@ -284,6 +286,7 @@ fn io_error_describes_the_archive(kind: io::ErrorKind) -> bool {
             | io::ErrorKind::InvalidData
             | io::ErrorKind::IsADirectory
             | io::ErrorKind::NotADirectory
+            | io::ErrorKind::InvalidInput
     )
 }
 
@@ -355,6 +358,7 @@ mod tests {
             PaksmithError::Io(io::Error::from(io::ErrorKind::PermissionDenied)),
             PaksmithError::Io(io::Error::from(io::ErrorKind::IsADirectory)),
             PaksmithError::Io(io::Error::from(io::ErrorKind::NotADirectory)),
+            PaksmithError::Io(io::Error::from(io::ErrorKind::InvalidInput)),
             PaksmithError::MountPoint {
                 archive: "a.pak".into(),
                 mount_point: "x".into(),
@@ -548,6 +552,23 @@ mod tests {
                 .starts_with("invalid pak footer"),
             "the error opening it alone gives"
         );
+    }
+
+    /// A source that isn't a regular file is refused before it is opened,
+    /// and left out rather than ending the open.
+    #[test]
+    fn a_source_that_is_not_a_regular_file_is_left_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let sources = [dir.path().to_path_buf(), fixture("real_v3_minimal.pak")];
+        let opened = open_all(&sources, || Ok(None)).unwrap();
+        assert_eq!(mounted(&opened), [&*sources[1]]);
+        let notice = one_skip(opened.skipped);
+        assert_eq!(notice.source(), dir.path());
+        assert_eq!(notice.reason(), SkipReason::Unreadable);
+        let PaksmithError::Io(e) = notice.error() else {
+            panic!("{}", notice.error());
+        };
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{e}");
     }
 
     #[test]
