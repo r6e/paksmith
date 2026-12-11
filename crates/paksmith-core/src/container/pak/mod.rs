@@ -213,25 +213,47 @@ pub struct PakReader {
     read_budget: Option<Mutex<ReadBudget>>,
 }
 
-/// A [`PakReader::with_read_budget`] reader's budget: its ledger and how
-/// many reads of each index slot it has admitted.
+/// A budgeted reader's budget: its ledger and how many reads of each
+/// index slot it has admitted.
 #[derive(Debug)]
-struct ReadBudget {
+pub(in crate::container) struct ReadBudget {
     ledger: PayloadLedger,
     reads: Vec<u8>,
 }
 
 impl ReadBudget {
-    /// Admit a read of `entry`, the index's entry at `slot`: charge its
-    /// extent on its first read, admit its second free, and refuse any
-    /// read after that. A refused read isn't counted.
-    fn admit(
+    /// A budget of `capacity` bytes over `entries` index slots, none read.
+    ///
+    /// # Errors
+    ///
+    /// [`IndexParseFault::AllocationFailed`] on
+    /// [`AllocationContext::EntryReadCounts`] when the counts can't be
+    /// reserved.
+    pub(in crate::container) fn new(capacity: u64, entries: usize) -> crate::Result<Self> {
+        let mut reads = Vec::new();
+        crate::error::try_reserve_index(
+            &mut reads,
+            entries,
+            AllocationContext::EntryReadCounts,
+            PakSeam::EntryReadCounts,
+        )?;
+        reads.resize(entries, 0);
+        Ok(Self {
+            ledger: PayloadLedger::new(capacity),
+            reads,
+        })
+    }
+
+    /// Admit a read of the entry at `path`, the index's at `slot`, whose
+    /// read can touch `extent`: charge the extent on its first read, admit
+    /// its second free, and refuse any read after that. A refused read
+    /// isn't counted.
+    pub(in crate::container) fn admit(
         &mut self,
         slot: usize,
-        entry: &PakIndexEntry,
-        version: PakVersion,
+        path: &str,
+        extent: std::ops::Range<u64>,
     ) -> crate::Result<()> {
-        let path = entry.filename();
         let Some(reads) = self.reads.get_mut(slot) else {
             return Err(PaksmithError::Internal {
                 context: format!("read budget has no count for index slot {slot}"),
@@ -249,7 +271,7 @@ impl ReadBudget {
             });
         }
         if *reads == 0 {
-            self.ledger.charge(path, entry.payload_extent(version))?;
+            self.ledger.charge(path, extent)?;
         }
         *reads += 1;
         Ok(())
@@ -694,19 +716,8 @@ impl PakReader {
     /// [`AllocationContext::EntryReadCounts`] when the count of reads per
     /// entry can't be reserved.
     pub fn with_read_budget(mut self) -> crate::Result<Self> {
-        let entries = self.index.entries().len();
-        let mut reads = Vec::new();
-        crate::error::try_reserve_index(
-            &mut reads,
-            entries,
-            AllocationContext::EntryReadCounts,
-            PakSeam::EntryReadCounts,
-        )?;
-        reads.resize(entries, 0);
-        self.read_budget = Some(Mutex::new(ReadBudget {
-            ledger: PayloadLedger::new(self.file_size),
-            reads,
-        }));
+        let budget = ReadBudget::new(self.file_size, self.index.entries().len())?;
+        self.read_budget = Some(Mutex::new(budget));
         self.warn_if_extents_pass_file_size();
         Ok(self)
     }
@@ -1590,7 +1601,7 @@ impl PakReader {
             budget
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .admit(slot, entry, self.version())?;
+                .admit(slot, entry.filename(), entry.payload_extent(self.version()))?;
         }
         Ok((entry, payload_start))
     }
