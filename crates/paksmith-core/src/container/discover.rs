@@ -531,22 +531,24 @@ impl Rules for Loose {
         Ok(())
     }
 
-    /// Keep the files read from `dir` only when it is listed whole.
-    /// Otherwise `dir` is left out with one notice, the subdirectories
-    /// queued from it still walked; the root must be listed whole, and
-    /// the error ending the listing names the entry that failed.
+    /// Keep the files and notices read from `dir` only when it is listed
+    /// whole. Otherwise `dir` is left out with one notice, the
+    /// subdirectories queued from it still walked; the root must be
+    /// listed whole, and the error ending the listing names the entry
+    /// that failed.
     fn read_dir(
         walk: &mut Walk<'_, Self>,
         dir: &Path,
         entries: impl IntoIterator<Item = io::Result<fs::DirEntry>>,
         depth: usize,
     ) -> crate::Result<()> {
-        let kept = walk.rules.files.len();
+        let (kept, noticed) = (walk.rules.files.len(), walk.skipped.len());
         walk.read(dir, entries, depth)?;
         let Some((path, error)) = walk.rules.failed.take() else {
             return Ok(());
         };
         walk.rules.files.truncate(kept);
+        walk.skipped.truncate(noticed);
         if depth == 0 {
             return Err(walk.unreadable(&path, &error));
         }
@@ -1789,6 +1791,33 @@ mod tests {
         assert_eq!(notice.reason(), DiscoverReason::Unreadable);
         let kind = notice.error().map(io::Error::kind);
         assert_eq!(kind, Some(io::ErrorKind::PermissionDenied));
+    }
+
+    /// Unix only: a directory dropped for a failed entry keeps none of
+    /// the notices read from it either, only its one `Unreadable`
+    /// notice; an earlier directory's notices stay.
+    #[cfg(unix)]
+    #[test]
+    fn a_dropped_directory_leaves_one_notice() {
+        let root = tree(&["a/one.uasset", "b/two.uasset"]);
+        let at = |name: &str| root.path().join(name);
+        std::os::unix::fs::symlink(at("a/one.uasset"), at("a/link.uasset")).unwrap();
+        std::os::unix::fs::symlink(at("b/two.uasset"), at("b/link.uasset")).unwrap();
+        let mut walk = loose_walk(root.path());
+        Loose::read_dir(&mut walk, &at("a"), fs::read_dir(at("a")).unwrap(), 1).unwrap();
+        let denied = [Err(io::Error::from(io::ErrorKind::PermissionDenied))];
+        let b = fs::read_dir(at("b")).unwrap().chain(denied);
+        Loose::read_dir(&mut walk, &at("b"), b, 1).unwrap();
+        let (_, skipped) = walk.into_parts();
+        let notices: Vec<_> = skipped
+            .iter()
+            .map(|n| (n.path().to_path_buf(), n.reason()))
+            .collect();
+        let want = [
+            (at("a/link.uasset"), DiscoverReason::SymlinkedFile),
+            (at("b"), DiscoverReason::Unreadable),
+        ];
+        assert_eq!(notices, want);
     }
 
     /// A directory listed whole keeps its files and gets no notice.
