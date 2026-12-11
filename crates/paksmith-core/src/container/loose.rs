@@ -1,5 +1,6 @@
 //! A directory of loose cooked files, read as a container.
 
+use std::cmp::Reverse;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -281,8 +282,7 @@ fn distinct_bytes(files: &[LooseFile]) -> crate::Result<u64> {
     try_reserve_index(&mut keyed, files.len(), context, seam)?;
     let admissible = files.iter().filter(|f| check_loose_size(f.size).is_ok());
     keyed.extend(admissible.map(|f| (f.identity, f.size)));
-    // Largest size first within an identity, so the dedup keeps it.
-    keyed.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+    keyed.sort_unstable_by_key(|&(id, size)| (id, Reverse(size)));
     keyed.dedup_by(|later, first| later.0.is_some() && later.0 == first.0);
     Ok(keyed.iter().fold(0u64, |sum, f| sum.saturating_add(f.1)))
 }
