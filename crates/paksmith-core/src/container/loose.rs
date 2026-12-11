@@ -11,8 +11,8 @@ use super::{ContainerFormat, ContainerReader, DiscoverNotice, EntryFlags, EntryM
 use crate::PaksmithError;
 use crate::error::{AllocationContext, IndexParseFault, LooseEntryFault};
 
-/// The mount point a loose container has unless its options name one:
-/// its files sit at the virtual root.
+/// The mount point every loose container has: its files sit at the
+/// virtual root.
 const DEFAULT_MOUNT_POINT: &str = "../../../";
 
 /// Bytes offered to a loose file per read: std's `DEFAULT_BUF_SIZE`.
@@ -28,7 +28,8 @@ pub fn max_loose_entry_bytes() -> u64 {
     MAX_LOOSE_ENTRY_BYTES
 }
 
-/// How [`open_loose`] sets up the container it opens.
+/// How [`open_loose`] sets up the container it opens. There are no
+/// options yet: every loose container mounts at `../../../`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct LooseOptions {
@@ -36,8 +37,8 @@ pub struct LooseOptions {
 }
 
 impl LooseOptions {
-    /// The default options: mount point `../../../`, so the files sit at
-    /// the virtual root.
+    /// The default options, the only ones there are: mount point
+    /// `../../../`, so the files sit at the virtual root.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -57,7 +58,7 @@ impl LooseOptions {
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct OpenedLoose {
-    /// The container, at the virtual root its mount point names.
+    /// The container, its files at the virtual root.
     pub mount: Mount,
     /// A notice for each entry left out of the listing, sorted by path.
     pub skipped: Vec<DiscoverNotice>,
@@ -261,7 +262,11 @@ impl ContainerReader for LooseReader {
 
     fn read_entry(&self, path: &str) -> crate::Result<Vec<u8>> {
         let (file, size) = self.open_listed(path)?;
-        let len = usize::try_from(size).unwrap_or(usize::MAX);
+        // Under the cap, a size past usize only arises off 64-bit.
+        let Ok(len) = usize::try_from(size) else {
+            let cap = u64::try_from(usize::MAX).unwrap_or(u64::MAX);
+            return Err(self.fault(path, LooseEntryFault::TooLarge { size, cap }));
+        };
         let mut out = Vec::new();
         out.try_reserve_exact(len)
             .map_err(|source| PaksmithError::InvalidIndex {
@@ -341,15 +346,38 @@ mod tests {
         }
     }
 
+    /// Whether `a` and `b` are the same fault: one variant with equal
+    /// fields, an I/O source compared by its kind.
+    fn same_fault(a: &LooseEntryFault, b: &LooseEntryFault) -> bool {
+        use LooseEntryFault as F;
+        match (a, b) {
+            (F::Vanished { source: x }, F::Vanished { source: y })
+            | (F::Unreadable { source: x }, F::Unreadable { source: y }) => x.kind() == y.kind(),
+            (F::Replaced, F::Replaced) => true,
+            (
+                F::Resized { listed, found },
+                F::Resized {
+                    listed: l,
+                    found: f,
+                },
+            ) => (listed, found) == (l, f),
+            (F::TooLarge { size, cap }, F::TooLarge { size: s, cap: c }) => (size, cap) == (s, c),
+            _ => false,
+        }
+    }
+
     /// The fault a read of `path` failed with, through both read paths,
     /// which must agree.
     fn read_fault(reader: &dyn ContainerReader, path: &str) -> LooseEntryFault {
-        let whole = reader.read_entry(path).unwrap_err();
-        let streamed = reader.read_entry_to(path, &mut Vec::new()).unwrap_err();
-        assert_eq!(whole.to_string(), streamed.to_string());
-        let named = matches!(&whole, PaksmithError::LooseEntry { path: at, .. } if at == path);
-        assert!(named, "{whole}");
-        loose_fault(whole)
+        let read = |err: PaksmithError| {
+            let named = matches!(&err, PaksmithError::LooseEntry { path: at, .. } if at == path);
+            assert!(named, "{err}");
+            loose_fault(err)
+        };
+        let whole = read(reader.read_entry(path).unwrap_err());
+        let streamed = read(reader.read_entry_to(path, &mut Vec::new()).unwrap_err());
+        assert!(same_fault(&whole, &streamed), "{whole} != {streamed}");
+        whole
     }
 
     #[test]
@@ -467,24 +495,32 @@ mod tests {
                 listed: size,
                 found,
             };
-            assert_eq!(fault.to_string(), want.to_string());
+            assert!(same_fault(&fault, &want), "{fault}");
             assert_eq!(out.len(), written);
         }
     }
 
-    /// Yields `script` read by read, then ends.
-    struct Scripted(std::vec::IntoIter<io::Result<&'static [u8]>>);
+    /// Yields `script` read by read, then ends. A chunk longer than the
+    /// buffer it is read into is yielded over as many reads as it takes.
+    struct Scripted {
+        script: std::vec::IntoIter<io::Result<&'static [u8]>>,
+        rest: &'static [u8],
+    }
 
     impl Read for Scripted {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            match self.0.next() {
-                Some(Ok(bytes)) => {
-                    buf[..bytes.len()].copy_from_slice(bytes);
-                    Ok(bytes.len())
+            if self.rest.is_empty() {
+                match self.script.next() {
+                    Some(Ok(bytes)) => self.rest = bytes,
+                    Some(Err(e)) => return Err(e),
+                    None => return Ok(0),
                 }
-                Some(Err(e)) => Err(e),
-                None => Ok(0),
             }
+            let n = buf.len().min(self.rest.len());
+            let (now, later) = self.rest.split_at(n);
+            buf[..n].copy_from_slice(now);
+            self.rest = later;
+            Ok(n)
         }
     }
 
@@ -494,7 +530,10 @@ mod tests {
         size: u64,
     ) -> (crate::Result<u64>, Vec<u8>) {
         let mut out = Vec::new();
-        let file = Scripted(script.into_iter());
+        let file = Scripted {
+            script: script.into_iter(),
+            rest: &[],
+        };
         let read = bare(Path::new("Mods"), Vec::new()).stream("a.uasset", file, size, &mut out);
         (read, out)
     }
@@ -515,6 +554,26 @@ mod tests {
             "{fault}"
         );
         assert_eq!(out, b"");
+    }
+
+    /// A chunk longer than the read asked for is taken over several
+    /// reads, and a stream stops one byte past the listed size.
+    #[test]
+    fn a_stream_takes_a_long_chunk_over_several_reads() {
+        let (read, out) = stream_scripted(vec![Ok(b"abcdef")], 3);
+        let fault = loose_fault(read.unwrap_err());
+        let resized = matches!(
+            fault,
+            LooseEntryFault::Resized {
+                listed: 3,
+                found: 4
+            }
+        );
+        assert!(resized, "{fault}");
+        assert!(out.len() <= 3, "{out:?}");
+        let (read, out) = stream_scripted(vec![Ok(b"abcdef")], 6);
+        assert_eq!(read.unwrap(), 6);
+        assert_eq!(out, b"abcdef");
     }
 
     #[test]
