@@ -1,6 +1,5 @@
 //! Opening a set of archives, leaving out the ones that won't open.
 
-use std::io;
 use std::path::{Path, PathBuf};
 
 use super::{Mount, OpenOptions};
@@ -44,9 +43,9 @@ pub struct OpenedArchives {
 /// allocation fault (`InvalidIndex` with `AllocationFailed` or
 /// `U64ExceedsPlatformUsize`), an `Io` error of a kind other than
 /// `NotFound`, `PermissionDenied`, `UnexpectedEof`, `InvalidData`,
-/// `IsADirectory`, `NotADirectory` or `InvalidInput` (running out of
-/// memory or file handles, say), or a variant this version doesn't
-/// classify.
+/// `IsADirectory`, `NotADirectory`, `InvalidFilename` or `InvalidInput`
+/// (running out of memory or file handles, say), or a variant this
+/// version doesn't classify.
 /// No archive opening is not an error; the caller decides what it means.
 pub fn open_archives<F>(
     sources: &[PathBuf],
@@ -249,8 +248,8 @@ enum Disposition {
 /// saying whether a key was given.
 ///
 /// An I/O error skips the archive only when its kind describes the archive
-/// ([`io_error_describes_the_archive`]); any other kind, such as running
-/// out of memory or file handles, aborts.
+/// ([`super::io_error_describes_the_path`]); any other kind, such as
+/// running out of memory or file handles, aborts.
 fn classify(error: &PaksmithError, key_supplied: bool) -> Disposition {
     let reason = match error {
         PaksmithError::Decryption { .. } if key_supplied => SkipReason::WrongKey,
@@ -263,7 +262,9 @@ fn classify(error: &PaksmithError, key_supplied: bool) -> Disposition {
                 IndexParseFault::AllocationFailed { .. }
                 | IndexParseFault::U64ExceedsPlatformUsize { .. },
         } => return Disposition::Abort,
-        PaksmithError::Io(e) if io_error_describes_the_archive(e.kind()) => SkipReason::Unreadable,
+        PaksmithError::Io(e) if super::io_error_describes_the_path(e.kind()) => {
+            SkipReason::Unreadable
+        }
         PaksmithError::InvalidFooter { .. }
         | PaksmithError::InvalidIndex { .. }
         | PaksmithError::MountPoint { .. }
@@ -273,25 +274,10 @@ fn classify(error: &PaksmithError, key_supplied: bool) -> Disposition {
     Disposition::Skip(reason)
 }
 
-/// Whether an I/O error of `kind` is about the archive (missing,
-/// unreadable to this user, truncated, malformed, a directory, under a
-/// path component that is a file, not a regular file) rather than about
-/// the process.
-fn io_error_describes_the_archive(kind: io::ErrorKind) -> bool {
-    matches!(
-        kind,
-        io::ErrorKind::NotFound
-            | io::ErrorKind::PermissionDenied
-            | io::ErrorKind::UnexpectedEof
-            | io::ErrorKind::InvalidData
-            | io::ErrorKind::IsADirectory
-            | io::ErrorKind::NotADirectory
-            | io::ErrorKind::InvalidInput
-    )
-}
-
 #[cfg(test)]
 mod tests {
+    use std::io;
+
     use super::*;
     use crate::container::pak::version::FOOTER_SIZE_V8B_PLUS;
     use crate::error::{
@@ -358,6 +344,7 @@ mod tests {
             PaksmithError::Io(io::Error::from(io::ErrorKind::PermissionDenied)),
             PaksmithError::Io(io::Error::from(io::ErrorKind::IsADirectory)),
             PaksmithError::Io(io::Error::from(io::ErrorKind::NotADirectory)),
+            PaksmithError::Io(io::Error::from(io::ErrorKind::InvalidFilename)),
             PaksmithError::Io(io::Error::from(io::ErrorKind::InvalidInput)),
             PaksmithError::MountPoint {
                 archive: "a.pak".into(),

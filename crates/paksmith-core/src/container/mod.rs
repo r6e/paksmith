@@ -15,7 +15,7 @@ mod open_set;
 pub mod pak;
 mod read_order;
 
-pub use discover::{DiscoveredArchives, discover_archives};
+pub use discover::{DiscoverNotice, DiscoverReason, DiscoveredArchives, discover_archives};
 #[cfg(feature = "__test_utils")]
 pub use discover::{max_discovery_depth, max_discovery_entries, max_discovery_path_bytes};
 #[cfg(feature = "__test_utils")]
@@ -1025,6 +1025,27 @@ impl OpenOptions {
         self.read_budget = true;
         self
     }
+}
+
+/// Whether an I/O error of `kind` is about the path being opened or read
+/// rather than about the process. [`open_archives`] and
+/// [`discover_archives`] leave such a path out. A `read_dir`, a directory
+/// entry's read or a stat raises these kinds for the path it was given,
+/// as an open does, so they describe that path there too.
+fn io_error_describes_the_path(kind: std::io::ErrorKind) -> bool {
+    use std::io::ErrorKind;
+
+    matches!(
+        kind,
+        ErrorKind::NotFound
+            | ErrorKind::PermissionDenied
+            | ErrorKind::UnexpectedEof
+            | ErrorKind::InvalidData
+            | ErrorKind::IsADirectory
+            | ErrorKind::NotADirectory
+            | ErrorKind::InvalidFilename
+            | ErrorKind::InvalidInput
+    )
 }
 
 /// The key GUID `path` records, read without a key: a pak's v7+ footer
