@@ -30,10 +30,8 @@ pub fn max_mount_point_bytes() -> usize {
 ///
 /// # Errors
 ///
-/// [`PaksmithError::MountPoint`], naming `archive`, when `mount_point`
-/// is over 256 bytes, does not start with three `..` segments, or has a
-/// further `..`, a `.`, or a segment holding `\`, `:` or a control
-/// character.
+/// [`PaksmithError::MountPoint`], naming `archive`, with the
+/// [`MountPointFault`] for the rule `mount_point` breaks.
 pub(super) fn root_of(archive: &Path, mount_point: &str) -> crate::Result<Box<str>> {
     virtual_root_of(mount_point).map_err(|fault| PaksmithError::MountPoint {
         archive: archive.to_path_buf(),
