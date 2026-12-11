@@ -392,7 +392,11 @@ fn is_container(path: &Path) -> bool {
 /// every platform.
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "a loose listing uses it in a later change")
+    allow(
+        dead_code,
+        reason = "only relative_path, itself unused until a later change, calls it; \
+                  rustc 1.92 counts that a use and later releases don't"
+    )
 )]
 fn member_name(name: &OsStr) -> Result<&str, DiscoverReason> {
     name.to_str()
