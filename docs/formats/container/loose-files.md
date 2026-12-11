@@ -25,8 +25,12 @@ override one another, which a loose tree takes part in.
 
 ## Wire layout
 
-None. An entry is a regular file, its bytes the entry's bytes, its path
-below the directory joined with `/` the entry's path.
+None. An entry is a regular file, its bytes the entry's bytes. The
+directory gives each entry only its path relative to the root, the
+segments below it joined with `/`; a mount point is applied by whatever
+mounts the tree, as for a pak. Under the mount point `../../../Game/`,
+the file at `Content/A.uasset` below the root is the entry
+`Game/Content/A.uasset`.
 
 ## Variants
 
