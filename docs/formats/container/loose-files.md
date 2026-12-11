@@ -100,7 +100,7 @@ container. Paths compare byte for byte, as in a `MountedSet`, so
   A directory swapped for a link while the listing runs is listed
   through it. A path swapped between a read's stats and its open is
   caught by the check on the opened file, but a FIFO swapped in there
-  blocks the read, and off unix a link swapped in there is followed,
+  blocks the read, and off Unix a link swapped in there is followed,
   the file it names checked only for type and length. A hard link is
   an ordinary file, so a file elsewhere on the volume can be read
   through one made before the listing. A process that can write to the
@@ -112,10 +112,10 @@ container. Paths compare byte for byte, as in a `MountedSet`, so
   open at any depth, as `LooseListing`.
 - A read fails closed on a file gone, replaced or resized since the
   listing, as `PaksmithError::LooseEntry`: `Vanished` when it is gone,
-  `Replaced` when its path no longer names a regular file or, on unix,
+  `Replaced` when its path no longer names a regular file or, on Unix,
   the same device and inode, and `Resized` when its length differs. It
   never reads as `EntryNotFound`, so a set never falls through to
-  another mount's copy. Off unix the opened file's type and length are
+  another mount's copy. Off Unix the opened file's type and length are
   checked, but not its device and inode, and anywhere a file rewritten
   in place at its listed length is read as it now is.
 - To rank a loose tree below the paks it is mounted with, mount it first
