@@ -239,15 +239,38 @@ mod tests {
         }
     }
 
+    /// Whether `a` and `b` are the same fault: one variant with equal
+    /// fields, an I/O source compared by its kind.
+    fn same_fault(a: &LooseEntryFault, b: &LooseEntryFault) -> bool {
+        use LooseEntryFault as F;
+        match (a, b) {
+            (F::Vanished { source: x }, F::Vanished { source: y })
+            | (F::Unreadable { source: x }, F::Unreadable { source: y }) => x.kind() == y.kind(),
+            (F::Replaced, F::Replaced) => true,
+            (
+                F::Resized { listed, found },
+                F::Resized {
+                    listed: l,
+                    found: f,
+                },
+            ) => (listed, found) == (l, f),
+            (F::TooLarge { size, cap }, F::TooLarge { size: s, cap: c }) => (size, cap) == (s, c),
+            _ => false,
+        }
+    }
+
     /// The fault a read of `path` failed with, through both read paths,
     /// which must agree.
     fn read_fault(reader: &LooseReader, path: &str) -> LooseEntryFault {
-        let whole = reader.read_entry(path).unwrap_err();
-        let streamed = reader.read_entry_to(path, &mut Vec::new()).unwrap_err();
-        assert_eq!(whole.to_string(), streamed.to_string());
-        let named = matches!(&whole, PaksmithError::LooseEntry { path: at, .. } if at == path);
-        assert!(named, "{whole}");
-        loose_fault(whole)
+        let read = |err: PaksmithError| {
+            let named = matches!(&err, PaksmithError::LooseEntry { path: at, .. } if at == path);
+            assert!(named, "{err}");
+            loose_fault(err)
+        };
+        let whole = read(reader.read_entry(path).unwrap_err());
+        let streamed = read(reader.read_entry_to(path, &mut Vec::new()).unwrap_err());
+        assert!(same_fault(&whole, &streamed), "{whole} != {streamed}");
+        whole
     }
 
     #[test]
@@ -311,7 +334,7 @@ mod tests {
                 listed: size,
                 found,
             };
-            assert_eq!(fault.to_string(), want.to_string());
+            assert!(same_fault(&fault, &want), "{fault}");
             assert_eq!(out.len(), written);
         }
     }
