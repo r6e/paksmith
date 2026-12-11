@@ -25,6 +25,16 @@ pub fn max_mount_point_bytes() -> usize {
     MAX_MOUNT_POINT_BYTES
 }
 
+/// The virtual root `mount_point`, that of the archive at `archive`,
+/// names; [`Mount::at_mount_point`] documents the error.
+pub(super) fn root_of(archive: &Path, mount_point: &str) -> crate::Result<Box<str>> {
+    virtual_root_of(mount_point).map_err(|fault| PaksmithError::MountPoint {
+        archive: archive.to_path_buf(),
+        mount_point: clamp_path(mount_point).into_owned(),
+        fault,
+    })
+}
+
 /// The virtual root `mount` names: empty, or segments each followed by
 /// `/`. Empty segments are skipped.
 fn virtual_root_of(mount: &str) -> Result<Box<str>, MountPointFault> {
@@ -89,17 +99,21 @@ impl Mount {
         reader: Arc<dyn ContainerReader>,
     ) -> crate::Result<Self> {
         let source = source.into();
-        match virtual_root_of(reader.mount_point()) {
-            Ok(root) => Ok(Self {
-                source,
-                reader,
-                root,
-            }),
-            Err(fault) => Err(PaksmithError::MountPoint {
-                archive: source,
-                mount_point: clamp_path(reader.mount_point()).into_owned(),
-                fault,
-            }),
+        let root = root_of(&source, reader.mount_point())?;
+        Ok(Self::under(source, reader, root))
+    }
+
+    /// Pairs `reader` with `source` at `root`, a virtual root
+    /// [`root_of`] gave.
+    pub(super) fn under(
+        source: impl Into<PathBuf>,
+        reader: Arc<dyn ContainerReader>,
+        root: Box<str>,
+    ) -> Self {
+        Self {
+            source: source.into(),
+            reader,
+            root,
         }
     }
 
