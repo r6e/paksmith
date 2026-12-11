@@ -270,16 +270,18 @@ fn read_budget(files: &[LooseFile]) -> crate::Result<Mutex<ReadBudget>> {
     Ok(Mutex::new(ReadBudget::new(capacity, files.len())?))
 }
 
-/// The bytes `files` hold, a file listed at several paths counted once:
-/// on unix, files of one device and inode are one file. A file past the
-/// size cap is left out, since its read is refused before admission.
+/// The bytes `files` hold, a file listed at several paths counted once,
+/// at the largest size it is listed at: on unix, files of one device and
+/// inode are one file. A file past the size cap is left out, since its
+/// read is refused before admission.
 fn distinct_bytes(files: &[LooseFile]) -> crate::Result<u64> {
     let mut keyed = Vec::new();
     let (context, seam) = (AllocationContext::LooseIndex, PakSeam::LooseIndex);
     try_reserve_index(&mut keyed, files.len(), context, seam)?;
     let admissible = files.iter().filter(|f| check_loose_size(f.size).is_ok());
     keyed.extend(admissible.map(|f| (f.identity, f.size)));
-    keyed.sort_unstable();
+    // Largest size first within an identity, so the dedup keeps it.
+    keyed.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
     keyed.dedup_by(|later, first| later.0.is_some() && later.0 == first.0);
     Ok(keyed.iter().fold(0u64, |sum, f| sum.saturating_add(f.1)))
 }
@@ -938,6 +940,24 @@ mod tests {
             distinct_bytes(&[at_cap, listed("", MAX_LOOSE_ENTRY_BYTES + 1, None)]).unwrap(),
             MAX_LOOSE_ENTRY_BYTES
         );
+    }
+
+    /// Paths to one file listed at different sizes, as when it grew
+    /// while the tree was listed, count the largest size a read could
+    /// be admitted at, so no admissible read of it is refused for want
+    /// of bytes.
+    #[test]
+    fn distinct_bytes_count_an_identity_at_its_largest_admissible_size() {
+        let over = MAX_LOOSE_ENTRY_BYTES + 1;
+        let files = [
+            listed("", 4, Some((1, 7))),
+            listed("", 9, Some((1, 7))),
+            listed("", 6, Some((2, 7))),
+            listed("", 3, Some((2, 7))),
+            listed("", 5, Some((3, 7))),
+            listed("", over, Some((3, 7))),
+        ];
+        assert_eq!(distinct_bytes(&files).unwrap(), 9 + 6 + 5);
     }
 
     /// The budget's counts and its scratch of identities are reserved
