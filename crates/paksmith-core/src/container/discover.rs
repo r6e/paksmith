@@ -401,13 +401,16 @@ fn member_name(name: &OsStr) -> Result<&str, DiscoverReason> {
 }
 
 /// `path`'s segments below `root`, joined with `/`, or why one of them
-/// can't name a loose entry.
+/// can't name a loose entry. A path not below `root`, which the walk
+/// never builds, is `Unreadable`.
 #[cfg_attr(
     not(test),
     expect(dead_code, reason = "a loose listing uses it in a later change")
 )]
 fn relative_path(root: &Path, path: &Path) -> Result<String, DiscoverReason> {
-    let below = path.strip_prefix(root).unwrap_or(path);
+    let below = path
+        .strip_prefix(root)
+        .map_err(|_| DiscoverReason::Unreadable)?;
     let mut joined = String::new();
     for segment in below {
         if !joined.is_empty() {
@@ -1397,6 +1400,15 @@ mod tests {
             Ok("Game/Content/A.uasset")
         );
         assert_eq!(relative_path(root, &root.join("a")).as_deref(), Ok("a"));
+    }
+
+    /// A path outside the root has no entry path, rather than its own
+    /// full path standing in for one.
+    #[test]
+    fn a_path_outside_the_root_has_no_relative_path() {
+        let outside = Path::new("Other").join("A.uasset");
+        let refused = relative_path(Path::new("Mods"), &outside);
+        assert_eq!(refused, Err(DiscoverReason::Unreadable));
     }
 
     #[cfg(unix)]
