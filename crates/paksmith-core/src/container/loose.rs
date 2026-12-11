@@ -61,9 +61,10 @@ impl LooseOptions {
     /// against the bytes the listed files hold, a file reached by several
     /// paths counted once on unix; its second read is free; any later
     /// read is refused. A read refused before it is admitted, its file
-    /// gone, replaced, resized or too large when opened, isn't counted;
-    /// one refused once admitted, as the file changes mid-read, its
-    /// buffer can't be reserved or the writer fails, is. Listing entries
+    /// gone, replaced, resized or past 8 GiB when opened, isn't counted;
+    /// one refused once admitted, as the file changes mid-read, a whole
+    /// read is too large for memory (past `usize` off 64-bit) or its
+    /// buffer can't be reserved, or the writer fails, is. Listing entries
     /// or their metadata reads nothing.
     #[must_use]
     pub fn with_read_budget(mut self) -> Self {
