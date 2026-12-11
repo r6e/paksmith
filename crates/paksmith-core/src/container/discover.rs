@@ -157,8 +157,11 @@ pub enum DiscoverReason {
     /// directory, which a walk doesn't descend.
     SymlinkedDirectory,
     /// The entry is neither a regular file nor a directory (a FIFO,
-    /// socket or device), or a link to one. [`discover_archives`] gives
-    /// it only for an entry named like an archive.
+    /// socket or device), or a link to one. A loose-file listing also
+    /// gives it for an entry listed as a regular file that is no longer
+    /// one when it is stat'd, such as a directory or link swapped in.
+    /// [`discover_archives`] gives it only for an entry named like an
+    /// archive.
     NotARegularFile,
     /// The entry is a symbolic link to a file, which a loose-file
     /// listing doesn't follow. [`discover_archives`] never gives this.
@@ -455,9 +458,12 @@ fn member_name(name: &OsStr) -> Result<&str, DiscoverReason> {
 }
 
 /// `path`'s segments below `root`, joined with `/`, or why one of them
-/// can't name a loose entry.
+/// can't name a loose entry. A path not below `root`, which the walk
+/// never builds, is `Unreadable`.
 fn relative_path(root: &Path, path: &Path) -> Result<String, DiscoverReason> {
-    let below = path.strip_prefix(root).unwrap_or(path);
+    let below = path
+        .strip_prefix(root)
+        .map_err(|_| DiscoverReason::Unreadable)?;
     let mut joined = String::new();
     for segment in below {
         if !joined.is_empty() {
@@ -600,22 +606,24 @@ impl Rules for Loose {
         Ok(())
     }
 
-    /// Keep the files read from `dir` only when it is listed whole.
-    /// Otherwise `dir` is left out with one notice, the subdirectories
-    /// queued from it still walked; the root must be listed whole, and
-    /// the error ending the listing names the entry that failed.
+    /// Keep the files and notices read from `dir` only when it is listed
+    /// whole. Otherwise `dir` is left out with one notice, the
+    /// subdirectories queued from it still walked; the root must be
+    /// listed whole, and the error ending the listing names the entry
+    /// that failed.
     fn read_dir(
         walk: &mut Walk<'_, Self>,
         dir: &Path,
         entries: impl IntoIterator<Item = io::Result<fs::DirEntry>>,
         depth: usize,
     ) -> crate::Result<()> {
-        let kept = walk.rules.files.len();
+        let (kept, noticed) = (walk.rules.files.len(), walk.skipped.len());
         walk.read(dir, entries, depth)?;
         let Some((path, error)) = walk.rules.failed.take() else {
             return Ok(());
         };
         walk.rules.files.truncate(kept);
+        walk.skipped.truncate(noticed);
         if depth == 0 {
             return Err(walk.unreadable(&path, &error));
         }
@@ -1652,6 +1660,15 @@ mod tests {
         assert_eq!(relative_path(root, &root.join("a")).as_deref(), Ok("a"));
     }
 
+    /// A path outside the root has no entry path, rather than its own
+    /// full path standing in for one.
+    #[test]
+    fn a_path_outside_the_root_has_no_relative_path() {
+        let outside = Path::new("Other").join("A.uasset");
+        let refused = relative_path(Path::new("Mods"), &outside);
+        assert_eq!(refused, Err(DiscoverReason::Unreadable));
+    }
+
     #[cfg(unix)]
     #[test]
     fn member_name_refuses_a_name_that_is_not_utf8() {
@@ -1873,6 +1890,33 @@ mod tests {
         assert_eq!(kind, Some(io::ErrorKind::PermissionDenied));
     }
 
+    /// Unix only: a directory dropped for a failed entry keeps none of
+    /// the notices read from it either, only its one `Unreadable`
+    /// notice; an earlier directory's notices stay.
+    #[cfg(unix)]
+    #[test]
+    fn a_dropped_directory_leaves_one_notice() {
+        let root = tree(&["a/one.uasset", "b/two.uasset"]);
+        let at = |name: &str| root.path().join(name);
+        std::os::unix::fs::symlink(at("a/one.uasset"), at("a/link.uasset")).unwrap();
+        std::os::unix::fs::symlink(at("b/two.uasset"), at("b/link.uasset")).unwrap();
+        let mut walk = loose_walk(root.path());
+        Loose::read_dir(&mut walk, &at("a"), fs::read_dir(at("a")).unwrap(), 1).unwrap();
+        let denied = [Err(io::Error::from(io::ErrorKind::PermissionDenied))];
+        let b = fs::read_dir(at("b")).unwrap().chain(denied);
+        Loose::read_dir(&mut walk, &at("b"), b, 1).unwrap();
+        let (_, skipped) = walk.into_parts();
+        let notices: Vec<_> = skipped
+            .iter()
+            .map(|n| (n.path().to_path_buf(), n.reason()))
+            .collect();
+        let want = [
+            (at("a/link.uasset"), DiscoverReason::SymlinkedFile),
+            (at("b"), DiscoverReason::Unreadable),
+        ];
+        assert_eq!(notices, want);
+    }
+
     /// A directory listed whole keeps its files and gets no notice.
     #[test]
     fn a_directory_listed_whole_keeps_its_files() {
@@ -2078,39 +2122,34 @@ mod tests {
         assert_eq!(source.kind(), io::ErrorKind::NotFound);
     }
 
-    /// A file that stopped being a regular file after its directory was
-    /// listed is left out, not indexed with the new entry's size.
+    /// A file that stopped being a regular file after its entry was typed
+    /// is left out, not indexed with the new entry's size. The entry is
+    /// handed to the rules as a file directly, as the walk does once it
+    /// has typed one, so no filesystem's cached entry type is relied on.
     #[test]
     fn a_file_turned_directory_since_listing_is_left_out() {
-        let root = tree(&["a.uasset", "b.uasset"]);
+        let root = tree(&["b.uasset/"]);
         let b = root.path().join("b.uasset");
-        let entries = entries_then(root.path(), || {
-            fs::remove_file(&b).unwrap();
-            fs::create_dir(&b).unwrap();
-        });
         let mut walk = loose_walk(root.path());
-        Loose::read_dir(&mut walk, root.path(), entries, 0).unwrap();
-        assert_eq!(loose_paths(&walk), ["a.uasset"]);
+        Loose::file(&mut walk, b.clone()).unwrap();
+        assert!(walk.rules.files.is_empty());
         assert_eq!(
             only_notice(walk),
             (b, DiscoverReason::NotARegularFile, None)
         );
     }
 
-    /// A file swapped for a link to a file after the listing is left out,
-    /// its stat taken without following the link.
+    /// A file swapped for a link to a file after its entry was typed is
+    /// left out, its stat taken without following the link.
     #[cfg(unix)]
     #[test]
     fn a_file_turned_link_since_listing_is_left_out() {
-        let root = tree(&["a.uasset", "b.uasset"]);
+        let root = tree(&["a.uasset"]);
         let (a, b) = (root.path().join("a.uasset"), root.path().join("b.uasset"));
-        let entries = entries_then(root.path(), || {
-            fs::remove_file(&b).unwrap();
-            link(&a, &b);
-        });
+        link(&a, &b);
         let mut walk = loose_walk(root.path());
-        Loose::read_dir(&mut walk, root.path(), entries, 0).unwrap();
-        assert_eq!(loose_paths(&walk), ["a.uasset"]);
+        Loose::file(&mut walk, b.clone()).unwrap();
+        assert!(walk.rules.files.is_empty());
         assert_eq!(
             only_notice(walk),
             (b, DiscoverReason::NotARegularFile, None)
