@@ -10,8 +10,8 @@ use super::{ContainerFormat, ContainerReader, DiscoverNotice, EntryFlags, EntryM
 use crate::PaksmithError;
 use crate::error::{AllocationContext, IndexParseFault, LooseEntryFault};
 
-/// The mount point a loose container has unless its options name one:
-/// its files sit at the virtual root.
+/// The mount point every loose container has: its files sit at the
+/// virtual root.
 const DEFAULT_MOUNT_POINT: &str = "../../../";
 
 /// Bytes offered to a loose file per read: std's `DEFAULT_BUF_SIZE`.
@@ -27,14 +27,15 @@ pub fn max_loose_entry_bytes() -> u64 {
     MAX_LOOSE_ENTRY_BYTES
 }
 
-/// How [`open_loose`] sets up the container it opens.
+/// How [`open_loose`] sets up the container it opens. There are no
+/// options yet: every loose container mounts at `../../../`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct LooseOptions {}
 
 impl LooseOptions {
-    /// The default options: mount point `../../../`, so the files sit at
-    /// the virtual root.
+    /// The default options, the only ones there are: mount point
+    /// `../../../`, so the files sit at the virtual root.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -45,7 +46,7 @@ impl LooseOptions {
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct OpenedLoose {
-    /// The container, at the virtual root its mount point names.
+    /// The container, its files at the virtual root.
     pub mount: Mount,
     /// A notice for each entry left out of the listing, sorted by path.
     pub skipped: Vec<DiscoverNotice>,
