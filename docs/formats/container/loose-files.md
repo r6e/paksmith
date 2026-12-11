@@ -30,8 +30,8 @@ None. An entry is a regular file, its bytes the entry's bytes. The
 directory gives each entry only its path relative to the root, the
 segments below it joined with `/`; a mount point is applied by whatever
 mounts the tree, as for a pak. Under the mount point `../../../Game/`,
-the file at `Content/A.uasset` below the root is the entry
-`Game/Content/A.uasset`.
+the file at `Content/A.uasset` below the root is read at the virtual
+path `Game/Content/A.uasset`.
 
 ## Variants
 
@@ -64,7 +64,7 @@ ranks below every archive, base or patch.
 | Directory entries listed, directories included | 1,048,576 | `LooseListing` with `TooManyEntries` |
 | Levels below the root | 32 | `LooseListing` with `TooDeep` |
 | Path bytes charged: each kept file's path below the root, each queued directory's and notice's full path | 256 MiB | `LooseListing` with `TooManyPathBytes` |
-| Bytes a file may hold for a read to take it | 8 GiB, as a pak entry | `LooseEntry` with `TooLarge` |
+| Bytes a file may hold for a read to take it | 8 GiB, as a pak entry; read whole off 64-bit, also `usize::MAX` | `LooseEntry` with `TooLarge` |
 
 Each is a constant with a `__test_utils` accessor.
 
