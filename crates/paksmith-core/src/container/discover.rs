@@ -475,7 +475,12 @@ fn relative_path(root: &Path, path: &Path) -> Result<String, DiscoverReason> {
 #[derive(Debug)]
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "a loose container opens it in a later change")
+    allow(
+        dead_code,
+        reason = "only the loose listing, itself unused until a later change, \
+                  builds it; rustc 1.92 and later releases disagree on whether \
+                  that leaves it dead"
+    )
 )]
 struct LooseFile {
     /// The file's path below the root, its segments joined with `/`.
