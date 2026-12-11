@@ -11,8 +11,9 @@ data (see [`../asset/companion-resolution.md`](../asset/companion-resolution.md)
 A pak packs those files; a loose tree is the same files left in a
 directory, at the paths the pak would give them below its mount point.
 An IoStore container holds the same packages converted to its own
-package format, in chunks (see [`iostore-utoc.md`](iostore-utoc.md)). There is no index and no header: the directory
-listing is the container's table of contents.
+package format, in chunks (see [`iostore-utoc.md`](iostore-utoc.md)).
+There is no index and no header: the directory listing is the
+container's table of contents.
 
 Read [`pak.md`](pak.md) first for mount points and for how archives
 override one another, which a loose tree takes part in.
