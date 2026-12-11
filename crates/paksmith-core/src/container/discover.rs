@@ -157,8 +157,11 @@ pub enum DiscoverReason {
     /// directory, which a walk doesn't descend.
     SymlinkedDirectory,
     /// The entry is neither a regular file nor a directory (a FIFO,
-    /// socket or device), or a link to one. [`discover_archives`] gives
-    /// it only for an entry named like an archive.
+    /// socket or device), or a link to one. A loose-file listing also
+    /// gives it for an entry listed as a regular file that is no longer
+    /// one when it is stat'd, such as a directory or link swapped in.
+    /// [`discover_archives`] gives it only for an entry named like an
+    /// archive.
     NotARegularFile,
     /// The entry is a symbolic link to a file, which a loose-file
     /// listing doesn't follow. [`discover_archives`] never gives this.
