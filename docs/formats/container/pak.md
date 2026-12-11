@@ -419,6 +419,26 @@ does not surface as the fault its bullet names.
   Cap of 256 bytes on a mount point `Mount::at_mount_point` applies,
   checked before any other rule (`MAX_MOUNT_POINT_BYTES`). Surfaces as
   `PaksmithError::MountPoint { fault: MountPointFault::TooLong { len, max }, … }`.
+- **`max_discovery_entries()`**
+  (`crates/paksmith-core/src/container/discover.rs`).
+  Cap of 262,144 directory entries `discover_archives` reads, each
+  counted before anything is kept (`MAX_DISCOVERY_ENTRIES`). Surfaces as
+  `PaksmithError::Discovery { fault: DiscoveryFault::TooManyEntries { cap }, … }`;
+  the walk fails rather than truncate its result.
+- **`max_discovery_depth()`**
+  (`crates/paksmith-core/src/container/discover.rs`).
+  Cap of 32 directory levels below the root `discover_archives`
+  descends (`MAX_DISCOVERY_DEPTH`). Surfaces as
+  `PaksmithError::Discovery { fault: DiscoveryFault::TooDeep { cap }, … }`;
+  the walk fails rather than truncate its result.
+- **`max_discovery_path_bytes()`**
+  (`crates/paksmith-core/src/container/discover.rs`).
+  Cap of 64 MiB on the paths `discover_archives` queues or keeps over
+  the whole walk, in total: every subdirectory it queues, even once
+  read, every path it keeps and every notice's path
+  (`MAX_DISCOVERY_PATH_BYTES`). Surfaces as
+  `PaksmithError::Discovery { fault: DiscoveryFault::TooManyPathBytes { cap }, … }`;
+  the walk fails rather than truncate its result.
 - **Entry-record minimums** (`crates/paksmith-core/src/container/pak/index/`).
   `PakEntryHeader::min_wire_size(version)` is the smallest entry header:
   `8 (offset) + 8 (compressed_size) + 8 (uncompressed_size) + 1 or 4 (compr method: 1 byte for V8A) + 20 (sha1) + 1 (flags) + 4 (compression_block_size, present unconditionally for v3+)`,
@@ -858,6 +878,55 @@ changes nothing. See
 [`../asset/companion-resolution.md`](../asset/companion-resolution.md)'s
 *Across mounted archives*.
 
+### Finding archives in a directory
+
+Pointed at a directory, CUE4Parse fails when it does not exist and
+otherwise enumerates `*.*` under it with the caller's search
+option[^20]. It upper-cases a file's extension, the text after its last
+`.`, so `x.pak.bak` is no archive, and registers a `PAK` or `UTOC` file
+as a container, and a `UPAK` one for one game. It skips one whose full
+path holds `Binaries\ThirdParty\CEF` (case ignored),
+`Binaries\Win32\host`, `Binaries\Win64\host`, `\qtwebengine_`,
+`NexonPlatformWebView\ThirdParty` or `SnapversePCGameSDK`; all but the
+last are written with `\`, so they match only paths that use it. A
+`.uproject` file at the top makes the search recursive and stops any
+container from being registered, the directory then being read as loose
+files. FModel
+builds every local provider with `SearchOption.AllDirectories`, so it
+finds archives in subdirectories such as `Paks/~mods`[^21]. retoc reads
+only the directory's own entries, keeps a name whose extension is
+exactly `utoc`, case-sensitive, and ends the open at the first entry it
+can't read[^22]. repak's CLI unpacks the archives named as its
+arguments and searches no directory for them[^23].
+
+`paksmith_core::container::discover_archives` descends subdirectories to
+32 levels below the root, reads at most 262,144 directory entries and
+queues or keeps at most 64 MiB of paths over the whole walk, in total,
+failing past any cap rather than stopping short. It keeps a regular file
+whose last extension is `pak`, ASCII case ignored, and lists a `utoc`
+one, `.o.utoc` included, apart as found but not yet readable; `.ucas`
+and `.sig` files are ignored. A name with nothing before its only `.`,
+such as `.pak`, has no extension to paksmith, though CUE4Parse registers
+it[^20]. It prunes no directory, so it is best pointed at the game's
+`Content/Paks` rather than its install root. Below the root it follows a
+link to a regular file, listed at the link's path, and descends no link
+to a directory or Windows junction it finds while listing, leaving it
+out with a notice. These checks are made when an entry is listed: a
+subdirectory swapped for a link to a directory after that is still read
+through the link, since Rust's standard library can't open a directory
+without following one, while one swapped for a looping link is left out.
+paksmith recognizes a loop by its OS error code on Linux, Android, Apple
+platforms, the BSDs, illumos, Solaris and Windows; elsewhere a looping
+link ends the walk. An entry named like an archive that is neither a
+regular file nor a directory, a FIFO say, is left out with a notice and
+never opened. A subdirectory paksmith can't read, an entry whose type it
+can't read or a link named like an archive that it can't follow is left
+out with a notice, even when the path is longer than the platform
+allows; a link with another name that it can't follow is passed over. A
+failure that says nothing about the entry, such as running out of file
+handles, ends the walk, as does any failure reading the root. The
+archives come back in no order; `mount_order`, above, gives them one.
+
 ## References
 
 [^1]: `trumank/repak/repak/src/pak.rs@355b5f62f51959c7cc6dd5a51708646ef483065d` — paksmith's primary pak
@@ -1008,3 +1077,20 @@ changes nothing. See
     only when its archive's read order is lower than that of the entry
     already kept, so of two equal archives the later one replaces the
     earlier.
+[^20]: `FabianFG/CUE4Parse/CUE4Parse/FileProvider/DefaultFileProvider.cs@1f1b7ae6dc1f6e9675bccaaad05f3df12293c3a6` —
+    L54-L55 throw when the directory doesn't exist. L91 makes the search
+    recursive when L78 finds a `.uproject` at the top, and L104 then
+    registers no container. L93 enumerates `*.*` with the search option,
+    L95 takes the extension's text after its `.` with `ToUpper`, L104
+    keeps `PAK` and `UTOC`, and `UPAK` for `GAME_LordOfMysteries`, and
+    L106 skips a path holding one of the listed fragments.
+[^21]: `4sval/FModel/FModel/ViewModels/CUE4ParseViewModel.cs@83e39a4268daca51502b01490644e2bcf78fe0b7` —
+    L154-L177: each game's local provider, the default included, is
+    built with `SearchOption.AllDirectories`.
+[^22]: `trumank/retoc/retoc/src/iostore.rs@885a8dae740cb1ce1e41ff2e74f67f9f0c118237` —
+    L189-L196 (`IoStoreBackend::open`): one `fs::read_dir` of the
+    directory, `?` on each entry, and
+    `path.extension() == Some(OsStr::new("utoc"))` (L194).
+[^23]: `trumank/repak/repak_cli/src/main.rs@355b5f62f51959c7cc6dd5a51708646ef483065d` —
+    L43-L47 take `unpack`'s inputs as a list of paths, and L320-L326
+    open each one.

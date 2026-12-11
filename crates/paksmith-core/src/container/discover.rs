@@ -194,6 +194,9 @@ impl DiscoverNotice {
 /// Archives already found in a subdirectory whose listing then fails are
 /// kept.
 ///
+/// `docs/formats/container/pak.md`, "Finding archives in a directory",
+/// compares these rules with CUE4Parse's, FModel's, retoc's and repak's.
+///
 /// # Errors
 ///
 /// [`PaksmithError::Discovery`], at the first problem met, with
