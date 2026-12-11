@@ -169,7 +169,11 @@ impl LooseReader {
 
     fn read_entry(&self, path: &str) -> crate::Result<Vec<u8>> {
         let (file, size) = self.open_listed(path)?;
-        let len = usize::try_from(size).unwrap_or(usize::MAX);
+        // Under the cap, a size past usize only arises off 64-bit.
+        let Ok(len) = usize::try_from(size) else {
+            let cap = u64::try_from(usize::MAX).unwrap_or(u64::MAX);
+            return Err(self.fault(path, LooseEntryFault::TooLarge { size, cap }));
+        };
         let mut out = Vec::new();
         out.try_reserve_exact(len)
             .map_err(|source| PaksmithError::InvalidIndex {
