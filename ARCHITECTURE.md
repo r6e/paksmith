@@ -66,6 +66,10 @@ The load-bearing library. All format knowledge, parsing logic, and data models l
     asking for each one's key by its GUID and leaving out, with a
     `SkipNotice` saying why, each archive that fails for a reason of its
     own.
+  - `container/discover.rs` — `discover_archives`: finds the `.pak`
+    archives under a directory, walking it with caps on depth, entry
+    count and path bytes, and lists IoStore tables of contents apart as not yet
+    readable.
 - `asset/` — UAsset deserialization. The structural header parser
   (`PackageSummary`, `NameTable` with dual CityHash16 trailer,
   `ImportTable`, `ExportTable`, and the `AssetContext` bundle threaded

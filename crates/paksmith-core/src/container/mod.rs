@@ -6,13 +6,18 @@
 //! it yet. [`open`] is the container-agnostic entry point — it returns
 //! `Arc<dyn ContainerReader>` so callers never name a concrete reader
 //! type. [`MountedSet`] holds several opened archives and picks which one
-//! serves each path.
+//! serves each path. [`discover_archives`] finds the archives under a
+//! directory.
 
+mod discover;
 mod mounted;
 mod open_set;
 pub mod pak;
 mod read_order;
 
+pub use discover::{DiscoveredArchives, discover_archives};
+#[cfg(feature = "__test_utils")]
+pub use discover::{max_discovery_depth, max_discovery_entries, max_discovery_path_bytes};
 #[cfg(feature = "__test_utils")]
 pub use mounted::max_mount_point_bytes;
 #[cfg(all(test, feature = "__test_utils"))]

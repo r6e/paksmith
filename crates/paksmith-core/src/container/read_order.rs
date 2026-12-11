@@ -20,7 +20,9 @@ const MAX_PATCH_NUMBER: u32 = i32::MAX.unsigned_abs();
 /// component by component, and the later path wins.
 ///
 /// The order agrees with `Path` equality, so a following `dedup` removes
-/// every duplicate. Never panics or allocates.
+/// every duplicate. Never panics or allocates. The archives
+/// [`super::discover_archives`] finds come in no order; this gives them
+/// one.
 ///
 /// `docs/formats/container/pak.md`, "Read order across archives",
 /// compares this rule with CUE4Parse's, retoc's and FModel's.
