@@ -471,6 +471,9 @@ struct Loose {
     /// Why the directory being read can't be listed whole, if it can't:
     /// the entry or directory that failed, and its error.
     failed: Option<(PathBuf, io::Error)>,
+    /// Where, among the walk's notices, those for the subdirectories of
+    /// the directory being read that are left out whole sit, in order.
+    subtrees: Vec<usize>,
 }
 
 impl Rules for Loose {
@@ -485,7 +488,7 @@ impl Rules for Loose {
 
     fn directory(walk: &mut Walk<'_, Self>, path: PathBuf, depth: usize) -> crate::Result<()> {
         match path.file_name().map(member_name) {
-            Some(Err(reason)) => walk.skip(path, reason, None),
+            Some(Err(reason)) => Self::skip_subtree(walk, path, reason),
             _ => walk.descend(path, depth),
         }
     }
@@ -512,6 +515,9 @@ impl Rules for Loose {
             Ok(_) => DiscoverReason::NotARegularFile,
             Err(e) => return walk.leave_out(path, e),
         };
+        if reason == DiscoverReason::SymlinkedDirectory {
+            return Self::skip_subtree(walk, path, reason);
+        }
         walk.skip(path, reason, None)
     }
 
@@ -531,11 +537,12 @@ impl Rules for Loose {
         Ok(())
     }
 
-    /// Keep the files and notices read from `dir` only when it is listed
-    /// whole. Otherwise `dir` is left out with one notice, the
-    /// subdirectories queued from it still walked; the root must be
-    /// listed whole, and the error ending the listing names the entry
-    /// that failed.
+    /// Keep the files read from `dir`, and the notices for its other
+    /// entries, only when it is listed whole. Otherwise `dir` is left out
+    /// with one notice, the subdirectories queued from it still walked
+    /// and those left out whole, by name or as a link, keeping their
+    /// notices; the root must be listed whole, and the error ending the
+    /// listing names the entry that failed.
     fn read_dir(
         walk: &mut Walk<'_, Self>,
         dir: &Path,
@@ -543,12 +550,19 @@ impl Rules for Loose {
         depth: usize,
     ) -> crate::Result<()> {
         let (kept, noticed) = (walk.rules.files.len(), walk.skipped.len());
+        walk.rules.subtrees.clear();
         walk.read(dir, entries, depth)?;
         let Some((path, error)) = walk.rules.failed.take() else {
             return Ok(());
         };
         walk.rules.files.truncate(kept);
-        walk.skipped.truncate(noticed);
+        let mut subtrees = walk.rules.subtrees.iter().copied().peekable();
+        let mut at = 0;
+        walk.skipped.retain(|_| {
+            let here = at;
+            at += 1;
+            here < noticed || subtrees.next_if_eq(&here).is_some()
+        });
         if depth == 0 {
             return Err(walk.unreadable(&path, &error));
         }
@@ -557,6 +571,20 @@ impl Rules for Loose {
 }
 
 impl Loose {
+    /// Leave out `path`, a subdirectory of the directory being read, with
+    /// its subtree; its notice stays even if that directory is dropped,
+    /// since nothing else says the subtree is missing.
+    fn skip_subtree(
+        walk: &mut Walk<'_, Self>,
+        path: PathBuf,
+        reason: DiscoverReason,
+    ) -> crate::Result<()> {
+        let at = walk.skipped.len();
+        walk.skip(path, reason, None)?;
+        walk.rules.subtrees.push(at);
+        Ok(())
+    }
+
     /// Mark the directory being read as not listed whole, for `error`
     /// reading `path`, unless an earlier one already did.
     fn fail(&mut self, path: PathBuf, error: io::Error) {
@@ -1816,6 +1844,37 @@ mod tests {
         let want = [
             (at("a/link.uasset"), DiscoverReason::SymlinkedFile),
             (at("b"), DiscoverReason::Unreadable),
+        ];
+        assert_eq!(notices, want);
+    }
+
+    /// Unix only: a dropped directory keeps the notices for subdirectories
+    /// it left out whole, by name or as a link, since the walk queued
+    /// neither and nothing else says their subtrees are missing; the
+    /// notice for a file link in it goes with its files. A directory
+    /// read whole before it keeps its own such notice.
+    #[cfg(unix)]
+    #[test]
+    fn a_dropped_directory_keeps_its_left_out_subtrees_notices() {
+        let root = tree(&["a/bad\\name/", "b/two.uasset", "b/bad\\name/", "other/"]);
+        let at = |name: &str| root.path().join(name);
+        std::os::unix::fs::symlink(at("other"), at("b/dir_link")).unwrap();
+        std::os::unix::fs::symlink(at("b/two.uasset"), at("b/file_link.uasset")).unwrap();
+        let mut walk = loose_walk(root.path());
+        Loose::read_dir(&mut walk, &at("a"), fs::read_dir(at("a")).unwrap(), 1).unwrap();
+        let denied = [Err(io::Error::from(io::ErrorKind::PermissionDenied))];
+        let b = fs::read_dir(at("b")).unwrap().chain(denied);
+        Loose::read_dir(&mut walk, &at("b"), b, 1).unwrap();
+        let (_, skipped) = walk.into_parts();
+        let notices: Vec<_> = skipped
+            .iter()
+            .map(|n| (n.path().to_path_buf(), n.reason()))
+            .collect();
+        let want = [
+            (at("a/bad\\name"), DiscoverReason::UnportableName),
+            (at("b"), DiscoverReason::Unreadable),
+            (at("b/bad\\name"), DiscoverReason::UnportableName),
+            (at("b/dir_link"), DiscoverReason::SymlinkedDirectory),
         ];
         assert_eq!(notices, want);
     }
