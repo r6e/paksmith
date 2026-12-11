@@ -316,19 +316,27 @@ mod tests {
         }
     }
 
-    /// Yields `script` read by read, then ends.
-    struct Scripted(std::vec::IntoIter<io::Result<&'static [u8]>>);
+    /// Yields `script` read by read, then ends. A chunk longer than the
+    /// buffer it is read into is yielded over as many reads as it takes.
+    struct Scripted {
+        script: std::vec::IntoIter<io::Result<&'static [u8]>>,
+        rest: &'static [u8],
+    }
 
     impl Read for Scripted {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            match self.0.next() {
-                Some(Ok(bytes)) => {
-                    buf[..bytes.len()].copy_from_slice(bytes);
-                    Ok(bytes.len())
+            if self.rest.is_empty() {
+                match self.script.next() {
+                    Some(Ok(bytes)) => self.rest = bytes,
+                    Some(Err(e)) => return Err(e),
+                    None => return Ok(0),
                 }
-                Some(Err(e)) => Err(e),
-                None => Ok(0),
             }
+            let n = buf.len().min(self.rest.len());
+            let (now, later) = self.rest.split_at(n);
+            buf[..n].copy_from_slice(now);
+            self.rest = later;
+            Ok(n)
         }
     }
 
@@ -338,7 +346,10 @@ mod tests {
         size: u64,
     ) -> (crate::Result<u64>, Vec<u8>) {
         let mut out = Vec::new();
-        let file = Scripted(script.into_iter());
+        let file = Scripted {
+            script: script.into_iter(),
+            rest: &[],
+        };
         let read = bare(Path::new("Mods"), Vec::new()).stream("a.uasset", file, size, &mut out);
         (read, out)
     }
@@ -359,6 +370,26 @@ mod tests {
             "{fault}"
         );
         assert_eq!(out, b"");
+    }
+
+    /// A chunk longer than the read asked for is taken over several
+    /// reads, and a stream stops one byte past the listed size.
+    #[test]
+    fn a_stream_takes_a_long_chunk_over_several_reads() {
+        let (read, out) = stream_scripted(vec![Ok(b"abcdef")], 3);
+        let fault = loose_fault(read.unwrap_err());
+        let resized = matches!(
+            fault,
+            LooseEntryFault::Resized {
+                listed: 3,
+                found: 4
+            }
+        );
+        assert!(resized, "{fault}");
+        assert!(out.len() <= 3, "{out:?}");
+        let (read, out) = stream_scripted(vec![Ok(b"abcdef")], 6);
+        assert_eq!(read.unwrap(), 6);
+        assert_eq!(out, b"abcdef");
     }
 
     #[test]
