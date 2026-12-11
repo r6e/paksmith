@@ -75,8 +75,9 @@ The load-bearing library. All format knowledge, parsing logic, and data models l
     can't follow, named like an archive. A link to a regular file is
     listed at its own path. It also lists loose trees (`list_loose`)
     through the same walk, with its own caps, keeping each regular file
-    but a container, a directory whole or not at all, and following no
-    link it finds; the files come out sorted by path bytes.
+    but a container with its size and, on unix, device and inode, a
+    directory whole or not at all, and following no link it finds; the
+    files come out sorted by path bytes.
 - `asset/` — UAsset deserialization. The structural header parser
   (`PackageSummary`, `NameTable` with dual CityHash16 trailer,
   `ImportTable`, `ExportTable`, and the `AssetContext` bundle threaded
