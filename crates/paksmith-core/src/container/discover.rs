@@ -2119,39 +2119,34 @@ mod tests {
         assert_eq!(source.kind(), io::ErrorKind::NotFound);
     }
 
-    /// A file that stopped being a regular file after its directory was
-    /// listed is left out, not indexed with the new entry's size.
+    /// A file that stopped being a regular file after its entry was typed
+    /// is left out, not indexed with the new entry's size. The entry is
+    /// handed to the rules as a file directly, as the walk does once it
+    /// has typed one, so no filesystem's cached entry type is relied on.
     #[test]
     fn a_file_turned_directory_since_listing_is_left_out() {
-        let root = tree(&["a.uasset", "b.uasset"]);
+        let root = tree(&["b.uasset/"]);
         let b = root.path().join("b.uasset");
-        let entries = entries_then(root.path(), || {
-            fs::remove_file(&b).unwrap();
-            fs::create_dir(&b).unwrap();
-        });
         let mut walk = loose_walk(root.path());
-        Loose::read_dir(&mut walk, root.path(), entries, 0).unwrap();
-        assert_eq!(loose_paths(&walk), ["a.uasset"]);
+        Loose::file(&mut walk, b.clone()).unwrap();
+        assert!(walk.rules.files.is_empty());
         assert_eq!(
             only_notice(walk),
             (b, DiscoverReason::NotARegularFile, None)
         );
     }
 
-    /// A file swapped for a link to a file after the listing is left out,
-    /// its stat taken without following the link.
+    /// A file swapped for a link to a file after its entry was typed is
+    /// left out, its stat taken without following the link.
     #[cfg(unix)]
     #[test]
     fn a_file_turned_link_since_listing_is_left_out() {
-        let root = tree(&["a.uasset", "b.uasset"]);
+        let root = tree(&["a.uasset"]);
         let (a, b) = (root.path().join("a.uasset"), root.path().join("b.uasset"));
-        let entries = entries_then(root.path(), || {
-            fs::remove_file(&b).unwrap();
-            link(&a, &b);
-        });
+        link(&a, &b);
         let mut walk = loose_walk(root.path());
-        Loose::read_dir(&mut walk, root.path(), entries, 0).unwrap();
-        assert_eq!(loose_paths(&walk), ["a.uasset"]);
+        Loose::file(&mut walk, b.clone()).unwrap();
+        assert!(walk.rules.files.is_empty());
         assert_eq!(
             only_notice(walk),
             (b, DiscoverReason::NotARegularFile, None)
