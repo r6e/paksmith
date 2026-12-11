@@ -168,13 +168,18 @@ pub enum PakSeam {
     /// [`crate::error::IndexParseFault::AllocationFailed`] with
     /// `context: AllocationContext::MountedSetPathBytes`.
     MountedSetPathBytes,
+    /// A loose listing's room in its index for each file it keeps,
+    /// through `crate::error::check_index_reserve`. Surfaces as
+    /// [`crate::error::IndexParseFault::AllocationFailed`] with
+    /// `context: AllocationContext::LooseIndex`.
+    LooseIndex,
 }
 
 impl PakSeam {
     /// Total number of pak-side seam sites. Pinned by the `const _`
     /// guard below and, in `tests`, by the exhaustive `expected_pak_slot`
     /// match and the length of its list of every variant.
-    pub const COUNT: usize = 24;
+    pub const COUNT: usize = 25;
 }
 
 // Compile-time guard: refuses to build when `COUNT` and the largest
@@ -182,7 +187,7 @@ impl PakSeam {
 // the `AssetSeam` guard below): variants are declared in source order
 // with no explicit `= N` assignments and no gaps, so that
 // `last as usize + 1` equals the variant count.
-const _: [(); PakSeam::COUNT] = [(); PakSeam::MountedSetPathBytes as usize + 1];
+const _: [(); PakSeam::COUNT] = [(); PakSeam::LooseIndex as usize + 1];
 
 /// Asset parser OOM seams (#276). The inner enum of [`SeamSite::Asset`].
 ///
@@ -439,7 +444,8 @@ mod tests {
     /// `container/pak/index/mod.rs`, and `EntryReadCounts`,
     /// `BlockOutputReserve` and `BlockGrowReserve`, tested in
     /// `container/pak/mod.rs`, and `MountedSetWinners` and
-    /// `MountedSetPathBytes`, tested in `container/mounted.rs`, so that
+    /// `MountedSetPathBytes`, tested in `container/mounted.rs`, and
+    /// `LooseIndex`, tested in `container/discover.rs`, so that
     /// cargo-mutants credits them;
     /// asset-side variants are tested in
     /// `paksmith-core-tests/tests/oom_asset.rs`, except
@@ -513,6 +519,7 @@ mod tests {
                 }
                 PakSeam::MountedSetWinners => "winner_reservation_failure_is_allocation_fault",
                 PakSeam::MountedSetPathBytes => "root_reservation_failure_is_allocation_fault",
+                PakSeam::LooseIndex => "loose_index_reservation_failure_is_allocation_fault",
             }
         }
         const fn asset_integration_test_name(site: AssetSeam) -> &'static str {
@@ -634,6 +641,7 @@ mod tests {
                 PakSeam::BlockGrowReserve => 21,
                 PakSeam::MountedSetWinners => 22,
                 PakSeam::MountedSetPathBytes => 23,
+                PakSeam::LooseIndex => 24,
             }
         }
         const fn expected_asset_slot(site: AssetSeam) -> usize {
@@ -691,6 +699,7 @@ mod tests {
             PakSeam::BlockGrowReserve,
             PakSeam::MountedSetWinners,
             PakSeam::MountedSetPathBytes,
+            PakSeam::LooseIndex,
         ];
         assert_eq!(pak_all.len(), PakSeam::COUNT);
         for site in pak_all {

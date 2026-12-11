@@ -17,7 +17,10 @@ mod read_order;
 
 pub use discover::{DiscoverNotice, DiscoverReason, DiscoveredArchives, discover_archives};
 #[cfg(feature = "__test_utils")]
-pub use discover::{max_discovery_depth, max_discovery_entries, max_discovery_path_bytes};
+pub use discover::{
+    max_discovery_depth, max_discovery_entries, max_discovery_path_bytes, max_loose_depth,
+    max_loose_entries, max_loose_path_bytes,
+};
 #[cfg(feature = "__test_utils")]
 pub use mounted::max_mount_point_bytes;
 #[cfg(all(test, feature = "__test_utils"))]
