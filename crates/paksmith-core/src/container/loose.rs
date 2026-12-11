@@ -68,13 +68,13 @@ pub struct OpenedLoose {
 ///
 /// The files are listed once, here: a file created later isn't an entry,
 /// and a read of one gone, replaced or resized since fails, as does a
-/// read of one listed past 8 GiB. A file rewritten in place at its listed
-/// size is read as it now is. A container (`.pak`, `.utoc` or `.ucas`,
-/// ASCII case ignored) is passed over, since a set mounts it itself. A
-/// link, special file, or entry whose name isn't UTF-8 or holds `\` is
-/// left out with a notice. A directory below the root that can't be
-/// listed whole keeps none of its files and gets one notice; the root
-/// must be listed whole.
+/// read of one listed past 8 GiB or, read whole off 64-bit, past `usize`.
+/// A file rewritten in place at its listed size is read as it now is. A
+/// container (`.pak`, `.utoc` or `.ucas`, ASCII case ignored) is passed
+/// over, since a set mounts it itself. A link, special file, or entry
+/// whose name isn't UTF-8 or holds `\` is left out with a notice. A
+/// directory below the root that can't be listed whole keeps none of its
+/// files and gets one notice; the root must be listed whole.
 ///
 /// No link the listing finds is followed, and a read refuses a file
 /// whose path, or a directory above it, is a link when it is read.
@@ -555,7 +555,7 @@ mod tests {
         assert_eq!(out, b"");
     }
 
-    /// A chunk longer than the read asked for is taken over several
+    /// A chunk longer than the scratch buffer is taken over several
     /// reads, and a stream stops one byte past the listed size.
     #[test]
     fn a_stream_takes_a_long_chunk_over_several_reads() {
@@ -570,9 +570,11 @@ mod tests {
         );
         assert!(resized, "{fault}");
         assert!(out.len() <= 3, "{out:?}");
-        let (read, out) = stream_scripted(vec![Ok(b"abcdef")], 6);
-        assert_eq!(read.unwrap(), 6);
-        assert_eq!(out, b"abcdef");
+        let long: &'static [u8] = (0..=250u8).cycle().take(10_000).collect::<Vec<_>>().leak();
+        assert!(long.len() > SCRATCH_BYTES);
+        let (read, out) = stream_scripted(vec![Ok(long)], 10_000);
+        assert_eq!(read.unwrap(), 10_000);
+        assert_eq!(out, long);
     }
 
     #[test]
