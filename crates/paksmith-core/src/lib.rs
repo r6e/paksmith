@@ -1,8 +1,9 @@
 //! Core library for parsing and extracting Unreal Engine game assets.
 //!
 //! **Containers**: a reader for the `.pak` archive format (see
-//! [`container::pak`]). IoStore (`.utoc`/`.ucas`) is reserved but not
-//! yet implemented (Phase 8).
+//! [`container::pak`]), and a directory of loose cooked files read as a
+//! container ([`container::open_loose`]). IoStore (`.utoc`/`.ucas`) is
+//! reserved but not yet implemented (Phase 8).
 //!
 //! **UAsset parsing**: the structural header
 //! ([`asset::PackageSummary`] (`FPackageFileSummary`),

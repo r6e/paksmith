@@ -5,9 +5,10 @@
 //! Phase 8 IoStore reader; no [`ContainerReader`] implementor exists for
 //! it yet. [`open`] is the container-agnostic entry point — it returns
 //! `Arc<dyn ContainerReader>` so callers never name a concrete reader
-//! type. [`MountedSet`] holds several opened archives and picks which one
-//! serves each path. [`discover_archives`] finds the archives under a
-//! directory.
+//! type. [`open_loose`] opens a directory of loose cooked files as a
+//! container. [`MountedSet`] holds several opened archives and picks
+//! which one serves each path. [`discover_archives`] finds the archives
+//! under a directory.
 
 mod discover;
 mod loose;
@@ -24,6 +25,7 @@ pub use discover::{
 };
 #[cfg(feature = "__test_utils")]
 pub use loose::max_loose_entry_bytes;
+pub use loose::{LooseOptions, OpenedLoose, open_loose};
 #[cfg(feature = "__test_utils")]
 pub use mounted::max_mount_point_bytes;
 #[cfg(all(test, feature = "__test_utils"))]

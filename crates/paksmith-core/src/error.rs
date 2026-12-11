@@ -194,7 +194,7 @@ pub enum PaksmithError {
     /// refuses a read or can't reserve its read counts, or
     /// [`MountedSet::winning_paths`](crate::container::MountedSet::winning_paths)
     /// can't reserve its winner lists, virtual paths or served-path set, or
-    /// a loose listing can't reserve its index
+    /// [`open_loose`](crate::container::open_loose) can't reserve its index
     /// (`AllocationContext::LooseIndex`). The structured
     /// `fault` carries category-specific detail so consumers can match
     /// exhaustively rather than substring-scanning a `String` reason; the
