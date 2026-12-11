@@ -395,7 +395,7 @@ mod tests {
         assert_eq!(out, b"");
     }
 
-    /// A chunk longer than the read asked for is taken over several
+    /// A chunk longer than the scratch buffer is taken over several
     /// reads, and a stream stops one byte past the listed size.
     #[test]
     fn a_stream_takes_a_long_chunk_over_several_reads() {
@@ -410,9 +410,11 @@ mod tests {
         );
         assert!(resized, "{fault}");
         assert!(out.len() <= 3, "{out:?}");
-        let (read, out) = stream_scripted(vec![Ok(b"abcdef")], 6);
-        assert_eq!(read.unwrap(), 6);
-        assert_eq!(out, b"abcdef");
+        let long: &'static [u8] = (0..=250u8).cycle().take(10_000).collect::<Vec<_>>().leak();
+        assert!(long.len() > SCRATCH_BYTES);
+        let (read, out) = stream_scripted(vec![Ok(long)], 10_000);
+        assert_eq!(read.unwrap(), 10_000);
+        assert_eq!(out, long);
     }
 
     #[test]
