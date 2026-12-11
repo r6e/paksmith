@@ -3,13 +3,15 @@
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use super::discover::{LooseFile, identity, list_loose};
 use super::mounted::root_of;
+use super::pak::ReadBudget;
 use super::{ContainerFormat, ContainerReader, DiscoverNotice, EntryFlags, EntryMetadata, Mount};
 use crate::PaksmithError;
-use crate::error::{AllocationContext, IndexParseFault, LooseEntryFault};
+use crate::error::{AllocationContext, IndexParseFault, LooseEntryFault, try_reserve_index};
+use crate::seams::PakSeam;
 
 /// The mount point a loose container has unless its options name one:
 /// its files sit at the virtual root.
@@ -33,6 +35,7 @@ pub fn max_loose_entry_bytes() -> u64 {
 #[non_exhaustive]
 pub struct LooseOptions {
     mount_point: Option<String>,
+    read_budget: bool,
 }
 
 impl LooseOptions {
@@ -49,6 +52,22 @@ impl LooseOptions {
     #[must_use]
     pub fn with_mount_point(mut self, mount_point: impl Into<String>) -> Self {
         self.mount_point = Some(mount_point.into());
+        self
+    }
+
+    /// Give the container a read budget, as
+    /// [`PakReader::with_read_budget`](super::pak::PakReader::with_read_budget)
+    /// gives a pak: an entry's first read is charged its listed size
+    /// against the bytes the listed files hold, a file reached by several
+    /// paths counted once on unix; its second read is free; any later
+    /// read is refused. A read refused before it is admitted, its file
+    /// gone, replaced, resized or too large when opened, isn't counted;
+    /// one refused once admitted, as the file changes mid-read, its
+    /// buffer can't be reserved or the writer fails, is. Listing entries
+    /// or their metadata reads nothing.
+    #[must_use]
+    pub fn with_read_budget(mut self) -> Self {
+        self.read_budget = true;
         self
     }
 }
@@ -96,7 +115,7 @@ pub struct OpenedLoose {
 /// listing fails partway, a read below it fails in a way that says
 /// nothing about the entry, or the tree passes 1,048,576 directory
 /// entries, 32 levels or 256 MiB of paths; [`PaksmithError::InvalidIndex`]
-/// when the index can't be reserved.
+/// when the index, or a read budget's counts, can't be reserved.
 pub fn open_loose(root: &Path, options: &LooseOptions) -> crate::Result<OpenedLoose> {
     let mount_point = options
         .mount_point
@@ -104,10 +123,16 @@ pub fn open_loose(root: &Path, options: &LooseOptions) -> crate::Result<OpenedLo
         .unwrap_or(DEFAULT_MOUNT_POINT);
     let virtual_root = root_of(root, mount_point)?;
     let tree = list_loose(root)?;
+    let budget = if options.read_budget {
+        Some(read_budget(&tree.files)?)
+    } else {
+        None
+    };
     let reader = LooseReader {
         root: root.to_path_buf(),
         mount_point: mount_point.to_owned(),
         files: tree.files,
+        budget,
     };
     Ok(OpenedLoose {
         mount: Mount::under(root, Arc::new(reader), virtual_root),
@@ -121,13 +146,14 @@ struct LooseReader {
     root: PathBuf,
     mount_point: String,
     files: Vec<LooseFile>,
+    budget: Option<Mutex<ReadBudget>>,
 }
 
 impl LooseReader {
-    /// The listed file at `path`.
-    fn find(&self, path: &str) -> Option<&LooseFile> {
+    /// The listed file at `path`, and its slot in the listing.
+    fn find(&self, path: &str) -> Option<(usize, &LooseFile)> {
         let at = self.files.binary_search_by(|f| f.path.as_str().cmp(path));
-        at.ok().map(|at| &self.files[at])
+        at.ok().map(|at| (at, &self.files[at]))
     }
 
     /// The listed file at `path`, open for reading, and its listed size.
@@ -135,7 +161,7 @@ impl LooseReader {
     /// come first, then the authoritative check on the opened handle;
     /// [`open_loose`] lists the windows that remain.
     fn open_listed(&self, path: &str) -> crate::Result<(File, u64)> {
-        let Some(listed) = self.find(path) else {
+        let Some((slot, listed)) = self.find(path) else {
             let path = path.to_owned();
             return Err(PaksmithError::EntryNotFound { path });
         };
@@ -156,6 +182,10 @@ impl LooseReader {
         }
         let file = File::open(&on_disk).map_err(gone)?;
         self.check_opened(&file, path, listed)?;
+        if let Some(budget) = &self.budget {
+            let mut budget = budget.lock().unwrap_or_else(PoisonError::into_inner);
+            budget.admit(slot, path, 0..listed.size)?;
+        }
         Ok((file, listed.size))
     }
 
@@ -233,6 +263,27 @@ fn check_loose_size(size: u64) -> Result<(), LooseEntryFault> {
     Ok(())
 }
 
+/// A read budget for `files`: their distinct bytes, and two reads of
+/// each.
+fn read_budget(files: &[LooseFile]) -> crate::Result<Mutex<ReadBudget>> {
+    let capacity = distinct_bytes(files)?;
+    Ok(Mutex::new(ReadBudget::new(capacity, files.len())?))
+}
+
+/// The bytes `files` hold, a file listed at several paths counted once:
+/// on unix, files of one device and inode are one file. A file past the
+/// size cap is left out, since its read is refused before admission.
+fn distinct_bytes(files: &[LooseFile]) -> crate::Result<u64> {
+    let mut keyed = Vec::new();
+    let (context, seam) = (AllocationContext::LooseIndex, PakSeam::LooseIndex);
+    try_reserve_index(&mut keyed, files.len(), context, seam)?;
+    let admissible = files.iter().filter(|f| check_loose_size(f.size).is_ok());
+    keyed.extend(admissible.map(|f| (f.identity, f.size)));
+    keyed.sort_unstable();
+    keyed.dedup_by(|later, first| later.0.is_some() && later.0 == first.0);
+    Ok(keyed.iter().fold(0u64, |sum, f| sum.saturating_add(f.1)))
+}
+
 /// `Vanished` for an error saying the file, or a directory above it, is
 /// gone; `Unreadable` otherwise.
 fn gone_or_unreadable(source: io::Error) -> LooseEntryFault {
@@ -285,7 +336,7 @@ impl ContainerReader for LooseReader {
     }
 
     fn entry_metadata(&self, path: &str) -> crate::Result<Option<EntryMetadata>> {
-        Ok(self.find(path).map(metadata))
+        Ok(self.find(path).map(|(_, file)| metadata(file)))
     }
 }
 
@@ -294,6 +345,7 @@ mod tests {
     use std::fs;
 
     use super::*;
+    use crate::error::WireField;
 
     /// A tempdir holding each `(path, bytes)` file.
     fn tree(files: &[(&str, &[u8])]) -> tempfile::TempDir {
@@ -316,6 +368,7 @@ mod tests {
             root: root.to_path_buf(),
             mount_point: DEFAULT_MOUNT_POINT.to_owned(),
             files,
+            budget: None,
         }
     }
 
@@ -708,5 +761,159 @@ mod tests {
                 "{moved}: {fault}"
             );
         }
+    }
+
+    fn budgeted(root: &Path) -> Arc<dyn ContainerReader> {
+        let options = LooseOptions::new().with_read_budget();
+        Arc::clone(open_loose(root, &options).unwrap().mount.reader())
+    }
+
+    /// The field of the bound a whole read of `path` was refused at.
+    fn refused_at(reader: &dyn ContainerReader, path: &str) -> WireField {
+        match reader.read_entry(path).unwrap_err() {
+            PaksmithError::InvalidIndex {
+                fault: IndexParseFault::BoundsExceeded { field, .. },
+            } => field,
+            other => panic!("{other}"),
+        }
+    }
+
+    /// A budget admits two reads of an entry, by either path, and refuses
+    /// a third; without one, reads are unbounded.
+    #[test]
+    fn a_budget_admits_two_reads_of_an_entry() {
+        let root = tree(&[("a.uasset", b"abc")]);
+        let capped = budgeted(root.path());
+        assert_eq!(capped.read_entry("a.uasset").unwrap(), b"abc");
+        assert_eq!(
+            capped.read_entry_to("a.uasset", &mut io::sink()).unwrap(),
+            3
+        );
+        assert_eq!(refused_at(&*capped, "a.uasset"), WireField::EntryReads);
+        let unbudgeted = reader(root.path());
+        for _ in 0..3 {
+            assert_eq!(unbudgeted.read_entry("a.uasset").unwrap(), b"abc");
+        }
+    }
+
+    /// A read refused before it is admitted, its file resized when
+    /// opened, isn't counted.
+    #[test]
+    fn a_refused_read_is_not_counted() {
+        let root = tree(&[("a.uasset", b"ab")]);
+        let reader = budgeted(root.path());
+        let a = root.path().join("a.uasset");
+        fs::write(&a, b"abc").unwrap();
+        assert!(reader.read_entry("a.uasset").is_err());
+        fs::write(&a, b"ab").unwrap();
+        for _ in 0..2 {
+            assert_eq!(reader.read_entry("a.uasset").unwrap(), b"ab");
+        }
+    }
+
+    /// A read refused once admitted, the file growing while it is read,
+    /// is counted: the budget is charged before the bytes are read.
+    #[test]
+    fn a_read_refused_mid_stream_is_counted() {
+        let root = tree(&[("a.uasset", b"ab")]);
+        let mut reader = bare(root.path(), list_loose(root.path()).unwrap().files);
+        reader.budget = Some(Mutex::new(ReadBudget::new(2, 1).unwrap()));
+        for _ in 0..2 {
+            let (_, size) = reader.open_listed("a.uasset").unwrap();
+            let grown: &[u8] = b"abc";
+            let err = reader
+                .stream("a.uasset", grown, size, &mut io::sink())
+                .unwrap_err();
+            assert!(matches!(err, PaksmithError::LooseEntry { .. }), "{err}");
+        }
+        assert_eq!(refused_at(&reader, "a.uasset"), WireField::EntryReads);
+    }
+
+    /// Unix only: a file reached by two paths counts once toward the
+    /// budget's bytes, so reading it by both passes them.
+    #[cfg(unix)]
+    #[test]
+    fn a_hard_linked_file_is_budgeted_once() {
+        let root = tree(&[("a.uasset", b"abc"), ("c.uasset", b"c")]);
+        let at = |name: &str| root.path().join(name);
+        fs::hard_link(at("a.uasset"), at("b.uasset")).unwrap();
+        let reader = budgeted(root.path());
+        assert_eq!(reader.read_entry("a.uasset").unwrap(), b"abc");
+        assert_eq!(reader.read_entry("c.uasset").unwrap(), b"c");
+        let field = refused_at(&*reader, "b.uasset");
+        assert_eq!(field, WireField::PayloadExtentTotal);
+    }
+
+    /// Unix only: a file past the cap, whose read is refused before
+    /// admission, adds no bytes, so it can't pad the budget past a
+    /// hard-linked file's second path.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_past_the_cap_adds_no_budget_bytes() {
+        let root = tree(&[("a.uasset", b"abc")]);
+        let at = |name: &str| root.path().join(name);
+        fs::hard_link(at("a.uasset"), at("b.uasset")).unwrap();
+        let mut files = list_loose(root.path()).unwrap().files;
+        files.push(listed("huge.ubulk", MAX_LOOSE_ENTRY_BYTES + 1, None));
+        let mut reader = bare(root.path(), files);
+        reader.budget = Some(read_budget(&reader.files).unwrap());
+        assert_eq!(reader.read_entry("a.uasset").unwrap(), b"abc");
+        assert_eq!(
+            refused_at(&reader, "b.uasset"),
+            WireField::PayloadExtentTotal
+        );
+    }
+
+    #[test]
+    fn distinct_bytes_count_each_admissible_identity_once() {
+        let files = [
+            listed("", 2, None),
+            listed("", 3, None),
+            listed("", 4, Some((1, 7))),
+            listed("", 5, Some((1, 8))),
+            listed("", 4, Some((1, 7))),
+            listed("", 9, Some((2, 7))),
+        ];
+        assert_eq!(distinct_bytes(&files).unwrap(), 23);
+        let at_cap = listed("", MAX_LOOSE_ENTRY_BYTES, None);
+        assert_eq!(
+            distinct_bytes(&[at_cap, listed("", MAX_LOOSE_ENTRY_BYTES + 1, None)]).unwrap(),
+            MAX_LOOSE_ENTRY_BYTES
+        );
+    }
+
+    /// The budget's counts and its scratch of identities are reserved
+    /// fallibly, and only when a budget is asked for.
+    #[cfg(feature = "__test_utils")]
+    #[test]
+    fn loose_budget_reservation_failure_is_allocation_fault() {
+        use crate::seams::{PakSeam, SeamSite};
+
+        let root = tree(&[("a.uasset", b""), ("b.uasset", b"")]);
+        let open = |seam, skip, budget: bool| {
+            let _guard = crate::testing::oom::arm_at(SeamSite::Pak(seam), skip);
+            let options = LooseOptions::new();
+            let options = if budget {
+                options.with_read_budget()
+            } else {
+                options
+            };
+            match open_loose(root.path(), &options) {
+                Ok(_) => None,
+                Err(PaksmithError::InvalidIndex {
+                    fault:
+                        IndexParseFault::AllocationFailed {
+                            context, requested, ..
+                        },
+                }) => Some((context, requested)),
+                Err(err) => panic!("{err}"),
+            }
+        };
+        let counts = Some((AllocationContext::EntryReadCounts, 2));
+        assert_eq!(open(PakSeam::EntryReadCounts, 0, true), counts);
+        assert_eq!(open(PakSeam::EntryReadCounts, 0, false), None);
+        let scratch = Some((AllocationContext::LooseIndex, 2));
+        assert_eq!(open(PakSeam::LooseIndex, 2, true), scratch);
+        assert_eq!(open(PakSeam::LooseIndex, 2, false), None);
     }
 }
