@@ -340,15 +340,17 @@ impl ContainerReader for LooseReader {
     }
 }
 
+/// Loose trees on disk for tests here and elsewhere in the crate.
 #[cfg(test)]
-mod tests {
+pub(crate) mod test_support {
     use std::fs;
+    use std::path::Path;
 
-    use super::*;
-    use crate::error::WireField;
+    use super::{LooseOptions, open_loose};
+    use crate::container::Mount;
 
     /// A tempdir holding each `(path, bytes)` file.
-    fn tree(files: &[(&str, &[u8])]) -> tempfile::TempDir {
+    pub(crate) fn tree(files: &[(&str, &[u8])]) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         for (path, bytes) in files {
             let at = dir.path().join(path);
@@ -357,6 +359,31 @@ mod tests {
         }
         dir
     }
+
+    /// A loose tree at `../../../Game/` over `root`.
+    pub(crate) fn mount_game_loose(root: &Path) -> Mount {
+        let options = LooseOptions::new().with_mount_point("../../../Game/");
+        open_loose(root, &options).unwrap().mount
+    }
+
+    /// A loose tree at `Game/` holding `files`, and its directory.
+    #[cfg(feature = "__test_utils")]
+    pub(crate) fn game_loose_tree(files: &[(&str, &[u8])]) -> (tempfile::TempDir, Mount) {
+        let dir = tree(files);
+        let mount = mount_game_loose(dir.path());
+        (dir, mount)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::super::MountedSet;
+    use super::super::mounted::test_support::{files, game_mount};
+    use super::test_support::{mount_game_loose, tree};
+    use super::*;
+    use crate::error::WireField;
 
     fn opened(root: &Path) -> OpenedLoose {
         open_loose(root, &LooseOptions::new()).unwrap()
@@ -915,5 +942,39 @@ mod tests {
         let scratch = Some((AllocationContext::LooseIndex, 2));
         assert_eq!(open(PakSeam::LooseIndex, 2, true), scratch);
         assert_eq!(open(PakSeam::LooseIndex, 2, false), None);
+    }
+
+    /// A loose tree mounted below a pak: the pak serves a path both list,
+    /// and the loose tree serves the rest.
+    #[test]
+    fn a_pak_mounted_above_a_loose_tree_overrides_it() {
+        let root = tree(&[("Content/A.uasset", b"loose"), ("Content/B.uasset", b"b")]);
+        let (pak, _) = game_mount("x.pak", files(&[("Content/A.uasset", b"pak")]));
+        let set = MountedSet::new(vec![mount_game_loose(root.path()), pak]);
+        let read = |path| {
+            let served = set.read(path).unwrap().unwrap();
+            (served.mount().source().to_owned(), served.into_bytes())
+        };
+        let pak_a = (PathBuf::from("x.pak"), b"pak".to_vec());
+        assert_eq!(read("Game/Content/A.uasset"), pak_a);
+        let loose_b = (root.path().to_path_buf(), b"b".to_vec());
+        assert_eq!(read("Game/Content/B.uasset"), loose_b);
+        assert!(set.read("Game/Content/C.uasset").unwrap().is_none());
+        let won = set.winning_paths(|_| true).unwrap();
+        let want = [["Game/Content/B.uasset"], ["Game/Content/A.uasset"]];
+        assert_eq!(won, want);
+    }
+
+    /// A loose file gone since the listing fails a read through the set,
+    /// rather than reading as absent or falling through to a lower mount.
+    #[test]
+    fn a_loose_file_gone_fails_the_set_read() {
+        let root = tree(&[("Content/A.uasset", b"loose")]);
+        let (pak, pak_reader) = game_mount("x.pak", files(&[("Content/A.uasset", b"pak")]));
+        let set = MountedSet::new(vec![pak, mount_game_loose(root.path())]);
+        fs::remove_file(root.path().join("Content/A.uasset")).unwrap();
+        let fault = loose_fault(set.read("Game/Content/A.uasset").unwrap_err());
+        assert!(matches!(fault, LooseEntryFault::Vanished { .. }), "{fault}");
+        pak_reader.assert_untouched();
     }
 }

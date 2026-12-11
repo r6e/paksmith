@@ -25,6 +25,8 @@ pub use discover::{
 };
 #[cfg(feature = "__test_utils")]
 pub use loose::max_loose_entry_bytes;
+#[cfg(all(test, feature = "__test_utils"))]
+pub(crate) use loose::test_support as loose_test_support;
 pub use loose::{LooseOptions, OpenedLoose, open_loose};
 #[cfg(feature = "__test_utils")]
 pub use mounted::max_mount_point_bytes;
