@@ -917,12 +917,14 @@ through the link, since Rust's standard library can't open a directory
 without following one, while one swapped for a looping link is left out.
 paksmith recognizes a loop by its OS error code on Linux, Android, Apple
 platforms, the BSDs, illumos, Solaris and Windows; elsewhere a looping
-link ends the walk. An entry named like an archive that is neither a regular file nor a
-directory, a FIFO say, is left out with a notice and never opened. A
-subdirectory or entry it can't read, including one whose path is longer
-than the platform allows, is left out with a notice, while a failure
-that says nothing about the entry, such as running out of file handles,
-ends the walk, as does any failure reading the root. The archives come
+link ends the walk. An entry named like an archive that is neither a
+regular file nor a directory, a FIFO say, is left out with a notice and
+never opened. A subdirectory it can't read, an entry whose type it can't
+read or a link named like an archive it can't follow, including one
+whose path is longer than the platform allows, is left out with a
+notice; a link with another name it can't follow is passed over. A
+failure that says nothing about the entry, such as running out of file
+handles, ends the walk, as does any failure reading the root. The archives come
 back in no order; `mount_order`, above, gives them one.
 
 ## References
