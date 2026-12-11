@@ -1,4 +1,5 @@
-//! Finding the archives under a directory.
+//! Finding the archives under a directory, and listing a tree of loose
+//! files.
 
 use std::ffi::OsStr;
 use std::fs;
@@ -119,10 +120,11 @@ pub enum DiscoverReason {
     /// The entry, or the directory, couldn't be read.
     Unreadable,
     /// The entry is a symbolic link (or a Windows junction) to a
-    /// directory, which discovery doesn't descend.
+    /// directory, which a walk doesn't descend.
     SymlinkedDirectory,
-    /// The entry is named like an archive but is neither a regular file
-    /// nor a directory (a FIFO, socket or device), or a link to one.
+    /// The entry is neither a regular file nor a directory (a FIFO,
+    /// socket or device), or a link to one. [`discover_archives`] gives
+    /// it only for an entry named like an archive.
     NotARegularFile,
     /// The entry is a symbolic link to a file, which a loose-file
     /// listing doesn't follow. [`discover_archives`] never gives this.
@@ -287,13 +289,18 @@ struct Limits {
 
 /// [`discover_archives`] with `limits` for its caps.
 fn discover_within(root: &Path, limits: Limits) -> crate::Result<DiscoveredArchives> {
-    let metadata =
-        fs::metadata(root).map_err(|source| root_unreadable::<Discover>(root, source))?;
+    walk_tree(Walk::new(root, limits)).map(Walk::finish)
+}
+
+/// Read `walk`'s root, which must be a directory, then every
+/// subdirectory it queues.
+fn walk_tree<R: Rules>(mut walk: Walk<'_, R>) -> crate::Result<Walk<'_, R>> {
+    let root = walk.root;
+    let metadata = fs::metadata(root).map_err(|source| root_unreadable::<R>(root, source))?;
     if !metadata.is_dir() {
-        return Err(Discover::error(root, DiscoveryFault::NotADirectory));
+        return Err(R::error(root, DiscoveryFault::NotADirectory));
     }
-    let entries = fs::read_dir(root).map_err(|source| root_unreadable::<Discover>(root, source))?;
-    let mut walk = Walk::new(root, limits);
+    let entries = fs::read_dir(root).map_err(|source| root_unreadable::<R>(root, source))?;
     walk.read(root, entries, 0)?;
     while let Some((dir, depth)) = walk.pending.pop() {
         match fs::read_dir(&dir) {
@@ -301,7 +308,7 @@ fn discover_within(root: &Path, limits: Limits) -> crate::Result<DiscoveredArchi
             Err(e) => walk.leave_out(dir, e)?,
         }
     }
-    Ok(walk.finish())
+    Ok(walk)
 }
 
 /// `root` itself couldn't be read.
@@ -374,10 +381,6 @@ impl Rules for Discover {
 
 /// Whether `path`'s last extension, ASCII case ignored, names a
 /// container a set mounts itself.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "a loose listing uses it in a later change")
-)]
 fn is_container(path: &Path) -> bool {
     path.extension().is_some_and(|extension| {
         let extension = extension.as_encoded_bytes();
@@ -390,10 +393,6 @@ fn is_container(path: &Path) -> bool {
 /// `name` as a segment of a loose entry's path, or why it can't be one:
 /// it isn't UTF-8 or holds a `\`, so it wouldn't name the same entry on
 /// every platform.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "a loose listing uses it in a later change")
-)]
 fn member_name(name: &OsStr) -> Result<&str, DiscoverReason> {
     name.to_str()
         .filter(|name| !name.contains('\\'))
@@ -402,10 +401,6 @@ fn member_name(name: &OsStr) -> Result<&str, DiscoverReason> {
 
 /// `path`'s segments below `root`, joined with `/`, or why one of them
 /// can't name a loose entry.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "a loose listing uses it in a later change")
-)]
 fn relative_path(root: &Path, path: &Path) -> Result<String, DiscoverReason> {
     let below = path.strip_prefix(root).unwrap_or(path);
     let mut joined = String::new();
@@ -416,6 +411,100 @@ fn relative_path(root: &Path, path: &Path) -> Result<String, DiscoverReason> {
         joined.push_str(member_name(segment)?);
     }
     Ok(joined)
+}
+
+/// A regular file a loose listing keeps.
+#[derive(Debug)]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "a loose container opens it in a later change")
+)]
+struct LooseFile {
+    /// The file's path below the root, its segments joined with `/`.
+    path: String,
+}
+
+/// What a loose listing found under a directory.
+#[derive(Debug)]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "a loose container opens it in a later change")
+)]
+struct LooseTree {
+    /// The files kept, in no particular order.
+    files: Vec<LooseFile>,
+    /// A notice for each entry left out, sorted by path.
+    skipped: Vec<DiscoverNotice>,
+}
+
+/// A loose listing's rules, holding the files kept so far. Every regular
+/// file is kept but a container; links are never followed.
+#[derive(Debug, Default)]
+struct Loose {
+    files: Vec<LooseFile>,
+}
+
+impl Rules for Loose {
+    const SKIPPED: &'static str = "entry skipped while listing loose files";
+
+    fn error(root: &Path, fault: DiscoveryFault) -> PaksmithError {
+        PaksmithError::LooseListing {
+            root: root.to_path_buf(),
+            fault,
+        }
+    }
+
+    fn directory(walk: &mut Walk<'_, Self>, path: PathBuf, depth: usize) -> crate::Result<()> {
+        match path.file_name().map(member_name) {
+            Some(Err(reason)) => walk.skip(path, reason, None),
+            _ => walk.descend(path, depth),
+        }
+    }
+
+    fn file(walk: &mut Walk<'_, Self>, path: PathBuf) -> crate::Result<()> {
+        if is_container(&path) {
+            tracing::debug!(
+                path = clamp_fs_path(&path),
+                "container passed over while listing loose files"
+            );
+            return Ok(());
+        }
+        match relative_path(walk.root, &path) {
+            Ok(relative) => walk.rules.files.push(LooseFile { path: relative }),
+            Err(reason) => return walk.skip(path, reason, None),
+        }
+        Ok(())
+    }
+
+    fn link(walk: &mut Walk<'_, Self>, path: PathBuf) -> crate::Result<()> {
+        let reason = match fs::metadata(&path) {
+            Ok(target) if target.is_dir() => DiscoverReason::SymlinkedDirectory,
+            Ok(target) if target.is_file() => DiscoverReason::SymlinkedFile,
+            Ok(_) => DiscoverReason::NotARegularFile,
+            Err(e) => return walk.leave_out(path, e),
+        };
+        walk.skip(path, reason, None)
+    }
+
+    fn special(walk: &mut Walk<'_, Self>, path: PathBuf) -> crate::Result<()> {
+        walk.skip(path, DiscoverReason::NotARegularFile, None)
+    }
+}
+
+/// List the loose files under `root`, a directory, with `limits` for
+/// the walk's caps.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "a loose container opens it in a later change")
+)]
+fn list_loose_within(root: &Path, limits: Limits) -> crate::Result<LooseTree> {
+    let walk = Walk::with_rules(root, limits, Loose::default());
+    let walk = walk_tree(walk)?;
+    let (rules, skipped) = walk.into_parts();
+    Ok(LooseTree {
+        files: rules.files,
+        skipped,
+    })
 }
 
 /// A depth-first walk, its directories still to read on a stack rather
@@ -1425,5 +1514,163 @@ mod tests {
         for name in ["pak", ".pak", "a.pak.bak", "a.uasset", "a.ucas2"] {
             assert!(!is_container(Path::new(name)), "{name}");
         }
+    }
+
+    fn listed(root: &Path) -> LooseTree {
+        list_loose_within(root, limits(64, 8)).unwrap()
+    }
+
+    fn listed_paths(tree: &LooseTree) -> Vec<&str> {
+        let mut paths: Vec<&str> = tree.files.iter().map(|f| &*f.path).collect();
+        paths.sort_unstable();
+        paths
+    }
+
+    #[cfg(unix)]
+    fn loose_notices(tree: &LooseTree) -> Vec<(&Path, DiscoverReason)> {
+        let notices = tree.skipped.iter();
+        notices.map(|n| (n.path(), n.reason())).collect()
+    }
+
+    fn listing_fault(err: PaksmithError) -> DiscoveryFault {
+        let PaksmithError::LooseListing { fault, .. } = err else {
+            panic!("{err}");
+        };
+        fault
+    }
+
+    /// Every regular file is an entry at its relative path, joined with
+    /// `/`, dotfiles included, except the containers a set mounts itself,
+    /// which are passed over with a debug line.
+    #[test]
+    #[tracing_test::traced_test]
+    fn a_loose_tree_lists_every_file_but_containers() {
+        let root = tree(&[
+            "Game/Content/A.uasset",
+            "Game/Content/Sub/B.ubulk",
+            ".hidden",
+            "noext",
+            "x.pak.bak",
+            "x.PAK",
+            "Game/y.utoc",
+            "Game/y.UCAS",
+            "empty/",
+        ]);
+        let tree = listed(root.path());
+        let want = [
+            ".hidden",
+            "Game/Content/A.uasset",
+            "Game/Content/Sub/B.ubulk",
+            "noext",
+            "x.pak.bak",
+        ];
+        assert_eq!(listed_paths(&tree), want);
+        assert!(tree.skipped.is_empty());
+        logs_assert(|lines: &[&str]| {
+            let passed = "container passed over while listing loose files";
+            let logged = lines.iter().filter(|l| l.contains(passed)).count();
+            (logged == 3)
+                .then_some(())
+                .ok_or(format!("{logged} logged"))
+        });
+    }
+
+    #[test]
+    fn a_missing_loose_root_is_unreadable() {
+        let missing = tree(&[]).path().join("missing");
+        let err = list_loose_within(&missing, limits(8, 8)).unwrap_err();
+        let shown = err.to_string();
+        assert!(
+            shown.starts_with("cannot list loose files under"),
+            "{shown}"
+        );
+        let DiscoveryFault::Unreadable { source } = listing_fault(err) else {
+            panic!("{shown}");
+        };
+        assert_eq!(source.kind(), io::ErrorKind::NotFound);
+    }
+
+    /// A name with a backslash, a directory's included, is left out with
+    /// a notice; such a directory is not descended.
+    #[cfg(unix)]
+    #[test]
+    fn a_backslash_name_is_left_out_unportable() {
+        let root = tree(&[r"a\b.uasset", r"d\e/inner.uasset", "ok/c.uasset"]);
+        let tree = listed(root.path());
+        assert_eq!(listed_paths(&tree), ["ok/c.uasset"]);
+        let (file, dir) = (root.path().join(r"a\b.uasset"), root.path().join(r"d\e"));
+        let want = [
+            (&*file, DiscoverReason::UnportableName),
+            (&*dir, DiscoverReason::UnportableName),
+        ];
+        assert_eq!(loose_notices(&tree), want);
+    }
+
+    /// Linux only: APFS refuses a name that isn't UTF-8.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_name_that_is_not_utf8_is_left_out_unportable() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let root = tree(&["ok.uasset"]);
+        let file = root.path().join(OsStr::from_bytes(b"\xff.uasset"));
+        let dir = root.path().join(OsStr::from_bytes(b"\xfe"));
+        fs::write(&file, b"").unwrap();
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("inner.uasset"), b"").unwrap();
+        let tree = listed(root.path());
+        let want = [
+            (&*dir, DiscoverReason::UnportableName),
+            (&*file, DiscoverReason::UnportableName),
+        ];
+        assert_eq!(loose_notices(&tree), want);
+        assert_eq!(listed_paths(&tree), ["ok.uasset"]);
+    }
+
+    /// No link is followed: one to a file, to a directory, to a FIFO or
+    /// to nothing is left out, each with its own reason. A FIFO is left
+    /// out whatever its name, without being opened.
+    #[cfg(unix)]
+    #[test]
+    fn a_loose_link_or_special_file_is_left_out() {
+        let outside = tree(&["secret.uasset", "dir/x.uasset"]);
+        let root = tree(&["real.uasset", "sub/"]);
+        let (out, at) = (
+            |n: &str| outside.path().join(n),
+            |n: &str| root.path().join(n),
+        );
+        make_fifo(&out("pipe"));
+        make_fifo(&at("pipe.pak"));
+        link(out("secret.uasset"), &at("f.uasset"));
+        link(out("dir"), &at("d"));
+        link(out("pipe"), &at("p.uasset"));
+        link("missing", &at("sub/ghost.uasset"));
+        let tree = listed(root.path());
+        assert_eq!(listed_paths(&tree), ["real.uasset"]);
+        let want = [
+            (at("d"), DiscoverReason::SymlinkedDirectory),
+            (at("f.uasset"), DiscoverReason::SymlinkedFile),
+            (at("p.uasset"), DiscoverReason::NotARegularFile),
+            (at("pipe.pak"), DiscoverReason::NotARegularFile),
+            (at("sub/ghost.uasset"), DiscoverReason::Unreadable),
+        ];
+        let want: Vec<_> = want.iter().map(|(p, r)| (p.as_path(), *r)).collect();
+        assert_eq!(loose_notices(&tree), want);
+        let kind = tree.skipped[4].error().map(io::Error::kind);
+        assert_eq!(kind, Some(io::ErrorKind::NotFound));
+    }
+
+    #[test]
+    #[tracing_test::traced_test]
+    fn a_loose_notice_is_logged_with_its_path_clamped() {
+        use crate::untrusted::test_support::{hostile_path, lines_clamped};
+
+        let mut walk = Walk::with_rules(Path::new("Mods"), limits(8, 8), Loose::default());
+        let error = io::Error::from(io::ErrorKind::PermissionDenied);
+        walk.leave_out(hostile_path("D").into(), error).unwrap();
+        logs_assert(lines_clamped(
+            "entry skipped while listing loose files",
+            "D",
+        ));
     }
 }
