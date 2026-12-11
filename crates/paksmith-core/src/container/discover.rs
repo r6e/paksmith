@@ -923,7 +923,7 @@ mod tests {
         // deep level by name and steps into it.
         let status = Command::new("sh")
             .arg("-c")
-            .arg(r#"for _ in $(seq "$1"); do mkdir "$2" && cd "$2" || exit 1; done"#)
+            .arg(r#"for _ in $(seq "$1"); do mkdir "$2" && cd -P "$2" || exit 1; done"#)
             .arg("sh")
             .arg((LEVELS - 1).to_string())
             .arg(&name)
