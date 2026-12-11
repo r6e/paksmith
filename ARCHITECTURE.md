@@ -70,10 +70,10 @@ The load-bearing library. All format knowledge, parsing logic, and data models l
     archives under a directory, walking it with caps on depth, entry
     count and path bytes, lists IoStore tables of contents apart as not
     yet readable, and leaves out, with a `DiscoverNotice` saying why,
-    each subdirectory it can't read, each link to a directory it lists
-    (not descended) and each special file, or link it can't follow,
-    named like an archive. A link to a regular file is listed at its own
-    path.
+    each subdirectory or entry type it can't read, each link to a
+    directory it lists (not descended) and each special file, or link it
+    can't follow, named like an archive. A link to a regular file is
+    listed at its own path.
 - `asset/` — UAsset deserialization. The structural header parser
   (`PackageSummary`, `NameTable` with dual CityHash16 trailer,
   `ImportTable`, `ExportTable`, and the `AssetContext` bundle threaded
