@@ -25,8 +25,15 @@ pub fn max_mount_point_bytes() -> usize {
     MAX_MOUNT_POINT_BYTES
 }
 
-/// The virtual root `mount_point`, that of the archive at `archive`,
-/// names; [`Mount::at_mount_point`] documents the error.
+/// The virtual root `mount_point`, that of the archive or loose root at
+/// `archive`, names.
+///
+/// # Errors
+///
+/// [`PaksmithError::MountPoint`], naming `archive`, when `mount_point`
+/// is over 256 bytes, does not start with three `..` segments, or has a
+/// further `..`, a `.`, or a segment holding `\`, `:` or a control
+/// character.
 pub(super) fn root_of(archive: &Path, mount_point: &str) -> crate::Result<Box<str>> {
     virtual_root_of(mount_point).map_err(|fault| PaksmithError::MountPoint {
         archive: archive.to_path_buf(),
