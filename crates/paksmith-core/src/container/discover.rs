@@ -174,9 +174,9 @@ impl DiscoverNotice {
 /// or device), or a link to one, is left out with a
 /// [`DiscoverReason::NotARegularFile`] notice, and a link named like one
 /// that can't be followed (dangling, or a loop) with a
-/// [`DiscoverReason::Unreadable`] notice; one named like an IoStore table
-/// of contents is passed over without a notice. Nothing found is opened
-/// for reading.
+/// [`DiscoverReason::Unreadable`] notice; one with any other name,
+/// including an IoStore table of contents', is passed over without a
+/// notice. Nothing found is opened for reading.
 ///
 /// These checks are made when an entry is listed. A subdirectory swapped
 /// for a link to a directory after that is still read through the link,
@@ -185,9 +185,10 @@ impl DiscoverNotice {
 /// code on Linux, Android, Apple platforms, the BSDs, illumos, Solaris and
 /// Windows; elsewhere a looping link ends the walk.
 ///
-/// A subdirectory or entry below the root that can't be read is left out
-/// with a [`DiscoverReason::Unreadable`] notice, also logged as a
-/// warning, when the I/O error's kind is one
+/// A subdirectory below the root that can't be read, an entry whose type
+/// can't be read, or a link named like an archive that can't be followed
+/// is left out with a [`DiscoverReason::Unreadable`] notice, also logged
+/// as a warning, when the I/O error's kind is one
 /// [`open_archives`](super::open_archives) leaves an archive out for, or
 /// the error is a symbolic-link loop.
 /// Archives already found in a subdirectory whose listing then fails are
