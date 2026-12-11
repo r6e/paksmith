@@ -1,5 +1,6 @@
 //! Finding the archives under a directory.
 
+use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -24,6 +25,10 @@ const ARCHIVE_EXTENSION: &[u8] = b"pak";
 
 /// The last extension of an IoStore table of contents, ASCII case ignored.
 const IOSTORE_TOC_EXTENSION: &[u8] = b"utoc";
+
+/// The last extensions of the containers a loose listing passes over,
+/// ASCII case ignored: a set mounts them itself.
+const CONTAINER_EXTENSIONS: [&[u8]; 3] = [ARCHIVE_EXTENSION, IOSTORE_TOC_EXTENSION, b"ucas"];
 
 /// The OS error code for a symbolic-link loop, which `std` reports as
 /// `ErrorKind::FilesystemLoop`, a kind not yet stable to match on.
@@ -365,6 +370,52 @@ impl Rules for Discover {
             _ => Ok(()),
         }
     }
+}
+
+/// Whether `path`'s last extension, ASCII case ignored, names a
+/// container a set mounts itself.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "a loose listing uses it in a later change")
+)]
+fn is_container(path: &Path) -> bool {
+    path.extension().is_some_and(|extension| {
+        let extension = extension.as_encoded_bytes();
+        CONTAINER_EXTENSIONS
+            .iter()
+            .any(|container| extension.eq_ignore_ascii_case(container))
+    })
+}
+
+/// `name` as a segment of a loose entry's path, or why it can't be one:
+/// it isn't UTF-8 or holds a `\`, so it wouldn't name the same entry on
+/// every platform.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "a loose listing uses it in a later change")
+)]
+fn member_name(name: &OsStr) -> Result<&str, DiscoverReason> {
+    name.to_str()
+        .filter(|name| !name.contains('\\'))
+        .ok_or(DiscoverReason::UnportableName)
+}
+
+/// `path`'s segments below `root`, joined with `/`, or why one of them
+/// can't name a loose entry.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "a loose listing uses it in a later change")
+)]
+fn relative_path(root: &Path, path: &Path) -> Result<String, DiscoverReason> {
+    let below = path.strip_prefix(root).unwrap_or(path);
+    let mut joined = String::new();
+    for segment in below {
+        if !joined.is_empty() {
+            joined.push('/');
+        }
+        joined.push_str(member_name(segment)?);
+    }
+    Ok(joined)
 }
 
 /// A depth-first walk, its directories still to read on a stack rather
@@ -1327,5 +1378,52 @@ mod tests {
             notices(&found),
             [(&*junction, DiscoverReason::SymlinkedDirectory)]
         );
+    }
+
+    #[test]
+    fn member_name_refuses_a_backslash() {
+        assert_eq!(member_name("a.uasset".as_ref()), Ok("a.uasset"));
+        assert_eq!(member_name(".hidden".as_ref()), Ok(".hidden"));
+        let refused = member_name(r"a\b".as_ref());
+        assert_eq!(refused, Err(DiscoverReason::UnportableName));
+    }
+
+    #[test]
+    fn a_relative_path_joins_its_segments_with_a_slash() {
+        let root = Path::new("Mods");
+        let path = root.join("Game").join("Content").join("A.uasset");
+        assert_eq!(
+            relative_path(root, &path).as_deref(),
+            Ok("Game/Content/A.uasset")
+        );
+        assert_eq!(relative_path(root, &root.join("a")).as_deref(), Ok("a"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn member_name_refuses_a_name_that_is_not_utf8() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let name = std::ffi::OsStr::from_bytes(b"\xff");
+        assert_eq!(member_name(name), Err(DiscoverReason::UnportableName));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn member_name_refuses_an_unpaired_surrogate() {
+        use std::os::windows::ffi::OsStringExt;
+
+        let name = std::ffi::OsString::from_wide(&[0x61, 0xD800]);
+        assert_eq!(member_name(&name), Err(DiscoverReason::UnportableName));
+    }
+
+    #[test]
+    fn is_container_reads_the_last_extension_ignoring_case() {
+        for name in ["a.pak", "a.PAK", "b.utoc", "c.Ucas", "d.o.utoc"] {
+            assert!(is_container(Path::new(name)), "{name}");
+        }
+        for name in ["pak", ".pak", "a.pak.bak", "a.uasset", "a.ucas2"] {
+            assert!(!is_container(Path::new(name)), "{name}");
+        }
     }
 }
