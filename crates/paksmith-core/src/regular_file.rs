@@ -35,6 +35,18 @@ pub(crate) fn require_regular_file(metadata: &Metadata, path: &Path) -> crate::R
     )))
 }
 
+/// Fixtures for tests of paths that aren't regular files.
+#[cfg(all(test, unix))]
+pub(crate) mod test_support {
+    use std::path::Path;
+
+    /// Make a FIFO at `at`.
+    pub(crate) fn make_fifo(at: &Path) {
+        let made = std::process::Command::new("mkfifo").arg(at).status();
+        assert!(made.unwrap().success(), "mkfifo {}", at.display());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
