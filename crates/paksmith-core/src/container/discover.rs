@@ -7,7 +7,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::PaksmithError;
-use crate::error::DiscoveryFault;
+use crate::error::{AllocationContext, DiscoveryFault, check_index_reserve};
+use crate::seams::PakSeam;
 use crate::untrusted::{clamp_fs_path, clamp_path};
 
 /// Directory entries [`discover_archives`] reads before it fails.
@@ -20,6 +21,18 @@ const MAX_DISCOVERY_DEPTH: usize = 32;
 /// walk, in total, before it fails: every subdirectory it queues, even
 /// once read, every path it keeps and every notice's path.
 const MAX_DISCOVERY_PATH_BYTES: usize = 64 * 1024 * 1024;
+
+/// Directory entries a loose listing reads before it fails, directories
+/// included.
+const MAX_LOOSE_ENTRIES: usize = 1_048_576;
+
+/// Directory levels below the root a loose listing descends.
+const MAX_LOOSE_DEPTH: usize = 32;
+
+/// Bytes of paths a loose listing charges over the whole walk, in total,
+/// before it fails: each kept file's path below the root, which its
+/// index stores, and each queued subdirectory's and notice's full path.
+const MAX_LOOSE_PATH_BYTES: usize = 268_435_456;
 
 /// The last extension of an archive paksmith reads, ASCII case ignored.
 const ARCHIVE_EXTENSION: &[u8] = b"pak";
@@ -88,6 +101,27 @@ pub fn max_discovery_depth() -> usize {
 #[must_use]
 pub fn max_discovery_path_bytes() -> usize {
     MAX_DISCOVERY_PATH_BYTES
+}
+
+/// Test-only accessor for `MAX_LOOSE_ENTRIES`.
+#[cfg(feature = "__test_utils")]
+#[must_use]
+pub fn max_loose_entries() -> usize {
+    MAX_LOOSE_ENTRIES
+}
+
+/// Test-only accessor for `MAX_LOOSE_DEPTH`.
+#[cfg(feature = "__test_utils")]
+#[must_use]
+pub fn max_loose_depth() -> usize {
+    MAX_LOOSE_DEPTH
+}
+
+/// Test-only accessor for `MAX_LOOSE_PATH_BYTES`.
+#[cfg(feature = "__test_utils")]
+#[must_use]
+pub fn max_loose_path_bytes() -> usize {
+    MAX_LOOSE_PATH_BYTES
 }
 
 /// What [`discover_archives`] found under a directory.
@@ -441,7 +475,12 @@ fn relative_path(root: &Path, path: &Path) -> Result<String, DiscoverReason> {
 #[derive(Debug)]
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "a loose container opens it in a later change")
+    allow(
+        dead_code,
+        reason = "only the loose listing, itself unused until a later change, \
+                  builds it; rustc 1.92 and later releases disagree on whether \
+                  that leaves it dead"
+    )
 )]
 struct LooseFile {
     /// The file's path below the root, its segments joined with `/`.
@@ -455,7 +494,7 @@ struct LooseFile {
     expect(dead_code, reason = "a loose container opens it in a later change")
 )]
 struct LooseTree {
-    /// The files kept, in no particular order.
+    /// The files kept, sorted by path bytes, each path once.
     files: Vec<LooseFile>,
     /// A notice for each entry left out, sorted by path.
     skipped: Vec<DiscoverNotice>,
@@ -501,10 +540,15 @@ impl Rules for Loose {
             );
             return Ok(());
         }
-        match relative_path(walk.root, &path) {
-            Ok(relative) => walk.rules.files.push(LooseFile { path: relative }),
+        let relative = match relative_path(walk.root, &path) {
+            Ok(relative) => relative,
             Err(reason) => return walk.skip(path, reason, None),
-        }
+        };
+        walk.charge_bytes(relative.len())?;
+        let files = &mut walk.rules.files;
+        let (context, seam) = (AllocationContext::LooseIndex, PakSeam::LooseIndex);
+        check_index_reserve(files.try_reserve(1), 1, context, seam)?;
+        files.push(LooseFile { path: relative });
         Ok(())
     }
 
@@ -592,16 +636,33 @@ impl Loose {
     }
 }
 
-/// List the loose files under `root`, a directory, with `limits` for
-/// the walk's caps.
+/// List the loose files under `root`, a directory, indexed.
 #[cfg_attr(
     not(test),
     expect(dead_code, reason = "a loose container opens it in a later change")
 )]
+fn list_loose(root: &Path) -> crate::Result<LooseTree> {
+    let limits = Limits {
+        entries: MAX_LOOSE_ENTRIES,
+        depth: MAX_LOOSE_DEPTH,
+        path_bytes: MAX_LOOSE_PATH_BYTES,
+    };
+    list_loose_within(root, limits)
+}
+
+/// Sort `files` by their paths' bytes and keep each path once, so a
+/// lookup can binary-search them.
+fn build_index(files: &mut Vec<LooseFile>) {
+    files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    files.dedup_by(|a, b| a.path == b.path);
+}
+
+/// [`list_loose`] with `limits` for the walk's caps.
 fn list_loose_within(root: &Path, limits: Limits) -> crate::Result<LooseTree> {
     let walk = Walk::with_rules(root, limits, Loose::default());
     let walk = walk_tree(walk)?;
-    let (rules, skipped) = walk.into_parts();
+    let (mut rules, skipped) = walk.into_parts();
+    build_index(&mut rules.files);
     Ok(LooseTree {
         files: rules.files,
         skipped,
@@ -750,7 +811,12 @@ impl<R: Rules> Walk<'_, R> {
     /// Charge `path`, about to be queued or kept, against the path-byte
     /// cap. Nothing is refunded once a path is read.
     fn charge(&mut self, path: &Path) -> crate::Result<()> {
-        self.path_bytes = self.path_bytes.saturating_add(path.as_os_str().len());
+        self.charge_bytes(path.as_os_str().len())
+    }
+
+    /// Charge `bytes` of a path against the path-byte cap.
+    fn charge_bytes(&mut self, bytes: usize) -> crate::Result<()> {
+        self.path_bytes = self.path_bytes.saturating_add(bytes);
         if self.path_bytes > self.limits.path_bytes {
             let cap = self.limits.path_bytes;
             return Err(R::error(
@@ -1630,10 +1696,9 @@ mod tests {
         list_loose_within(root, limits(64, 8)).unwrap()
     }
 
-    fn listed_paths(tree: &LooseTree) -> Vec<&str> {
-        let mut paths: Vec<&str> = tree.files.iter().map(|f| &*f.path).collect();
-        paths.sort_unstable();
-        paths
+    /// The paths of `files`, in their order.
+    fn paths(files: &[LooseFile]) -> Vec<&str> {
+        files.iter().map(|f| &*f.path).collect()
     }
 
     #[cfg(unix)]
@@ -1674,7 +1739,7 @@ mod tests {
             "noext",
             "x.pak.bak",
         ];
-        assert_eq!(listed_paths(&tree), want);
+        assert_eq!(paths(&tree.files), want);
         assert!(tree.skipped.is_empty());
         logs_assert(|lines: &[&str]| {
             let passed = "container passed over while listing loose files";
@@ -1707,7 +1772,7 @@ mod tests {
     fn a_backslash_name_is_left_out_unportable() {
         let root = tree(&[r"a\b.uasset", r"d\e/inner.uasset", "ok/c.uasset"]);
         let tree = listed(root.path());
-        assert_eq!(listed_paths(&tree), ["ok/c.uasset"]);
+        assert_eq!(paths(&tree.files), ["ok/c.uasset"]);
         let (file, dir) = (root.path().join(r"a\b.uasset"), root.path().join(r"d\e"));
         let want = [
             (&*file, DiscoverReason::UnportableName),
@@ -1734,7 +1799,7 @@ mod tests {
             (&*file, DiscoverReason::UnportableName),
         ];
         assert_eq!(loose_notices(&tree), want);
-        assert_eq!(listed_paths(&tree), ["ok.uasset"]);
+        assert_eq!(paths(&tree.files), ["ok.uasset"]);
     }
 
     /// No link is followed: one to a file, to a directory, to a FIFO or
@@ -1756,7 +1821,7 @@ mod tests {
         link(out("pipe"), &at("p.uasset"));
         link("missing", &at("sub/ghost.uasset"));
         let tree = listed(root.path());
-        assert_eq!(listed_paths(&tree), ["real.uasset"]);
+        assert_eq!(paths(&tree.files), ["real.uasset"]);
         let want = [
             (at("d"), DiscoverReason::SymlinkedDirectory),
             (at("f.uasset"), DiscoverReason::SymlinkedFile),
@@ -1770,12 +1835,16 @@ mod tests {
         assert_eq!(kind, Some(io::ErrorKind::NotFound));
     }
 
+    fn loose_walk(root: &Path) -> Walk<'_, Loose> {
+        Walk::with_rules(root, limits(64, 8), Loose::default())
+    }
+
     #[test]
     #[tracing_test::traced_test]
     fn a_loose_notice_is_logged_with_its_path_clamped() {
         use crate::untrusted::test_support::{hostile_path, lines_clamped};
 
-        let mut walk = Walk::with_rules(Path::new("Mods"), limits(8, 8), Loose::default());
+        let mut walk = loose_walk(Path::new("Mods"));
         let error = io::Error::from(io::ErrorKind::PermissionDenied);
         walk.leave_out(hostile_path("D").into(), error).unwrap();
         logs_assert(lines_clamped(
@@ -1784,15 +1853,12 @@ mod tests {
         ));
     }
 
-    fn loose_walk(root: &Path) -> Walk<'_, Loose> {
-        Walk::with_rules(root, limits(64, 8), Loose::default())
-    }
-
-    /// The relative paths of the files `walk` has kept, sorted.
+    /// The relative paths of the files `walk` has kept, sorted: a walk
+    /// keeps them in the order the directory lists them.
     fn loose_paths<'w>(walk: &'w Walk<'_, Loose>) -> Vec<&'w str> {
-        let mut paths: Vec<&str> = walk.rules.files.iter().map(|f| &*f.path).collect();
-        paths.sort_unstable();
-        paths
+        let mut kept = paths(&walk.rules.files);
+        kept.sort_unstable();
+        kept
     }
 
     /// A directory whose listing fails partway keeps none of its files,
@@ -1986,5 +2052,92 @@ mod tests {
         let [notice]: [DiscoverNotice; 1] = walk.finish().skipped.try_into().unwrap();
         assert_eq!(notice.path(), Path::new("Paks/a"));
         assert_eq!(notice.reason(), DiscoverReason::Unreadable);
+    }
+
+    #[cfg(feature = "__test_utils")]
+    #[test]
+    fn max_loose_entries_is_1048576() {
+        assert_eq!(max_loose_entries(), 1_048_576);
+    }
+
+    #[cfg(feature = "__test_utils")]
+    #[test]
+    fn max_loose_depth_is_32() {
+        assert_eq!(max_loose_depth(), 32);
+    }
+
+    #[cfg(feature = "__test_utils")]
+    #[test]
+    fn max_loose_path_bytes_is_256_mib() {
+        assert_eq!(max_loose_path_bytes(), 256 * 1024 * 1024);
+    }
+
+    /// A kept file is charged its path below the root, which is what the
+    /// index stores; a queued directory its full path. The cap is
+    /// inclusive.
+    #[test]
+    fn the_loose_path_byte_cap_charges_relative_file_paths() {
+        let root = tree(&["d/a.uasset", "b.uasset"]);
+        let full_dir = root.path().join("d").as_os_str().len();
+        let total = full_dir + "d/a.uasset".len() + "b.uasset".len();
+
+        let tree = list_loose_within(root.path(), path_budget(total)).unwrap();
+        assert_eq!(paths(&tree.files), ["b.uasset", "d/a.uasset"]);
+
+        let err = list_loose_within(root.path(), path_budget(total - 1)).unwrap_err();
+        let fault = listing_fault(err);
+        assert!(
+            matches!(fault, DiscoveryFault::TooManyPathBytes { cap } if cap == total - 1),
+            "{fault}"
+        );
+    }
+
+    fn loose_files(paths: &[&str]) -> Vec<LooseFile> {
+        let file = |path: &&str| LooseFile {
+            path: (*path).to_owned(),
+        };
+        paths.iter().map(file).collect()
+    }
+
+    /// The index is sorted by path bytes, so `Z` sorts before `a`, and
+    /// holds each path once.
+    #[test]
+    fn the_loose_index_is_sorted_by_bytes_and_deduplicated() {
+        let mut files = loose_files(&["b", "a/x", "Z", "b", "a"]);
+        build_index(&mut files);
+        assert_eq!(paths(&files), ["Z", "a", "a/x", "b"]);
+    }
+
+    #[test]
+    fn a_loose_listing_comes_out_indexed() {
+        let root = tree(&["b.uasset", "a/z.uasset", "a.uasset"]);
+        let tree = list_loose(root.path()).unwrap();
+        assert_eq!(paths(&tree.files), ["a.uasset", "a/z.uasset", "b.uasset"]);
+    }
+
+    /// Each kept file's room in the index is reserved fallibly, after
+    /// its path is charged.
+    #[cfg(feature = "__test_utils")]
+    #[test]
+    fn loose_index_reservation_failure_is_allocation_fault() {
+        use crate::error::{AllocationContext, IndexParseFault};
+        use crate::seams::{PakSeam, SeamSite};
+
+        let root = tree(&["a.uasset", "b.uasset"]);
+        let armed = |skip| {
+            let _guard = crate::testing::oom::arm_at(SeamSite::Pak(PakSeam::LooseIndex), skip);
+            match list_loose_within(root.path(), limits(8, 8)) {
+                Ok(_) => None,
+                Err(PaksmithError::InvalidIndex {
+                    fault:
+                        IndexParseFault::AllocationFailed {
+                            context, requested, ..
+                        },
+                }) => Some((context, requested)),
+                Err(err) => panic!("skip {skip}: {err:?}"),
+            }
+        };
+        let fault = Some((AllocationContext::LooseIndex, 1));
+        assert_eq!([0, 1, 2].map(armed), [fault, fault, None]);
     }
 }
