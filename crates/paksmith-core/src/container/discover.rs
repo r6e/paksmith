@@ -282,11 +282,12 @@ struct Limits {
 
 /// [`discover_archives`] with `limits` for its caps.
 fn discover_within(root: &Path, limits: Limits) -> crate::Result<DiscoveredArchives> {
-    let metadata = fs::metadata(root).map_err(|source| root_unreadable(root, source))?;
+    let metadata =
+        fs::metadata(root).map_err(|source| root_unreadable::<Discover>(root, source))?;
     if !metadata.is_dir() {
-        return Err(discovery(root, DiscoveryFault::NotADirectory));
+        return Err(Discover::error(root, DiscoveryFault::NotADirectory));
     }
-    let entries = fs::read_dir(root).map_err(|source| root_unreadable(root, source))?;
+    let entries = fs::read_dir(root).map_err(|source| root_unreadable::<Discover>(root, source))?;
     let mut walk = Walk::new(root, limits);
     walk.read(root, entries, 0)?;
     while let Some((dir, depth)) = walk.pending.pop() {
@@ -298,43 +299,103 @@ fn discover_within(root: &Path, limits: Limits) -> crate::Result<DiscoveredArchi
     Ok(walk.finish())
 }
 
-fn discovery(root: &Path, fault: DiscoveryFault) -> PaksmithError {
-    PaksmithError::Discovery {
-        root: root.to_path_buf(),
-        fault,
+/// `root` itself couldn't be read.
+fn root_unreadable<R: Rules>(root: &Path, source: io::Error) -> PaksmithError {
+    R::error(root, DiscoveryFault::Unreadable { source })
+}
+
+/// What a [`Walk`] does with each entry it reads, by the entry's type,
+/// and how it words what it reports. The walk counts the entries,
+/// applies the caps and records the notices.
+trait Rules: Sized {
+    /// The message each notice is logged with.
+    const SKIPPED: &'static str;
+
+    /// The error ending a walk under `root`.
+    fn error(root: &Path, fault: DiscoveryFault) -> PaksmithError;
+
+    /// Take `path`, a directory `depth` levels below the root.
+    fn directory(walk: &mut Walk<'_, Self>, path: PathBuf, depth: usize) -> crate::Result<()>;
+
+    /// Take `path`, a regular file.
+    fn file(walk: &mut Walk<'_, Self>, path: PathBuf) -> crate::Result<()>;
+
+    /// Take `path`, a symbolic link or a Windows junction.
+    fn link(walk: &mut Walk<'_, Self>, path: PathBuf) -> crate::Result<()>;
+
+    /// Take `path`, a FIFO, socket or device.
+    fn special(walk: &mut Walk<'_, Self>, path: PathBuf) -> crate::Result<()>;
+}
+
+/// [`discover_archives`]' rules, holding the lists kept so far.
+#[derive(Debug, Default)]
+struct Discover {
+    archives: Vec<PathBuf>,
+    unsupported: Vec<PathBuf>,
+}
+
+impl Rules for Discover {
+    const SKIPPED: &'static str = "entry skipped during discovery";
+
+    fn error(root: &Path, fault: DiscoveryFault) -> PaksmithError {
+        PaksmithError::Discovery {
+            root: root.to_path_buf(),
+            fault,
+        }
+    }
+
+    fn directory(walk: &mut Walk<'_, Self>, path: PathBuf, depth: usize) -> crate::Result<()> {
+        walk.descend(path, depth)
+    }
+
+    fn file(walk: &mut Walk<'_, Self>, path: PathBuf) -> crate::Result<()> {
+        match listing(&path) {
+            Some(listing) => walk.keep(path, listing),
+            None => Ok(()),
+        }
+    }
+
+    fn link(walk: &mut Walk<'_, Self>, path: PathBuf) -> crate::Result<()> {
+        walk.follow(path)
+    }
+
+    fn special(walk: &mut Walk<'_, Self>, path: PathBuf) -> crate::Result<()> {
+        match listing(&path) {
+            Some(Listing::Archive) => walk.skip(path, DiscoverReason::NotARegularFile, None),
+            _ => Ok(()),
+        }
     }
 }
 
-/// `root` itself couldn't be read.
-fn root_unreadable(root: &Path, source: io::Error) -> PaksmithError {
-    discovery(root, DiscoveryFault::Unreadable { source })
-}
-
 /// A depth-first walk, its directories still to read on a stack rather
-/// than the call stack.
-struct Walk<'a> {
+/// than the call stack, taking each entry by `R`'s rules.
+struct Walk<'a, R = Discover> {
     root: &'a Path,
     limits: Limits,
     entries: usize,
     /// Bytes of every path queued or kept so far, the root's own aside.
     path_bytes: usize,
     pending: Vec<(PathBuf, usize)>,
-    found: DiscoveredArchives,
+    skipped: Vec<DiscoverNotice>,
+    rules: R,
 }
 
 impl<'a> Walk<'a> {
     fn new(root: &'a Path, limits: Limits) -> Self {
+        Self::with_rules(root, limits, Discover::default())
+    }
+}
+
+impl<'a, R: Rules> Walk<'a, R> {
+    fn with_rules(root: &'a Path, limits: Limits, rules: R) -> Self {
         Self {
             root,
             limits,
             entries: 0,
             path_bytes: 0,
             pending: Vec::new(),
-            found: DiscoveredArchives {
-                archives: Vec::new(),
-                unsupported: Vec::new(),
-                skipped: Vec::new(),
-            },
+            skipped: Vec::new(),
+            rules,
         }
     }
 
@@ -350,13 +411,13 @@ impl<'a> Walk<'a> {
             self.entries += 1;
             if self.entries > self.limits.entries {
                 let cap = self.limits.entries;
-                return Err(discovery(self.root, DiscoveryFault::TooManyEntries { cap }));
+                return Err(R::error(self.root, DiscoveryFault::TooManyEntries { cap }));
             }
             // A failed read ends the directory's stream. The root must be
             // read whole.
             let entry = match entry {
                 Ok(entry) => entry,
-                Err(e) if depth == 0 => return Err(root_unreadable(self.root, e)),
+                Err(source) if depth == 0 => return Err(root_unreadable::<R>(self.root, source)),
                 Err(e) => return self.leave_out(dir.to_path_buf(), e),
             };
             let path = entry.path();
@@ -368,15 +429,13 @@ impl<'a> Walk<'a> {
                 }
             };
             if file_type.is_dir() {
-                self.descend(path, depth + 1)?;
+                R::directory(self, path, depth + 1)?;
             } else if file_type.is_file() {
-                if let Some(listing) = listing(&path) {
-                    self.keep(path, listing)?;
-                }
+                R::file(self, path)?;
             } else if file_type.is_symlink() {
-                self.follow(path)?;
-            } else if matches!(listing(&path), Some(Listing::Archive)) {
-                self.skip(path, DiscoverReason::NotARegularFile, None)?;
+                R::link(self, path)?;
+            } else {
+                R::special(self, path)?;
             }
         }
         Ok(())
@@ -385,19 +444,21 @@ impl<'a> Walk<'a> {
     fn descend(&mut self, dir: PathBuf, depth: usize) -> crate::Result<()> {
         if depth > self.limits.depth {
             let cap = self.limits.depth;
-            return Err(discovery(self.root, DiscoveryFault::TooDeep { cap }));
+            return Err(R::error(self.root, DiscoveryFault::TooDeep { cap }));
         }
         self.charge(&dir)?;
         self.pending.push((dir, depth));
         Ok(())
     }
+}
 
+impl Walk<'_> {
     /// Keep `path`, a regular file, in the list its name says.
     fn keep(&mut self, path: PathBuf, listing: Listing) -> crate::Result<()> {
         self.charge(&path)?;
         match listing {
-            Listing::Archive => self.found.archives.push(path),
-            Listing::Unsupported => self.found.unsupported.push(path),
+            Listing::Archive => self.rules.archives.push(path),
+            Listing::Unsupported => self.rules.unsupported.push(path),
         }
         Ok(())
     }
@@ -442,14 +503,16 @@ impl<'a> Walk<'a> {
         pass_over(&path);
         Ok(())
     }
+}
 
+impl<R: Rules> Walk<'_, R> {
     /// Charge `path`, about to be queued or kept, against the path-byte
     /// cap. Nothing is refunded once a path is read.
     fn charge(&mut self, path: &Path) -> crate::Result<()> {
         self.path_bytes = self.path_bytes.saturating_add(path.as_os_str().len());
         if self.path_bytes > self.limits.path_bytes {
             let cap = self.limits.path_bytes;
-            return Err(discovery(
+            return Err(R::error(
                 self.root,
                 DiscoveryFault::TooManyPathBytes { cap },
             ));
@@ -472,7 +535,7 @@ impl<'a> Walk<'a> {
     /// A failure reading `path` that ends the walk, naming the path.
     fn unreadable(&self, path: &Path, e: &io::Error) -> PaksmithError {
         let source = io::Error::new(e.kind(), format!("reading `{}`: {e}", clamp_fs_path(path)));
-        discovery(self.root, DiscoveryFault::Unreadable { source })
+        R::error(self.root, DiscoveryFault::Unreadable { source })
     }
 
     /// Log a warning that `path` is left out, then record its notice.
@@ -489,9 +552,10 @@ impl<'a> Walk<'a> {
             error = error
                 .as_ref()
                 .map(|e| clamp_path(&e.to_string()).into_owned()),
-            "entry skipped during discovery"
+            "{}",
+            R::SKIPPED
         );
-        self.found.skipped.push(DiscoverNotice {
+        self.skipped.push(DiscoverNotice {
             path,
             reason,
             error,
@@ -499,13 +563,28 @@ impl<'a> Walk<'a> {
         Ok(())
     }
 
+    /// The rules, holding what was kept, and the notices sorted by path.
+    fn into_parts(mut self) -> (R, Vec<DiscoverNotice>) {
+        self.skipped.sort_by(|a, b| a.path.cmp(&b.path));
+        (self.rules, self.skipped)
+    }
+}
+
+impl Walk<'_> {
     /// What the walk found, its lists sorted as [`DiscoveredArchives`]
     /// says.
     fn finish(self) -> DiscoveredArchives {
-        let mut found = self.found;
-        found.unsupported.sort();
-        found.skipped.sort_by(|a, b| a.path.cmp(&b.path));
-        found
+        let (rules, skipped) = self.into_parts();
+        let Discover {
+            archives,
+            mut unsupported,
+        } = rules;
+        unsupported.sort();
+        DiscoveredArchives {
+            archives,
+            unsupported,
+            skipped,
+        }
     }
 }
 
