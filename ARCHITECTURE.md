@@ -40,7 +40,8 @@ The load-bearing library. All format knowledge, parsing logic, and data models l
 ### Modules — current
 
 - `container/` — archive format readers. Each format implements the
-  `ContainerReader` trait. Currently ships `pak` only; `iostore` is planned.
+  `ContainerReader` trait. Currently ships `pak` and loose directories;
+  `iostore` is planned.
   - `container/pak/` — UE pak format reader, versions v3 through v11. Streaming
     `read_entry_to`, opt-in SHA-1 verification (`verify`, `verify_entry`,
     `verify_index`, including FDI/PHI region hashing on v10+), zlib, Gzip,
@@ -78,6 +79,12 @@ The load-bearing library. All format knowledge, parsing logic, and data models l
     but a container with its size and, on unix, device and inode, a
     directory whole or not at all, and following no link it finds; the
     files come out sorted by path bytes.
+  - `container/loose.rs` — `open_loose`, `LooseOptions` and
+    `OpenedLoose`: a directory of loose cooked files as a container,
+    listed once and eagerly. A read refuses, as `LooseEntry`, a file
+    gone, replaced or resized since the listing, past the 8 GiB cap or,
+    read whole off 64-bit, past `usize`, and reads no further than the
+    listed size.
 - `asset/` — UAsset deserialization. The structural header parser
   (`PackageSummary`, `NameTable` with dual CityHash16 trailer,
   `ImportTable`, `ExportTable`, and the `AssetContext` bundle threaded

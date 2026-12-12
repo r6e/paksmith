@@ -476,15 +476,6 @@ fn relative_path(root: &Path, path: &Path) -> Result<String, DiscoverReason> {
 
 /// A regular file a loose listing keeps.
 #[derive(Debug)]
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "only the loose listing, itself unused until a later change, \
-                  builds it; rustc 1.92 and later releases disagree on whether \
-                  that leaves it dead"
-    )
-)]
 pub(super) struct LooseFile {
     /// The file's path below the root, its segments joined with `/`.
     pub(super) path: String,
@@ -516,10 +507,6 @@ pub(super) fn identity(metadata: &fs::Metadata) -> Option<(u64, u64)> {
 
 /// What a loose listing found under a directory.
 #[derive(Debug)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "a loose container opens it in a later change")
-)]
 pub(super) struct LooseTree {
     /// The files kept, sorted by path bytes, each path once.
     pub(super) files: Vec<LooseFile>,
@@ -673,10 +660,6 @@ impl Loose {
 }
 
 /// List the loose files under `root`, a directory, indexed.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "a loose container opens it in a later change")
-)]
 pub(super) fn list_loose(root: &Path) -> crate::Result<LooseTree> {
     let limits = Limits {
         entries: MAX_LOOSE_ENTRIES,
