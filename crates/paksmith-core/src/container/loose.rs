@@ -74,7 +74,9 @@ pub struct OpenedLoose {
 /// over, since a set mounts it itself. A link, special file, or entry
 /// whose name isn't UTF-8 or holds `\` is left out with a notice. A
 /// directory below the root that can't be listed whole keeps none of its
-/// files and gets one notice; the root must be listed whole.
+/// files and gets one notice: its subdirectories left out by name or as
+/// a link keep their notices, and its other entries' notices go with its
+/// files. The root must be listed whole.
 ///
 /// No link the listing finds is followed, and a read refuses a file
 /// whose path, or a directory above it, is a link when it is read.
