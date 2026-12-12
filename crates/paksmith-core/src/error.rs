@@ -361,6 +361,32 @@ pub enum PaksmithError {
         /// What went wrong.
         fault: DiscoveryFault,
     },
+
+    /// Listing the loose files under a directory failed.
+    #[error("cannot list loose files under `{}`: {fault}", clamp_fs_path(.root))]
+    LooseListing {
+        /// The directory listed.
+        root: PathBuf,
+        /// What went wrong.
+        fault: DiscoveryFault,
+    },
+
+    /// A loose file listed under a directory can't be read as listed.
+    /// Never raised for a path the listing doesn't hold, which is
+    /// [`Self::EntryNotFound`].
+    #[error(
+        "loose file `{}` under `{}`: {fault}",
+        clamp_path(.path),
+        clamp_fs_path(.root)
+    )]
+    LooseEntry {
+        /// The directory the file was listed under.
+        root: PathBuf,
+        /// The entry's path, as the listing names it.
+        path: String,
+        /// What went wrong.
+        fault: LooseEntryFault,
+    },
 }
 
 /// Structured category + payload for [`PaksmithError::InvalidFooter`].
@@ -1285,6 +1311,15 @@ impl PaksmithError {
                 root: root.clone(),
                 fault: fault.replay(),
             },
+            Self::LooseListing { root, fault } => Self::LooseListing {
+                root: root.clone(),
+                fault: fault.replay(),
+            },
+            Self::LooseEntry { root, path, fault } => Self::LooseEntry {
+                root: root.clone(),
+                path: path.clone(),
+                fault: fault.replay(),
+            },
         }
     }
 }
@@ -1361,7 +1396,8 @@ pub enum MountPointFault {
     InvalidSegment,
 }
 
-/// Why [`PaksmithError::Discovery`] failed.
+/// Why [`PaksmithError::Discovery`] or [`PaksmithError::LooseListing`]
+/// failed.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum DiscoveryFault {
@@ -1388,7 +1424,7 @@ pub enum DiscoveryFault {
         /// The cap.
         cap: usize,
     },
-    /// The paths discovery has queued or kept total more bytes than the cap.
+    /// The paths the walk has charged total more bytes than the cap.
     #[error("more than {cap} bytes of paths")]
     TooManyPathBytes {
         /// The cap.
@@ -1407,6 +1443,68 @@ impl DiscoveryFault {
             Self::TooManyEntries { cap } => Self::TooManyEntries { cap: *cap },
             Self::TooDeep { cap } => Self::TooDeep { cap: *cap },
             Self::TooManyPathBytes { cap } => Self::TooManyPathBytes { cap: *cap },
+        }
+    }
+}
+
+/// Why [`PaksmithError::LooseEntry`] refused a read.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum LooseEntryFault {
+    /// The file, or a directory above it, is gone.
+    #[error("gone since it was listed: {source}")]
+    Vanished {
+        /// The I/O error.
+        source: io::Error,
+    },
+    /// The path no longer names the file listed: it is now a link, a
+    /// directory or a special file, or on unix another file.
+    #[error("replaced by another file since it was listed")]
+    Replaced,
+    /// The file's size differs from the size listed.
+    #[error("listed at {listed} bytes, found {found}")]
+    Resized {
+        /// The size listed, in bytes.
+        listed: u64,
+        /// The size found: the opened file's length, or the bytes read,
+        /// which stop one past `listed`.
+        found: u64,
+    },
+    /// The file is larger than a loose file may be read.
+    #[error("{size} bytes, over the {cap}-byte limit")]
+    TooLarge {
+        /// The size listed, in bytes.
+        size: u64,
+        /// The cap, in bytes.
+        cap: u64,
+    },
+    /// Checking, opening or reading the file failed otherwise.
+    #[error("unreadable: {source}")]
+    Unreadable {
+        /// The I/O error.
+        source: io::Error,
+    },
+}
+
+impl LooseEntryFault {
+    /// An owned copy, as [`PaksmithError::replay`] makes one.
+    fn replay(&self) -> Self {
+        match self {
+            Self::Vanished { source } => Self::Vanished {
+                source: replay_io(source),
+            },
+            Self::Replaced => Self::Replaced,
+            Self::Resized { listed, found } => Self::Resized {
+                listed: *listed,
+                found: *found,
+            },
+            Self::TooLarge { size, cap } => Self::TooLarge {
+                size: *size,
+                cap: *cap,
+            },
+            Self::Unreadable { source } => Self::Unreadable {
+                source: replay_io(source),
+            },
         }
     }
 }
@@ -6802,6 +6900,13 @@ mod tests {
             }
             .to_string(),
             mount_point_error("a.pak".into(), &long_path()).to_string(),
+            PaksmithError::LooseListing {
+                root: long_path().into(),
+                fault: DiscoveryFault::NotADirectory,
+            }
+            .to_string(),
+            loose_entry_error(long_path().into(), "a", LooseEntryFault::Replaced).to_string(),
+            loose_entry_error("Mods".into(), &long_path(), LooseEntryFault::Replaced).to_string(),
         ];
 
         for message in shown {
@@ -6860,6 +6965,113 @@ mod tests {
             Some("denied")
         );
         assert!(DiscoveryFault::NotADirectory.source().is_none());
+    }
+
+    fn loose_entry_error(root: PathBuf, path: &str, fault: LooseEntryFault) -> PaksmithError {
+        PaksmithError::LooseEntry {
+            root,
+            path: path.to_owned(),
+            fault,
+        }
+    }
+
+    fn io(kind: io::ErrorKind, message: &str) -> io::Error {
+        io::Error::new(kind, message)
+    }
+
+    #[test]
+    fn loose_display_names_each_fault() {
+        let cases = [
+            (
+                LooseEntryFault::Vanished {
+                    source: io(io::ErrorKind::NotFound, "gone"),
+                },
+                "gone since it was listed: gone",
+            ),
+            (
+                LooseEntryFault::Replaced,
+                "replaced by another file since it was listed",
+            ),
+            (
+                LooseEntryFault::Resized {
+                    listed: 4,
+                    found: 5,
+                },
+                "listed at 4 bytes, found 5",
+            ),
+            (
+                LooseEntryFault::TooLarge { size: 9, cap: 8 },
+                "9 bytes, over the 8-byte limit",
+            ),
+            (
+                LooseEntryFault::Unreadable {
+                    source: io(io::ErrorKind::PermissionDenied, "denied"),
+                },
+                "unreadable: denied",
+            ),
+        ];
+        for (fault, want) in cases {
+            assert_eq!(fault.to_string(), want);
+        }
+        let entry = loose_entry_error("Mods/L".into(), "G/A.uasset", LooseEntryFault::Replaced);
+        assert_eq!(
+            entry.to_string(),
+            "loose file `G/A.uasset` under `Mods/L`: replaced by another file since it was listed"
+        );
+        let listing = PaksmithError::LooseListing {
+            root: "Mods/L".into(),
+            fault: DiscoveryFault::TooDeep { cap: 2 },
+        };
+        assert_eq!(
+            listing.to_string(),
+            "cannot list loose files under `Mods/L`: directories nested deeper than 2"
+        );
+    }
+
+    #[test]
+    fn replay_keeps_a_loose_fault_and_its_io_error() {
+        use std::error::Error as _;
+
+        fn io_detail(err: &PaksmithError) -> Option<(io::ErrorKind, Option<i32>, String)> {
+            let source = match err {
+                PaksmithError::LooseListing { fault, .. } => fault.source(),
+                PaksmithError::LooseEntry { fault, .. } => fault.source(),
+                _ => None,
+            }?;
+            let source = source.downcast_ref::<io::Error>()?;
+            Some((source.kind(), source.raw_os_error(), source.to_string()))
+        }
+
+        let entry = |fault| loose_entry_error("Mods".into(), "a", fault);
+        let errors = [
+            PaksmithError::LooseListing {
+                root: "Mods".into(),
+                fault: DiscoveryFault::Unreadable {
+                    source: io::Error::from_raw_os_error(13),
+                },
+            },
+            entry(LooseEntryFault::Vanished {
+                source: io::Error::from_raw_os_error(2),
+            }),
+            entry(LooseEntryFault::Unreadable {
+                source: io(io::ErrorKind::OutOfMemory, "no room"),
+            }),
+            entry(LooseEntryFault::Replaced),
+            entry(LooseEntryFault::Resized {
+                listed: 4,
+                found: 5,
+            }),
+            entry(LooseEntryFault::TooLarge { size: 9, cap: 8 }),
+        ];
+        for err in &errors {
+            let replayed = err.replay();
+            let kinds = [&replayed, err].map(std::mem::discriminant);
+            assert_eq!(kinds[0], kinds[1]);
+            assert_eq!(replayed.to_string(), err.to_string());
+            assert_eq!(io_detail(&replayed), io_detail(err), "{err}");
+        }
+        let with_source = errors.iter().filter_map(io_detail).count();
+        assert_eq!(with_source, 3);
     }
 
     fn mount_point_error(archive: PathBuf, mount_point: &str) -> PaksmithError {
