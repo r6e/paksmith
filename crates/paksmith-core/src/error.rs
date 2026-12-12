@@ -190,7 +190,8 @@ pub enum PaksmithError {
 
     /// The pak index is malformed, allocation-bombed, or otherwise
     /// rejects parsing, or a budgeted reader
-    /// ([`PakReader::with_read_budget`](crate::container::pak::PakReader::with_read_budget))
+    /// ([`PakReader::with_read_budget`](crate::container::pak::PakReader::with_read_budget)
+    /// or [`LooseOptions::with_read_budget`](crate::container::LooseOptions::with_read_budget))
     /// refuses a read or can't reserve its read counts, or
     /// [`MountedSet::winning_paths`](crate::container::MountedSet::winning_paths)
     /// can't reserve its winner lists, virtual paths or served-path set, or
@@ -1743,8 +1744,8 @@ pub enum WireField {
     /// [`PayloadLedger`](crate::container::PayloadLedger) has charged,
     /// including the entry that took the total past its budget.
     PayloadExtentTotal,
-    /// Per-entry: reads of an entry a pak reader's read budget has
-    /// admitted, including the one it refuses.
+    /// Per-entry: reads of an entry a budgeted reader's (pak or loose)
+    /// read budget has admitted, including the one it refuses.
     EntryReads,
     /// Per-entry: byte size of an FPakEntry record. An in-data copy whose
     /// parse needs bytes past its index record's size is a
@@ -1907,7 +1908,7 @@ pub enum AllocationContext {
     DedupSurvivorFlags,
     /// One surviving filename copied as its `by_path` lookup key.
     ByPathKeyBytes,
-    /// A pak reader's read budget's count of reads, one per entry.
+    /// A budgeted reader's (pak or loose) count of reads, one per entry.
     EntryReadCounts,
     /// `MountedSet::winning_paths`' per-mount path lists and its set of
     /// paths a later mount already serves.
@@ -6024,9 +6025,10 @@ pub enum MappingsParseFault {
 ///
 /// `seam`: names the [`crate::seams::PakSeam`] variant paired with
 /// this reservation. Mandatory (no `Option`) — every helper-routed
-/// allocation is structurally bound to one of the 12 helper-routed
+/// allocation is structurally bound to one of the 13 helper-routed
 /// [`crate::seams::PakSeam`] variants (the index parser's, a read
-/// budget's read counts, and a mounted set's winner lists). Armed from
+/// budget's read counts, a loose read budget's identity scratch, and a
+/// mounted set's winner lists). Armed from
 /// integration tests via `crate::testing::oom::arm_at`; the seam
 /// check is `__test_utils`-gated and production builds discard the
 /// dispatch.
@@ -6044,7 +6046,9 @@ pub enum MappingsParseFault {
 ///   lists, `discover.rs::Loose::file`'s `LooseIndex`) reserve one slot
 ///   per push with `try_reserve`, so growth stays amortized, through
 ///   [`check_index_reserve`]. The same context's outer list goes
-///   through this helper, so `MountedSetWinners` takes both routes.
+///   through this helper, so `MountedSetWinners` takes both routes, and
+///   a loose read budget's identity scratch reserves `LooseIndex`
+///   through it, so `LooseIndex` does too.
 /// - **String receivers** (`path_hash.rs` FDI full-path, `mod.rs`
 ///   `by_path` keys) go through [`try_index_string`]; this helper
 ///   specializes on `Vec<T>`.
@@ -6068,8 +6072,8 @@ pub enum MappingsParseFault {
 /// partial function. Those direct-call variants never reach this
 /// helper, and neither do `FdiFullPath` and `ByPathKey` (through
 /// [`try_index_string`]) or `DedupTracker`, `ByPathLookup`,
-/// `MountedSetPathBytes`, `LooseIndex`, `FstringUtf16` and `FstringUtf8` (through
-/// [`check_index_reserve`] directly), so the remaining 12 helper-routed
+/// `MountedSetPathBytes`, `FstringUtf16` and `FstringUtf8` (through
+/// [`check_index_reserve`] directly), so the remaining 13 helper-routed
 /// variants do pair 1:1 with their contexts — but the structural binding lives in
 /// [`crate::seams::PakSeam`]'s per-variant doc-comments rather than
 /// a `const fn` accessor. Future cleanup path: split `PakSeam` into
