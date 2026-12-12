@@ -293,7 +293,7 @@ fn discover_within(root: &Path, limits: Limits) -> crate::Result<DiscoveredArchi
 }
 
 /// Read `walk`'s root, which must be a directory, then every
-/// subdirectory it queues.
+/// subdirectory it queues, each by `R`'s [`Rules::read_dir`].
 fn walk_tree<R: Rules>(mut walk: Walk<'_, R>) -> crate::Result<Walk<'_, R>> {
     let root = walk.root;
     let metadata = fs::metadata(root).map_err(|source| root_unreadable::<R>(root, source))?;
@@ -301,10 +301,10 @@ fn walk_tree<R: Rules>(mut walk: Walk<'_, R>) -> crate::Result<Walk<'_, R>> {
         return Err(R::error(root, DiscoveryFault::NotADirectory));
     }
     let entries = fs::read_dir(root).map_err(|source| root_unreadable::<R>(root, source))?;
-    walk.read(root, entries, 0)?;
+    R::read_dir(&mut walk, root, entries, 0)?;
     while let Some((dir, depth)) = walk.pending.pop() {
         match fs::read_dir(&dir) {
-            Ok(entries) => walk.read(&dir, entries, depth)?,
+            Ok(entries) => R::read_dir(&mut walk, &dir, entries, depth)?,
             Err(e) => walk.leave_out(dir, e)?,
         }
     }
@@ -337,6 +337,27 @@ trait Rules: Sized {
 
     /// Take `path`, a FIFO, socket or device.
     fn special(walk: &mut Walk<'_, Self>, path: PathBuf) -> crate::Result<()>;
+
+    /// Reading `path` failed with `error`: the type of an entry being
+    /// listed, or, `path` naming the directory, its listing partway. By
+    /// default `path` is left out with a notice.
+    fn unreadable_entry(
+        walk: &mut Walk<'_, Self>,
+        path: PathBuf,
+        error: io::Error,
+    ) -> crate::Result<()> {
+        walk.leave_out(path, error)
+    }
+
+    /// Read `entries`, those of `dir`, `depth` levels below the root.
+    fn read_dir(
+        walk: &mut Walk<'_, Self>,
+        dir: &Path,
+        entries: impl IntoIterator<Item = io::Result<fs::DirEntry>>,
+        depth: usize,
+    ) -> crate::Result<()> {
+        walk.read(dir, entries, depth)
+    }
 }
 
 /// [`discover_archives`]' rules, holding the lists kept so far.
@@ -441,10 +462,18 @@ struct LooseTree {
 }
 
 /// A loose listing's rules, holding the files kept so far. Every regular
-/// file is kept but a container; links are never followed.
+/// file is kept but a container; links are never followed. A directory
+/// is kept whole or not at all, since a package's companions sit beside
+/// it: one that can't be listed whole keeps none of its files.
 #[derive(Debug, Default)]
 struct Loose {
     files: Vec<LooseFile>,
+    /// Why the directory being read can't be listed whole, if it can't:
+    /// the entry or directory that failed, and its error.
+    failed: Option<(PathBuf, io::Error)>,
+    /// Where, among the walk's notices, those for the subdirectories of
+    /// the directory being read that are left out whole sit, in order.
+    subtrees: Vec<usize>,
 }
 
 impl Rules for Loose {
@@ -459,7 +488,7 @@ impl Rules for Loose {
 
     fn directory(walk: &mut Walk<'_, Self>, path: PathBuf, depth: usize) -> crate::Result<()> {
         match path.file_name().map(member_name) {
-            Some(Err(reason)) => walk.skip(path, reason, None),
+            Some(Err(reason)) => Self::skip_subtree(walk, path, reason),
             _ => walk.descend(path, depth),
         }
     }
@@ -486,11 +515,80 @@ impl Rules for Loose {
             Ok(_) => DiscoverReason::NotARegularFile,
             Err(e) => return walk.leave_out(path, e),
         };
+        if reason == DiscoverReason::SymlinkedDirectory {
+            return Self::skip_subtree(walk, path, reason);
+        }
         walk.skip(path, reason, None)
     }
 
     fn special(walk: &mut Walk<'_, Self>, path: PathBuf) -> crate::Result<()> {
         walk.skip(path, DiscoverReason::NotARegularFile, None)
+    }
+
+    fn unreadable_entry(
+        walk: &mut Walk<'_, Self>,
+        path: PathBuf,
+        error: io::Error,
+    ) -> crate::Result<()> {
+        if !describes_the_path(&error) {
+            return Err(walk.unreadable(&path, &error));
+        }
+        walk.rules.fail(path, error);
+        Ok(())
+    }
+
+    /// Keep the files read from `dir`, and the notices for its other
+    /// entries, only when it is listed whole. Otherwise `dir` is left out
+    /// with one notice, the subdirectories queued from it still walked
+    /// and those left out whole, by name or as a link, keeping their
+    /// notices; the root must be listed whole, and the error ending the
+    /// listing names the entry that failed.
+    fn read_dir(
+        walk: &mut Walk<'_, Self>,
+        dir: &Path,
+        entries: impl IntoIterator<Item = io::Result<fs::DirEntry>>,
+        depth: usize,
+    ) -> crate::Result<()> {
+        let (kept, noticed) = (walk.rules.files.len(), walk.skipped.len());
+        walk.rules.subtrees.clear();
+        walk.read(dir, entries, depth)?;
+        let Some((path, error)) = walk.rules.failed.take() else {
+            return Ok(());
+        };
+        walk.rules.files.truncate(kept);
+        let subtrees = &walk.rules.subtrees;
+        for (w, &r) in subtrees.iter().enumerate() {
+            walk.skipped.swap(noticed + w, r);
+        }
+        walk.skipped.truncate(noticed + subtrees.len());
+        if depth == 0 {
+            return Err(walk.unreadable(&path, &error));
+        }
+        walk.leave_out(dir.to_path_buf(), error)
+    }
+}
+
+impl Loose {
+    /// Leave out `path`, a subdirectory of the directory being read, with
+    /// its subtree; its notice stays even if that directory is dropped,
+    /// since nothing else says the subtree is missing.
+    fn skip_subtree(
+        walk: &mut Walk<'_, Self>,
+        path: PathBuf,
+        reason: DiscoverReason,
+    ) -> crate::Result<()> {
+        let at = walk.skipped.len();
+        walk.skip(path, reason, None)?;
+        walk.rules.subtrees.push(at);
+        Ok(())
+    }
+
+    /// Mark the directory being read as not listed whole, for `error`
+    /// reading `path`, unless an earlier one already did.
+    fn fail(&mut self, path: PathBuf, error: io::Error) {
+        if self.failed.is_none() {
+            self.failed = Some((path, error));
+        }
     }
 }
 
@@ -561,13 +659,13 @@ impl<'a, R: Rules> Walk<'a, R> {
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(source) if depth == 0 => return Err(root_unreadable::<R>(self.root, source)),
-                Err(e) => return self.leave_out(dir.to_path_buf(), e),
+                Err(e) => return R::unreadable_entry(self, dir.to_path_buf(), e),
             };
             let path = entry.path();
             let file_type = match entry.file_type() {
                 Ok(file_type) => file_type,
                 Err(e) => {
-                    self.leave_out(path, e)?;
+                    R::unreadable_entry(self, path, e)?;
                     continue;
                 }
             };
@@ -1684,5 +1782,209 @@ mod tests {
             "entry skipped while listing loose files",
             "D",
         ));
+    }
+
+    fn loose_walk(root: &Path) -> Walk<'_, Loose> {
+        Walk::with_rules(root, limits(64, 8), Loose::default())
+    }
+
+    /// The relative paths of the files `walk` has kept, sorted.
+    fn loose_paths<'w>(walk: &'w Walk<'_, Loose>) -> Vec<&'w str> {
+        let mut paths: Vec<&str> = walk.rules.files.iter().map(|f| &*f.path).collect();
+        paths.sort_unstable();
+        paths
+    }
+
+    /// A directory whose listing fails partway keeps none of its files,
+    /// but a subdirectory already queued from it is still walked, and an
+    /// earlier directory's files stay.
+    #[test]
+    fn a_directory_failing_mid_stream_drops_its_files_only() {
+        let root = tree(&["a/one.uasset", "b/two.uasset", "b/sub/"]);
+        let at = |name: &str| root.path().join(name);
+        let mut walk = loose_walk(root.path());
+        Loose::read_dir(&mut walk, &at("a"), fs::read_dir(at("a")).unwrap(), 1).unwrap();
+        let denied = [Err(io::Error::from(io::ErrorKind::PermissionDenied))];
+        let b = fs::read_dir(at("b")).unwrap().chain(denied);
+        Loose::read_dir(&mut walk, &at("b"), b, 1).unwrap();
+        assert_eq!(loose_paths(&walk), ["a/one.uasset"]);
+        assert!(walk.rules.failed.is_none());
+        let queued: Vec<&Path> = walk.pending.iter().map(|(p, _)| p.as_path()).collect();
+        assert_eq!(queued, [at("b/sub")]);
+        let (_, skipped) = walk.into_parts();
+        let [notice]: [DiscoverNotice; 1] = skipped.try_into().unwrap();
+        assert_eq!(notice.path(), at("b"));
+        assert_eq!(notice.reason(), DiscoverReason::Unreadable);
+        let kind = notice.error().map(io::Error::kind);
+        assert_eq!(kind, Some(io::ErrorKind::PermissionDenied));
+    }
+
+    /// Unix only: a directory dropped for a failed entry keeps none of
+    /// its file, file-link or special-file notices either, only its one
+    /// `Unreadable` notice; an earlier directory's notices stay.
+    #[cfg(unix)]
+    #[test]
+    fn a_dropped_directory_leaves_one_notice() {
+        let root = tree(&["a/one.uasset", "b/two.uasset"]);
+        let at = |name: &str| root.path().join(name);
+        std::os::unix::fs::symlink(at("a/one.uasset"), at("a/link.uasset")).unwrap();
+        std::os::unix::fs::symlink(at("b/two.uasset"), at("b/link.uasset")).unwrap();
+        let mut walk = loose_walk(root.path());
+        Loose::read_dir(&mut walk, &at("a"), fs::read_dir(at("a")).unwrap(), 1).unwrap();
+        let denied = [Err(io::Error::from(io::ErrorKind::PermissionDenied))];
+        let b = fs::read_dir(at("b")).unwrap().chain(denied);
+        Loose::read_dir(&mut walk, &at("b"), b, 1).unwrap();
+        let (_, skipped) = walk.into_parts();
+        let notices: Vec<_> = skipped
+            .iter()
+            .map(|n| (n.path().to_path_buf(), n.reason()))
+            .collect();
+        let want = [
+            (at("a/link.uasset"), DiscoverReason::SymlinkedFile),
+            (at("b"), DiscoverReason::Unreadable),
+        ];
+        assert_eq!(notices, want);
+    }
+
+    /// Unix only: a dropped directory keeps the notices for subdirectories
+    /// it left out whole, by name or as a link, since the walk queued
+    /// neither and nothing else says their subtrees are missing; the
+    /// notice for a file link in it goes with its files. A directory
+    /// read whole before it keeps its own such notice.
+    #[cfg(unix)]
+    #[test]
+    fn a_dropped_directory_keeps_its_left_out_subtrees_notices() {
+        let root = tree(&["a/bad\\name/", "b/two.uasset", "b/bad\\name/", "other/"]);
+        let at = |name: &str| root.path().join(name);
+        std::os::unix::fs::symlink(at("other"), at("b/dir_link")).unwrap();
+        std::os::unix::fs::symlink(at("b/two.uasset"), at("b/file_link.uasset")).unwrap();
+        let mut walk = loose_walk(root.path());
+        Loose::read_dir(&mut walk, &at("a"), fs::read_dir(at("a")).unwrap(), 1).unwrap();
+        let denied = [Err(io::Error::from(io::ErrorKind::PermissionDenied))];
+        let b = fs::read_dir(at("b")).unwrap().chain(denied);
+        Loose::read_dir(&mut walk, &at("b"), b, 1).unwrap();
+        let (_, skipped) = walk.into_parts();
+        let notices: Vec<_> = skipped
+            .iter()
+            .map(|n| (n.path().to_path_buf(), n.reason()))
+            .collect();
+        let want = [
+            (at("a/bad\\name"), DiscoverReason::UnportableName),
+            (at("b"), DiscoverReason::Unreadable),
+            (at("b/bad\\name"), DiscoverReason::UnportableName),
+            (at("b/dir_link"), DiscoverReason::SymlinkedDirectory),
+        ];
+        assert_eq!(notices, want);
+    }
+
+    /// `dir`'s entries sorted by name, so a test reads them in a known
+    /// order.
+    #[cfg(unix)]
+    fn sorted_entries(dir: &Path) -> Vec<io::Result<fs::DirEntry>> {
+        let mut entries: Vec<_> = fs::read_dir(dir).unwrap().map(Result::unwrap).collect();
+        entries.sort_by_key(fs::DirEntry::file_name);
+        entries.into_iter().map(Ok).collect()
+    }
+
+    /// Unix only: a dropped directory whose subtree notices sit between
+    /// notices for links to files keeps the notices before it, then its
+    /// subtree notices in the order read, then its own `Unreadable` one.
+    #[cfg(unix)]
+    #[test]
+    fn a_dropped_directory_keeps_its_subtree_notices_in_order() {
+        let root = tree(&[
+            "a/one.uasset",
+            "b/p_two.uasset",
+            "b/b_bad\\name/",
+            "b/e_bad\\dir/",
+            "other/",
+        ]);
+        let at = |name: &str| root.path().join(name);
+        let link = |target: &str, name: &str| {
+            std::os::unix::fs::symlink(at(target), at(name)).unwrap();
+        };
+        link("a/one.uasset", "a/l1.uasset");
+        link("a/one.uasset", "a/l2.uasset");
+        link("b/p_two.uasset", "b/a_link.uasset");
+        link("other", "b/c_dir_link");
+        link("b/p_two.uasset", "b/d_link.uasset");
+        let mut walk = loose_walk(root.path());
+        Loose::read_dir(&mut walk, &at("a"), sorted_entries(&at("a")), 1).unwrap();
+        let mut b = sorted_entries(&at("b"));
+        b.push(Err(io::Error::from(io::ErrorKind::PermissionDenied)));
+        Loose::read_dir(&mut walk, &at("b"), b, 1).unwrap();
+        let notices: Vec<_> = walk
+            .skipped
+            .iter()
+            .map(|n| (n.path().to_path_buf(), n.reason()))
+            .collect();
+        let want = [
+            (at("a/l1.uasset"), DiscoverReason::SymlinkedFile),
+            (at("a/l2.uasset"), DiscoverReason::SymlinkedFile),
+            (at("b/b_bad\\name"), DiscoverReason::UnportableName),
+            (at("b/c_dir_link"), DiscoverReason::SymlinkedDirectory),
+            (at("b/e_bad\\dir"), DiscoverReason::UnportableName),
+            (at("b"), DiscoverReason::Unreadable),
+        ];
+        assert_eq!(notices, want);
+    }
+
+    /// A directory listed whole keeps its files and gets no notice.
+    #[test]
+    fn a_directory_listed_whole_keeps_its_files() {
+        let root = tree(&["a/one.uasset", "a/two.uasset"]);
+        let a = root.path().join("a");
+        let mut walk = loose_walk(root.path());
+        Loose::read_dir(&mut walk, &a, fs::read_dir(&a).unwrap(), 1).unwrap();
+        assert_eq!(loose_paths(&walk), ["a/one.uasset", "a/two.uasset"]);
+        assert!(walk.into_parts().1.is_empty());
+    }
+
+    /// An entry whose type can't be read marks its directory for dropping
+    /// when the error describes it, and ends the listing otherwise.
+    #[test]
+    fn an_untyped_loose_entry_marks_its_directory() {
+        let mut walk = loose_walk(Path::new("Mods"));
+        let denied = io::Error::from(io::ErrorKind::PermissionDenied);
+        Loose::unreadable_entry(&mut walk, "Mods/a".into(), denied).unwrap();
+        let kind = walk.rules.failed.as_ref().map(|(_, e)| e.kind());
+        assert_eq!(kind, Some(io::ErrorKind::PermissionDenied));
+        assert!(walk.skipped.is_empty());
+
+        let mut walk = loose_walk(Path::new("Mods"));
+        let error = io::Error::from(io::ErrorKind::OutOfMemory);
+        let err = Loose::unreadable_entry(&mut walk, "Mods/a".into(), error).unwrap_err();
+        assert!(matches!(
+            listing_fault(err),
+            DiscoveryFault::Unreadable { .. }
+        ));
+        assert!(walk.rules.failed.is_none());
+    }
+
+    /// An entry under the root that fails ends the listing with an error
+    /// naming the entry, not just the root.
+    #[test]
+    fn a_failed_root_entry_is_named_in_the_error() {
+        let root = tree(&[]);
+        let mut walk = loose_walk(root.path());
+        let gone = io::Error::from(io::ErrorKind::NotFound);
+        Loose::unreadable_entry(&mut walk, root.path().join("a.uasset"), gone).unwrap();
+        let err = Loose::read_dir(&mut walk, root.path(), [], 0).unwrap_err();
+        let DiscoveryFault::Unreadable { source } = listing_fault(err) else {
+            panic!("not unreadable");
+        };
+        assert_eq!(source.kind(), io::ErrorKind::NotFound);
+        assert!(source.to_string().contains("a.uasset"), "{source}");
+    }
+
+    /// Discovery leaves out an entry whose type can't be read on its own.
+    #[test]
+    fn an_untyped_entry_is_left_out_by_discovery() {
+        let mut walk = walk(Path::new("Paks"));
+        let denied = io::Error::from(io::ErrorKind::PermissionDenied);
+        Discover::unreadable_entry(&mut walk, "Paks/a".into(), denied).unwrap();
+        let [notice]: [DiscoverNotice; 1] = walk.finish().skipped.try_into().unwrap();
+        assert_eq!(notice.path(), Path::new("Paks/a"));
+        assert_eq!(notice.reason(), DiscoverReason::Unreadable);
     }
 }
