@@ -38,8 +38,8 @@ use crate::error::{BoundsUnit, IndexParseFault, OverflowSite, PaksmithError, Wir
 ///
 /// Marked `#[non_exhaustive]` for forward-compat — the Phase 8 IoStore
 /// implementation will turn `IoStore` from a name-only variant into a
-/// fully-supported reader, and future container kinds (e.g. raw uasset
-/// directories) can be added without breaking external `match` arms.
+/// fully-supported reader, and future container kinds can be added
+/// without breaking external `match` arms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[non_exhaustive]
 pub enum ContainerFormat {
@@ -47,6 +47,8 @@ pub enum ContainerFormat {
     Pak,
     /// Unreal Engine I/O Store (`.utoc`/`.ucas`).
     IoStore,
+    /// A directory of loose cooked files, each file an entry.
+    Loose,
 }
 
 /// Boolean flags for an [`EntryMetadata`]. Grouped into a struct so
@@ -1112,6 +1114,17 @@ fn check_applied(requested: &OpenOptions, applied: &OpenOptions) -> crate::Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn container_formats_serialize_by_name() {
+        let names = [
+            ContainerFormat::Pak,
+            ContainerFormat::IoStore,
+            ContainerFormat::Loose,
+        ]
+        .map(|format| serde_json::to_string(&format).unwrap());
+        assert_eq!(names, ["\"Pak\"", "\"IoStore\"", "\"Loose\""]);
+    }
 
     /// A reader that overrides none of the trait's defaulted methods.
     struct NoOverride;
