@@ -636,13 +636,11 @@ impl Rules for Loose {
             return Ok(());
         };
         walk.rules.files.truncate(kept);
-        let mut subtrees = walk.rules.subtrees.iter().copied().peekable();
-        let mut at = 0;
-        walk.skipped.retain(|_| {
-            let here = at;
-            at += 1;
-            here < noticed || subtrees.next_if_eq(&here).is_some()
-        });
+        let subtrees = &walk.rules.subtrees;
+        for (w, &r) in subtrees.iter().enumerate() {
+            walk.skipped.swap(noticed + w, r);
+        }
+        walk.skipped.truncate(noticed + subtrees.len());
         if depth == 0 {
             return Err(walk.unreadable(&path, &error));
         }
@@ -1924,8 +1922,8 @@ mod tests {
     }
 
     /// Unix only: a directory dropped for a failed entry keeps none of
-    /// the notices read from it either, only its one `Unreadable`
-    /// notice; an earlier directory's notices stay.
+    /// its file, file-link or special-file notices either, only its one
+    /// `Unreadable` notice; an earlier directory's notices stay.
     #[cfg(unix)]
     #[test]
     fn a_dropped_directory_leaves_one_notice() {
@@ -1977,6 +1975,58 @@ mod tests {
             (at("b"), DiscoverReason::Unreadable),
             (at("b/bad\\name"), DiscoverReason::UnportableName),
             (at("b/dir_link"), DiscoverReason::SymlinkedDirectory),
+        ];
+        assert_eq!(notices, want);
+    }
+
+    /// `dir`'s entries sorted by name, so a test reads them in a known
+    /// order.
+    #[cfg(unix)]
+    fn sorted_entries(dir: &Path) -> Vec<io::Result<fs::DirEntry>> {
+        let mut entries: Vec<_> = fs::read_dir(dir).unwrap().map(Result::unwrap).collect();
+        entries.sort_by_key(fs::DirEntry::file_name);
+        entries.into_iter().map(Ok).collect()
+    }
+
+    /// Unix only: a dropped directory whose subtree notices sit between
+    /// notices for links to files keeps the notices before it, then its
+    /// subtree notices in the order read, then its own `Unreadable` one.
+    #[cfg(unix)]
+    #[test]
+    fn a_dropped_directory_keeps_its_subtree_notices_in_order() {
+        let root = tree(&[
+            "a/one.uasset",
+            "b/p_two.uasset",
+            "b/b_bad\\name/",
+            "b/e_bad\\dir/",
+            "other/",
+        ]);
+        let at = |name: &str| root.path().join(name);
+        let link = |target: &str, name: &str| {
+            std::os::unix::fs::symlink(at(target), at(name)).unwrap();
+        };
+        link("a/one.uasset", "a/l1.uasset");
+        link("a/one.uasset", "a/l2.uasset");
+        link("b/p_two.uasset", "b/a_link.uasset");
+        link("other", "b/c_dir_link");
+        link("b/p_two.uasset", "b/d_link.uasset");
+        let mut walk = loose_walk(root.path());
+        Loose::read_dir(&mut walk, &at("a"), sorted_entries(&at("a")), 1).unwrap();
+        let mut b = sorted_entries(&at("b"));
+        b.push(Err(io::Error::from(io::ErrorKind::PermissionDenied)));
+        Loose::read_dir(&mut walk, &at("b"), b, 1).unwrap();
+        let notices: Vec<_> = walk
+            .skipped
+            .iter()
+            .map(|n| (n.path().to_path_buf(), n.reason()))
+            .collect();
+        let want = [
+            (at("a/l1.uasset"), DiscoverReason::SymlinkedFile),
+            (at("a/l2.uasset"), DiscoverReason::SymlinkedFile),
+            (at("b/b_bad\\name"), DiscoverReason::UnportableName),
+            (at("b/c_dir_link"), DiscoverReason::SymlinkedDirectory),
+            (at("b/e_bad\\dir"), DiscoverReason::UnportableName),
+            (at("b"), DiscoverReason::Unreadable),
         ];
         assert_eq!(notices, want);
     }
