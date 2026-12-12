@@ -157,8 +157,11 @@ pub enum DiscoverReason {
     /// directory, which a walk doesn't descend.
     SymlinkedDirectory,
     /// The entry is neither a regular file nor a directory (a FIFO,
-    /// socket or device), or a link to one. [`discover_archives`] gives
-    /// it only for an entry named like an archive.
+    /// socket or device), or a link to one. A loose-file listing also
+    /// gives it for an entry listed as a regular file that is no longer
+    /// one when it is stat'd, such as a directory or link swapped in.
+    /// [`discover_archives`] gives it only for an entry named like an
+    /// archive.
     NotARegularFile,
     /// The entry is a symbolic link to a file, which a loose-file
     /// listing doesn't follow. [`discover_archives`] never gives this.
@@ -485,6 +488,30 @@ fn relative_path(root: &Path, path: &Path) -> Result<String, DiscoverReason> {
 struct LooseFile {
     /// The file's path below the root, its segments joined with `/`.
     path: String,
+    /// The file's size when it was listed.
+    size: u64,
+    /// The file's device and inode when it was listed, on unix.
+    identity: Option<(u64, u64)>,
+}
+
+/// The device and inode `metadata` names on unix, which tell one file
+/// from another of the same name; `None` elsewhere.
+#[cfg_attr(
+    unix,
+    expect(clippy::unnecessary_wraps, reason = "it is None off unix")
+)]
+fn identity(metadata: &fs::Metadata) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+
+        Some((metadata.dev(), metadata.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        None
+    }
 }
 
 /// What a loose listing found under a directory.
@@ -544,11 +571,20 @@ impl Rules for Loose {
             Ok(relative) => relative,
             Err(reason) => return walk.skip(path, reason, None),
         };
+        let (size, identity) = match fs::symlink_metadata(&path) {
+            Ok(found) if found.is_file() => (found.len(), identity(&found)),
+            Ok(_) => return walk.skip(path, DiscoverReason::NotARegularFile, None),
+            Err(error) => return Self::unreadable_entry(walk, path, error),
+        };
         walk.charge_bytes(relative.len())?;
         let files = &mut walk.rules.files;
         let (context, seam) = (AllocationContext::LooseIndex, PakSeam::LooseIndex);
         check_index_reserve(files.try_reserve(1), 1, context, seam)?;
-        files.push(LooseFile { path: relative });
+        files.push(LooseFile {
+            path: relative,
+            size,
+            identity,
+        });
         Ok(())
     }
 
@@ -2095,6 +2131,8 @@ mod tests {
     fn loose_files(paths: &[&str]) -> Vec<LooseFile> {
         let file = |path: &&str| LooseFile {
             path: (*path).to_owned(),
+            size: 0,
+            identity: None,
         };
         paths.iter().map(file).collect()
     }
@@ -2139,5 +2177,116 @@ mod tests {
         };
         let fault = Some((AllocationContext::LooseIndex, 1));
         assert_eq!([0, 1, 2].map(armed), [fault, fault, None]);
+    }
+
+    /// `dir`'s entries, read before `change` alters the tree, so a walk
+    /// over them sees each entry's type from the listing and its stat
+    /// from after the change.
+    fn entries_then(dir: &Path, change: impl FnOnce()) -> Vec<io::Result<fs::DirEntry>> {
+        let entries = fs::read_dir(dir).unwrap().collect();
+        change();
+        entries
+    }
+
+    /// The single notice `walk` gave, by path, reason and error kind.
+    fn only_notice(walk: Walk<'_, Loose>) -> (PathBuf, DiscoverReason, Option<io::ErrorKind>) {
+        let (_, skipped) = walk.into_parts();
+        let [notice]: [DiscoverNotice; 1] = skipped.try_into().unwrap();
+        let kind = notice.error().map(io::Error::kind);
+        (notice.path().to_path_buf(), notice.reason(), kind)
+    }
+
+    #[test]
+    fn a_loose_file_is_listed_with_its_size() {
+        let root = tree(&["a.uasset"]);
+        fs::write(root.path().join("b.uasset"), b"12345").unwrap();
+        let tree = list_loose(root.path()).unwrap();
+        let sizes: Vec<(&str, u64)> = tree.files.iter().map(|f| (&*f.path, f.size)).collect();
+        assert_eq!(sizes, [("a.uasset", 0), ("b.uasset", 5)]);
+    }
+
+    /// A file gone between its directory's listing and its stat leaves
+    /// that directory out; at the root it ends the listing.
+    #[test]
+    fn a_file_gone_before_its_stat_fails_its_directory() {
+        let root = tree(&["top.uasset", "d/a.uasset", "d/gone.uasset"]);
+        let at = |name: &str| root.path().join(name);
+        let gone = |name: &str| {
+            let file = at(name);
+            move || fs::remove_file(file).unwrap()
+        };
+
+        let mut walk = loose_walk(root.path());
+        let entries = entries_then(&at("d"), gone("d/gone.uasset"));
+        Loose::read_dir(&mut walk, &at("d"), entries, 1).unwrap();
+        assert!(walk.rules.files.is_empty());
+        let want = (
+            at("d"),
+            DiscoverReason::Unreadable,
+            Some(io::ErrorKind::NotFound),
+        );
+        assert_eq!(only_notice(walk), want);
+
+        let mut walk = loose_walk(root.path());
+        let entries = entries_then(root.path(), gone("top.uasset"));
+        let err = Loose::read_dir(&mut walk, root.path(), entries, 0).unwrap_err();
+        let DiscoveryFault::Unreadable { source } = listing_fault(err) else {
+            panic!("not unreadable");
+        };
+        assert_eq!(source.kind(), io::ErrorKind::NotFound);
+    }
+
+    /// A file that stopped being a regular file after its entry was typed
+    /// is left out, not indexed with the new entry's size. The entry is
+    /// handed to the rules as a file directly, as the walk does once it
+    /// has typed one, so no filesystem's cached entry type is relied on.
+    #[test]
+    fn a_file_turned_directory_since_listing_is_left_out() {
+        let root = tree(&["b.uasset/"]);
+        let b = root.path().join("b.uasset");
+        let mut walk = loose_walk(root.path());
+        Loose::file(&mut walk, b.clone()).unwrap();
+        assert!(walk.rules.files.is_empty());
+        assert_eq!(
+            only_notice(walk),
+            (b, DiscoverReason::NotARegularFile, None)
+        );
+    }
+
+    /// A file swapped for a link to a file after its entry was typed is
+    /// left out, its stat taken without following the link.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_turned_link_since_listing_is_left_out() {
+        let root = tree(&["a.uasset"]);
+        let (a, b) = (root.path().join("a.uasset"), root.path().join("b.uasset"));
+        link(&a, &b);
+        let mut walk = loose_walk(root.path());
+        Loose::file(&mut walk, b.clone()).unwrap();
+        assert!(walk.rules.files.is_empty());
+        assert_eq!(
+            only_notice(walk),
+            (b, DiscoverReason::NotARegularFile, None)
+        );
+    }
+
+    /// Unix only: each kept file carries its device and inode.
+    #[cfg(unix)]
+    #[test]
+    fn a_loose_file_is_listed_with_its_identity() {
+        use std::os::unix::fs::MetadataExt;
+
+        let root = tree(&["a.uasset"]);
+        let found = fs::metadata(root.path().join("a.uasset")).unwrap();
+        let tree = list_loose(root.path()).unwrap();
+        assert_eq!(tree.files[0].identity, Some((found.dev(), found.ino())));
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn a_loose_file_has_no_identity_off_unix() {
+        let root = tree(&["a.uasset"]);
+        let tree = list_loose(root.path()).unwrap();
+        assert_eq!(tree.files[0].identity, None);
     }
 }
