@@ -485,13 +485,13 @@ fn relative_path(root: &Path, path: &Path) -> Result<String, DiscoverReason> {
                   that leaves it dead"
     )
 )]
-struct LooseFile {
+pub(super) struct LooseFile {
     /// The file's path below the root, its segments joined with `/`.
-    path: String,
+    pub(super) path: String,
     /// The file's size when it was listed.
-    size: u64,
+    pub(super) size: u64,
     /// The file's device and inode when it was listed, on unix.
-    identity: Option<(u64, u64)>,
+    pub(super) identity: Option<(u64, u64)>,
 }
 
 /// The device and inode `metadata` names on unix, which tell one file
@@ -500,7 +500,7 @@ struct LooseFile {
     unix,
     expect(clippy::unnecessary_wraps, reason = "it is None off unix")
 )]
-fn identity(metadata: &fs::Metadata) -> Option<(u64, u64)> {
+pub(super) fn identity(metadata: &fs::Metadata) -> Option<(u64, u64)> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -520,11 +520,11 @@ fn identity(metadata: &fs::Metadata) -> Option<(u64, u64)> {
     not(test),
     expect(dead_code, reason = "a loose container opens it in a later change")
 )]
-struct LooseTree {
+pub(super) struct LooseTree {
     /// The files kept, sorted by path bytes, each path once.
-    files: Vec<LooseFile>,
+    pub(super) files: Vec<LooseFile>,
     /// A notice for each entry left out, sorted by path.
-    skipped: Vec<DiscoverNotice>,
+    pub(super) skipped: Vec<DiscoverNotice>,
 }
 
 /// A loose listing's rules, holding the files kept so far. Every regular
@@ -677,7 +677,7 @@ impl Loose {
     not(test),
     expect(dead_code, reason = "a loose container opens it in a later change")
 )]
-fn list_loose(root: &Path) -> crate::Result<LooseTree> {
+pub(super) fn list_loose(root: &Path) -> crate::Result<LooseTree> {
     let limits = Limits {
         entries: MAX_LOOSE_ENTRIES,
         depth: MAX_LOOSE_DEPTH,

@@ -10,6 +10,7 @@
 //! directory.
 
 mod discover;
+mod loose;
 mod mounted;
 mod open_set;
 pub mod pak;
@@ -21,6 +22,8 @@ pub use discover::{
     max_discovery_depth, max_discovery_entries, max_discovery_path_bytes, max_loose_depth,
     max_loose_entries, max_loose_path_bytes,
 };
+#[cfg(feature = "__test_utils")]
+pub use loose::max_loose_entry_bytes;
 #[cfg(feature = "__test_utils")]
 pub use mounted::max_mount_point_bytes;
 #[cfg(all(test, feature = "__test_utils"))]
