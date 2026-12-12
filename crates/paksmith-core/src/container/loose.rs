@@ -6,12 +6,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::discover::{LooseFile, identity, list_loose};
+use super::mounted::root_of;
 use super::{ContainerFormat, ContainerReader, DiscoverNotice, EntryFlags, EntryMetadata, Mount};
 use crate::PaksmithError;
 use crate::error::{AllocationContext, IndexParseFault, LooseEntryFault};
 
-/// The mount point every loose container has: its files sit at the
-/// virtual root.
+/// The mount point a loose container has unless its options name one:
+/// its files sit at the virtual root.
 const DEFAULT_MOUNT_POINT: &str = "../../../";
 
 /// Bytes offered to a loose file per read: std's `DEFAULT_BUF_SIZE`.
@@ -27,18 +28,28 @@ pub fn max_loose_entry_bytes() -> u64 {
     MAX_LOOSE_ENTRY_BYTES
 }
 
-/// How [`open_loose`] sets up the container it opens. There are no
-/// options yet: every loose container mounts at `../../../`.
+/// How [`open_loose`] sets up the container it opens.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct LooseOptions {}
+pub struct LooseOptions {
+    mount_point: Option<String>,
+}
 
 impl LooseOptions {
-    /// The default options, the only ones there are: mount point
-    /// `../../../`, so the files sit at the virtual root.
+    /// The default options: mount point `../../../`, so the files sit at
+    /// the virtual root.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Mount the files under `mount_point`, which names a virtual root
+    /// as a pak's does: under `../../../Game/`, the file at
+    /// `Content/A.uasset` below the root is `Game/Content/A.uasset`.
+    #[must_use]
+    pub fn with_mount_point(mut self, mount_point: impl Into<String>) -> Self {
+        self.mount_point = Some(mount_point.into());
+        self
     }
 }
 
@@ -46,7 +57,7 @@ impl LooseOptions {
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct OpenedLoose {
-    /// The container, its files at the virtual root.
+    /// The container, at the virtual root its mount point names.
     pub mount: Mount,
     /// A notice for each entry left out of the listing, sorted by path.
     pub skipped: Vec<DiscoverNotice>,
@@ -80,22 +91,28 @@ pub struct OpenedLoose {
 ///
 /// # Errors
 ///
-/// [`PaksmithError::LooseListing`] when `root` isn't a readable
+/// [`PaksmithError::MountPoint`] when the options' mount point names no
+/// virtual root, as [`Mount::at_mount_point`] decides, checked before the
+/// listing; [`PaksmithError::LooseListing`] when `root` isn't a readable
 /// directory, an entry of `root` itself can't be typed or stat'd or its
 /// listing fails partway, a read below it fails in a way that says
 /// nothing about the entry, or the tree passes 1,048,576 directory
 /// entries, 32 levels or 256 MiB of paths; [`PaksmithError::InvalidIndex`]
 /// when the index can't be reserved.
 pub fn open_loose(root: &Path, options: &LooseOptions) -> crate::Result<OpenedLoose> {
-    let LooseOptions {} = options;
+    let mount_point = options
+        .mount_point
+        .as_deref()
+        .unwrap_or(DEFAULT_MOUNT_POINT);
+    let virtual_root = root_of(root, mount_point)?;
     let tree = list_loose(root)?;
     let reader = LooseReader {
         root: root.to_path_buf(),
-        mount_point: DEFAULT_MOUNT_POINT.to_owned(),
+        mount_point: mount_point.to_owned(),
         files: tree.files,
     };
     Ok(OpenedLoose {
-        mount: Mount::at_mount_point(root, Arc::new(reader))?,
+        mount: Mount::under(root, Arc::new(reader), virtual_root),
         skipped: tree.skipped,
     })
 }
@@ -409,6 +426,33 @@ mod tests {
             assert!(matches!(err, PaksmithError::EntryNotFound { .. }), "{err}");
             assert!(reader.entry_metadata(path).unwrap().is_none());
         }
+    }
+
+    #[test]
+    fn a_mount_point_option_names_the_virtual_root() {
+        let root = tree(&[("a.uasset", b"")]);
+        let options = LooseOptions::new().with_mount_point("../../../Game/");
+        let opened = open_loose(root.path(), &options).unwrap();
+        assert_eq!(opened.mount.virtual_root(), "Game/");
+        assert_eq!(opened.mount.reader().mount_point(), "../../../Game/");
+    }
+
+    /// A bad mount point is refused before the directory is listed, so a
+    /// missing root reports the mount point.
+    #[test]
+    fn a_bad_mount_point_is_refused_before_listing() {
+        let missing = tree(&[]).path().join("missing");
+        let options = LooseOptions::new().with_mount_point("Game/");
+        let err = open_loose(&missing, &options).unwrap_err();
+        let PaksmithError::MountPoint {
+            archive,
+            mount_point,
+            ..
+        } = err
+        else {
+            panic!("{err}");
+        };
+        assert_eq!((archive, mount_point.as_str()), (missing, "Game/"));
     }
 
     #[test]

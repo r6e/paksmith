@@ -81,10 +81,10 @@ The load-bearing library. All format knowledge, parsing logic, and data models l
     files come out sorted by path bytes.
   - `container/loose.rs` — `open_loose`, `LooseOptions` and
     `OpenedLoose`: a directory of loose cooked files as a container,
-    listed once and eagerly. A read refuses, as `LooseEntry`, a file
-    gone, replaced or resized since the listing, past the 8 GiB cap or,
-    read whole off 64-bit, past `usize`, and reads no further than the
-    listed size.
+    listed once and eagerly, at an optional mount point. A read
+    refuses, as `LooseEntry`, a file gone, replaced or resized since
+    the listing, past the 8 GiB cap or, read whole off 64-bit, past
+    `usize`, and reads no further than the listed size.
 - `asset/` — UAsset deserialization. The structural header parser
   (`PackageSummary`, `NameTable` with dual CityHash16 trailer,
   `ImportTable`, `ExportTable`, and the `AssetContext` bundle threaded
