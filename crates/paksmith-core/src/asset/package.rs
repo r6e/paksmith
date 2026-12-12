@@ -1800,6 +1800,7 @@ mod tests {
         write_object_end, write_suffixed_int_property,
     };
     use crate::container::ContainerReader as _;
+    use crate::container::loose_test_support::game_loose_tree;
     use crate::container::test_support::{BytesReader, files, game_mount};
     use crate::error::{AssetAllocationContext, CompanionFileKind};
     use crate::testing::uasset::{
@@ -2640,6 +2641,37 @@ mod tests {
         let (top, top_reader) = game_mount("top.pak", files(&[("m.uexp", &uexp[..4])]));
         assert!(read_mounted(vec![base, top], 0).is_ok());
         top_reader.assert_untouched();
+    }
+
+    /// A loose package reads its own `.uexp`, not a pak's mounted above.
+    #[test]
+    fn a_loose_owner_reads_its_own_uexp() {
+        let (uasset, uexp) = build_minimal_ue4_27_split();
+        let (_dir, loose) = game_loose_tree(&[("m.uasset", &uasset), ("m.uexp", &uexp)]);
+        let (top, top_reader) = game_mount("top.pak", files(&[("m.uexp", &uexp[..4])]));
+        assert!(read_mounted(vec![loose, top], 0).is_ok());
+        top_reader.assert_untouched();
+    }
+
+    /// A loose `.uexp` gone since the listing fails the read rather than
+    /// falling through to another mount's copy.
+    #[test]
+    fn a_loose_uexp_gone_fails_rather_than_falling_through() {
+        let (uasset, uexp) = build_minimal_ue4_27_split();
+        let (dir, loose) = game_loose_tree(&[("m.uasset", &uasset), ("m.uexp", &uexp)]);
+        let (base, base_reader) = game_mount("base.pak", files(&[("m.uexp", &uexp[..])]));
+        std::fs::remove_file(dir.path().join("m.uexp")).unwrap();
+        match read_mounted(vec![base, loose], 1) {
+            Err(PaksmithError::LooseEntry { path, fault, .. }) => {
+                assert_eq!(path, "m.uexp");
+                assert!(matches!(
+                    fault,
+                    crate::error::LooseEntryFault::Vanished { .. }
+                ));
+            }
+            other => panic!("{other:?}"),
+        }
+        base_reader.assert_untouched();
     }
 
     /// A mount listing the package and every companion.
