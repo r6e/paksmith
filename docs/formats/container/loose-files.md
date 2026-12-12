@@ -64,7 +64,7 @@ ranks below every archive, base or patch.
 | Directory entries listed, directories included | 1,048,576 | `LooseListing` with `TooManyEntries` |
 | Levels below the root | 32 | `LooseListing` with `TooDeep` |
 | Path bytes charged: each kept file's path below the root, each queued directory's and notice's full path | 256 MiB | `LooseListing` with `TooManyPathBytes` |
-| Bytes a file may hold for a read to take it | 8 GiB, as a pak entry; read whole off 64-bit, also `usize::MAX` | `LooseEntry` with `TooLarge` |
+| Bytes a file may hold for a read to take it | 8 GiB, as a pak entry | `LooseEntry` with `TooLarge`, as is a whole read past `usize::MAX` off 64-bit |
 
 Each is a constant with a `__test_utils` accessor.
 
@@ -107,9 +107,11 @@ container. Paths compare byte for byte, as in a `MountedSet`, so
   tree is the caller's own trust domain.
 - A directory is listed whole or not at all: one whose listing fails
   partway, or holds an entry that can't be typed or stat'd, keeps none
-  of its files and gets one `Unreadable` notice. At the root, that ends
-  the open. An error that says nothing about the entry itself ends the
-  open at any depth, as `LooseListing`.
+  of its files and gets one `Unreadable` notice. Its subdirectories
+  left out by name or as a link keep their notices; its other entries'
+  notices go with its files. At the root, that ends the open. An error
+  that says nothing about the entry itself ends the open at any depth,
+  as `LooseListing`.
 - A read fails closed on a file gone, replaced or resized since the
   listing, as `PaksmithError::LooseEntry`: `Vanished` when it is gone,
   `Replaced` when its path no longer names a regular file or, on Unix,
