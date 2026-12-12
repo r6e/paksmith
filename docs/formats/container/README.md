@@ -11,5 +11,8 @@ Two top-level formats are in scope:
   Paksmith's primary container today.
 - **IoStore** (`.utoc` + `.ucas`) — UE4.25+ replacement for `.pak`.
 
+A directory of loose cooked files can stand in for a container too:
+[`loose-files.md`](loose-files.md).
+
 Encryption, compression, and on-disk integrity are documented separately:
 see `../crypto/README.md` and `../compression/README.md`.
