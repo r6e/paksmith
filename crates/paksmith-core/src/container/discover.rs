@@ -1159,6 +1159,76 @@ mod tests {
         assert!(found.skipped.iter().all(|n| n.error().is_none()));
     }
 
+    /// A characterization of the whole walk on a tree holding every kind
+    /// of entry it treats differently: the lists and notices, exactly.
+    #[cfg(unix)]
+    #[test]
+    fn a_mixed_tree_is_found_and_left_out_exactly() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tree(&[
+            "a.pak",
+            "sub/B.PAK",
+            "sub/deep/c.pak",
+            "sub/y.o.utoc",
+            "x.utoc",
+            "x.ucas",
+            "readme.txt",
+            "empty/",
+            "locked/z.pak",
+        ]);
+        let at = |name: &str| root.path().join(name);
+        link("a.pak", &at("l.pak"));
+        link("x.utoc", &at("l.utoc"));
+        link("readme.txt", &at("l.txt"));
+        link("sub", &at("ldir"));
+        link("missing", &at("ghost.pak"));
+        link("missing", &at("ghost.txt"));
+        make_fifo(&at("pipe.pak"));
+        make_fifo(&at("pipe.utoc"));
+        link("pipe.pak", &at("to_pipe.pak"));
+        let locked = at("locked");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let _unlock = Unlock(locked.clone());
+        // Root reads through the permissions, so it finds z.pak instead.
+        let locked_bites = fs::read_dir(&locked).is_err();
+
+        let mut found = discover_archives(root.path()).unwrap();
+        found.archives.sort();
+        let mut archives = joined(
+            root.path(),
+            &["a.pak", "l.pak", "sub/B.PAK", "sub/deep/c.pak"],
+        );
+        if !locked_bites {
+            archives.push(at("locked/z.pak"));
+            archives.sort();
+        }
+        assert_eq!(found.archives, archives);
+        let unsupported = ["l.utoc", "sub/y.o.utoc", "x.utoc"];
+        assert_eq!(found.unsupported, joined(root.path(), &unsupported));
+        let shown: Vec<_> = found
+            .skipped
+            .iter()
+            .map(|n| (n.path(), n.reason(), n.error().map(io::Error::kind)))
+            .collect();
+        let mut want = vec![
+            (
+                at("ghost.pak"),
+                DiscoverReason::Unreadable,
+                Some(io::ErrorKind::NotFound),
+            ),
+            (at("ldir"), DiscoverReason::SymlinkedDirectory, None),
+            (at("pipe.pak"), DiscoverReason::NotARegularFile, None),
+            (at("to_pipe.pak"), DiscoverReason::NotARegularFile, None),
+        ];
+        if locked_bites {
+            let denied = Some(io::ErrorKind::PermissionDenied);
+            want.insert(2, (locked, DiscoverReason::Unreadable, denied));
+        }
+        let want: Vec<_> = want.iter().map(|(p, r, k)| (p.as_path(), *r, *k)).collect();
+        assert_eq!(shown, want);
+    }
+
     /// A junction needs no privilege to make, unlike a symbolic link.
     #[cfg(windows)]
     #[test]
