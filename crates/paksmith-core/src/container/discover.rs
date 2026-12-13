@@ -132,9 +132,10 @@ pub enum DiscoverReason {
     /// it, and on Windows classifies it without touching its target.
     /// [`discover_archives`] never gives this.
     SymlinkedFile,
-    /// The entry's name isn't valid UTF-8, or on unix holds a `\`, so it
-    /// can't name a loose-file entry the same way on every platform.
-    /// [`discover_archives`] never gives this.
+    /// The entry's name isn't valid UTF-8, holds a `\` (on unix) or ends
+    /// in `.` or a space, so it can't name a loose-file entry the same way
+    /// on every platform: Win32 drops a trailing `.` or space, so there
+    /// `d.` names `d`. [`discover_archives`] never gives this.
     UnportableName,
 }
 
@@ -394,8 +395,9 @@ fn is_container(path: &Path) -> bool {
 }
 
 /// `name` as a segment of a loose entry's path, or why it can't be one:
-/// it isn't UTF-8 or holds a `\`, so it wouldn't name the same entry on
-/// every platform.
+/// it isn't UTF-8, holds a `\` or ends in `.` or a space, so it wouldn't
+/// name the same entry on every platform. Win32 drops a trailing `.` or
+/// space, so on Windows `d.` would name a sibling `d`, perhaps a link.
 #[cfg_attr(
     not(test),
     allow(
@@ -406,7 +408,7 @@ fn is_container(path: &Path) -> bool {
 )]
 fn member_name(name: &OsStr) -> Result<&str, DiscoverReason> {
     name.to_str()
-        .filter(|name| !name.contains('\\'))
+        .filter(|name| !name.contains('\\') && !name.ends_with(['.', ' ']))
         .ok_or(DiscoverReason::UnportableName)
 }
 
@@ -1399,6 +1401,19 @@ mod tests {
         assert_eq!(member_name(".hidden".as_ref()), Ok(".hidden"));
         let refused = member_name(r"a\b".as_ref());
         assert_eq!(refused, Err(DiscoverReason::UnportableName));
+    }
+
+    /// Win32 drops a trailing `.` or space, so such a name is refused on
+    /// every platform; a `.` or space elsewhere in a name is kept.
+    #[test]
+    fn member_name_refuses_a_trailing_dot_or_space() {
+        for name in ["d.", "x ", "a.uasset.", "..."] {
+            let refused = member_name(name.as_ref());
+            assert_eq!(refused, Err(DiscoverReason::UnportableName), "{name:?}");
+        }
+        for name in ["a.b", "a b.uasset", ".hidden"] {
+            assert_eq!(member_name(name.as_ref()), Ok(name), "{name:?}");
+        }
     }
 
     #[test]
