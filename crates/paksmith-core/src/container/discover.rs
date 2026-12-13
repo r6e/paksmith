@@ -119,12 +119,12 @@ pub enum DiscoverReason {
     /// The entry is named like an archive but is neither a regular file
     /// nor a directory (a FIFO, socket or device), or a link to one.
     NotARegularFile,
-    /// The entry is a symbolic link to a file, which a loose-file
-    /// listing leaves out, never listing or reading through it. Off
-    /// Windows the listing stats the link's target to tell. On Windows
-    /// it is a file symbolic link by the link's own type, whatever its
-    /// target is, a file, a directory or nothing, and the target is
-    /// never touched. [`discover_archives`] never gives this.
+    /// The entry is a symbolic link that names a file: by its target off
+    /// Windows, and on Windows by the link's own type, a file symbolic
+    /// link whatever its target is, a file, a directory or nothing. A
+    /// loose-file listing leaves it out, never listing or reading through
+    /// it, and on Windows classifies it without touching its target.
+    /// [`discover_archives`] never gives this.
     SymlinkedFile,
     /// The entry's name isn't valid UTF-8, or on unix holds a `\`, so it
     /// can't name a loose-file entry the same way on every platform.
