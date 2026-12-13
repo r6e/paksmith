@@ -27,7 +27,8 @@ const ARCHIVE_EXTENSION: &[u8] = b"pak";
 const IOSTORE_TOC_EXTENSION: &[u8] = b"utoc";
 
 /// The last extensions of the containers a loose listing passes over,
-/// ASCII case ignored: a set mounts them itself.
+/// ASCII case ignored: the engine mounts a `.pak`, or a `.utoc` with its
+/// `.ucas` partitions, as a container in its own right.
 const CONTAINER_EXTENSIONS: [&[u8]; 3] = [ARCHIVE_EXTENSION, IOSTORE_TOC_EXTENSION, b"ucas"];
 
 /// The OS error code for a symbolic-link loop, which `std` reports as
@@ -377,7 +378,8 @@ impl Rules for Discover {
 }
 
 /// Whether `path`'s last extension, ASCII case ignored, names a
-/// container a set mounts itself.
+/// container file: the engine mounts a `.pak`, or a `.utoc` with its
+/// `.ucas` partitions, as a container in its own right.
 #[cfg_attr(
     not(test),
     expect(dead_code, reason = "a loose listing uses it in a later change")
