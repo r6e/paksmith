@@ -120,7 +120,11 @@ pub enum DiscoverReason {
     /// nor a directory (a FIFO, socket or device), or a link to one.
     NotARegularFile,
     /// The entry is a symbolic link to a file, which a loose-file
-    /// listing doesn't follow. [`discover_archives`] never gives this.
+    /// listing leaves out, never listing or reading through it. On unix
+    /// the listing stats the link's target to tell; on Windows the
+    /// link's own type tells, so a dangling file link is one too, and
+    /// its target is never touched. [`discover_archives`] never gives
+    /// this.
     SymlinkedFile,
     /// The entry's name isn't valid UTF-8, or on unix holds a `\`, so it
     /// can't name a loose-file entry the same way on every platform.
