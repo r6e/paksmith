@@ -18,7 +18,7 @@ publish = false
 # paksmith-doc-lint -- <subcommand> <path>`.
 
 [dependencies]
-walkdir = "2"
+walkdir = "3"
 # Floor at 1.0.4 — earliest version where `anyhow::bail!` is reachable.
 # 1.0.0 lacks the macro entirely; CI's `Minimal versions` job picks the
 # lowest compatible version and fails on it. Mirrors paksmith-fixture-gen.
