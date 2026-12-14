@@ -138,8 +138,8 @@ pub enum DiscoverReason {
     /// name a loose-file entry the same way on every platform. On Windows
     /// a trailing `.` or space is dropped, so `d.` names `d`; a `:` makes
     /// `C:a` drive-relative and `a:b` an alternate data stream; and `NUL`
-    /// or `con.uasset` opens a device. [`discover_archives`] never gives
-    /// this.
+    /// or `con.uasset` can open a device. [`discover_archives`] never
+    /// gives this.
     UnportableName,
 }
 
@@ -403,7 +403,7 @@ fn is_container(path: &Path) -> bool {
 /// Win32 device name, so it wouldn't name the same entry on every
 /// platform. On Windows `d.` would name a sibling `d`, perhaps a link,
 /// `C:a` a path relative to drive `C`, `a:b` a stream of `a`, and `NUL`
-/// a device.
+/// perhaps a device.
 #[cfg_attr(
     not(test),
     allow(
