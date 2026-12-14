@@ -15,7 +15,9 @@ mod open_set;
 pub mod pak;
 mod read_order;
 
-pub use discover::{DiscoverNotice, DiscoverReason, DiscoveredArchives, discover_archives};
+pub use discover::{
+    DiscoverNotice, DiscoverReason, DiscoveredArchives, discover_archives, is_dos_device_name,
+};
 #[cfg(feature = "__test_utils")]
 pub use discover::{max_discovery_depth, max_discovery_entries, max_discovery_path_bytes};
 #[cfg(feature = "__test_utils")]
