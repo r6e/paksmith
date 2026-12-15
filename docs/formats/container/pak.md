@@ -911,9 +911,10 @@ such as `.pak`, has no extension to paksmith, though CUE4Parse registers
 it[^20]. It prunes no directory, so it is best pointed at the game's
 `Content/Paks` rather than its install root. Below the root, off
 Windows, it follows a link to a regular file, listed at the link's path;
-on Windows it follows no link, classifying each by its own type without
-touching its target, so a link to a share is never opened, and leaves a
-file link named like an archive out with a notice. On Windows it also
+on Windows it follows and keeps no link it lists, classifying each by
+its own type without touching its target, and leaves a file link named
+like an archive out with a notice. A file swapped for a link after it
+is listed is still opened through the link. On Windows it also
 leaves out, with a notice and before reading its type, an entry whose
 name Win32 would read as another file or a device: one with a `:`,
 ending in `.` or a space, or a device name such as `con.pak`, since

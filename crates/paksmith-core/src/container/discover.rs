@@ -166,8 +166,9 @@ pub enum DiscoverReason {
     /// one, and a loose-file listing for an entry listed as a regular
     /// file that is no longer one when it is stat'd, such as a directory
     /// or link swapped in.
-    /// [`discover_archives`] gives it only for an entry named like an
-    /// archive.
+    /// [`discover_archives`] gives it for an entry named like an archive
+    /// and, on Windows, for one listed as a link that is now a directory,
+    /// whatever its name.
     NotARegularFile,
     /// The entry is a symbolic link that names a file: by its target off
     /// Windows, and on Windows by the link's own type, a file symbolic
@@ -185,7 +186,7 @@ pub enum DiscoverReason {
     /// `C:a` drive-relative and `a:b` an alternate data stream; and `NUL`
     /// or `con.uasset` can open a device. [`discover_archives`] gives it
     /// only on Windows, for any entry whose name has a `:`, ends in `.`
-    /// or a space, or is a device name, as Win32 would read it otherwise.
+    /// or a space, or is a device name.
     UnportableName,
 }
 
@@ -241,25 +242,25 @@ impl DiscoverNotice {
 /// Below the root, off Windows, a symbolic link to a regular file is
 /// listed at the link's path, its target stat'd to learn what it names;
 /// that stat can reach outside the root, a network mount included. On
-/// Windows no link is followed: each is classified by its own type
-/// without its target being touched, so nothing found is opened through
-/// a link to a share, and a file symbolic link named like an archive is
-/// left out with a [`DiscoverReason::SymlinkedFile`] notice. A link to a
-/// directory, or a junction, found while listing is not descended but
-/// left out with a [`DiscoverReason::SymlinkedDirectory`] notice. An
-/// entry named like an archive that is neither a regular file nor a
-/// directory (a FIFO, socket or device), or off Windows a link to one, is
-/// left out with a [`DiscoverReason::NotARegularFile`] notice, and a link
-/// named like one that can't be followed (dangling, or a loop) or, on
-/// Windows, typed with a [`DiscoverReason::Unreadable`] notice; one with
-/// any other name, a `.utoc` one included, is passed over without a
-/// notice. On Windows an entry whose name Win32 would read as another
-/// file or a device, one with a `:`, ending in `.` or a space, or a
-/// device name such as `con.pak`, is left out with a
-/// [`DiscoverReason::UnportableName`] notice before its type is read:
-/// `d.` would list a sibling `d`. `root` itself is the caller's: its name
+/// Windows no link found while listing is followed or kept: each is
+/// classified by its own type without its target being touched, and a
+/// file symbolic link named like an archive is left out with a
+/// [`DiscoverReason::SymlinkedFile`] notice. A link to a directory, or a
+/// junction, found while listing is not descended but left out with a
+/// [`DiscoverReason::SymlinkedDirectory`] notice. An entry named like an
+/// archive that is neither a regular file nor a directory (a FIFO,
+/// socket or device), or off Windows a link to one, is left out with a
+/// [`DiscoverReason::NotARegularFile`] notice. A link named like an
+/// archive that can't be followed off Windows (dangling, or a loop), or
+/// whose own type can't be read on Windows, is left out with a
+/// [`DiscoverReason::Unreadable`] notice; one with any other name, a
+/// `.utoc` one included, is passed over without a notice. On Windows an
+/// entry whose name Win32 would read as another file or a device (see
+/// [`DiscoverReason::UnportableName`]) is left out with that notice
+/// before its type is read. `root` itself is the caller's: its name
 /// isn't checked and a link there is followed. Nothing found is opened
-/// for reading.
+/// for reading, and a file swapped for a link after it is listed is
+/// opened through the link by whatever opens it.
 ///
 /// These checks are made when an entry is listed. A subdirectory swapped
 /// for a link to a directory after that is still read through the link,
@@ -403,11 +404,10 @@ trait Rules: Sized {
     /// Take `path`, a FIFO, socket or device.
     fn special(walk: &mut Walk<'_, Self>, path: PathBuf) -> crate::Result<()>;
 
-    /// Why `path` is left out by its name alone, before its type is read,
-    /// if it is.
-    fn screened(_path: &Path) -> Option<DiscoverReason> {
-        None
-    }
+    /// Whether an entry whose name Win32 reads otherwise is left out by
+    /// its name alone, before its type is read. A constant, not a
+    /// `cfg`-gated method, so Linux builds and mutates the same code.
+    const LEAVES_OUT_WIN32_ALIASES: bool = false;
 
     /// Reading `path` failed with `error`: the type of an entry being
     /// listed, or, `path` naming the directory, its listing partway. By
@@ -440,6 +440,7 @@ struct Discover {
 
 impl Rules for Discover {
     const SKIPPED: &'static str = "entry skipped during discovery";
+    const LEAVES_OUT_WIN32_ALIASES: bool = cfg!(windows);
 
     fn error(root: &Path, fault: DiscoveryFault) -> PaksmithError {
         PaksmithError::Discovery {
@@ -469,15 +470,14 @@ impl Rules for Discover {
             _ => Ok(()),
         }
     }
+}
 
-    /// On Windows, an entry Win32 would read as another file or a device:
-    /// `d.` lists a sibling `d`, perhaps a junction to a share, and
-    /// `con.pak` can open the console. Off Windows a name aliases nothing.
-    #[cfg(windows)]
-    fn screened(path: &Path) -> Option<DiscoverReason> {
-        let name = path.file_name()?.to_string_lossy();
-        aliases_on_windows(&name).then_some(DiscoverReason::UnportableName)
-    }
+/// Whether Win32 would read `path`'s own name as another entry's or a
+/// device's, as [`aliases_on_windows`] decides; a name that isn't
+/// Unicode is checked as its lossy form, which aliases the same way.
+fn win32_alias(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| aliases_on_windows(&name.to_string_lossy()))
 }
 
 /// Whether `path`'s last extension, ASCII case ignored, names a
@@ -903,8 +903,8 @@ impl<'a, R: Rules> Walk<'a, R> {
                 Err(e) => return R::unreadable_entry(self, dir.to_path_buf(), e),
             };
             let path = entry.path();
-            if let Some(reason) = R::screened(&path) {
-                self.skip(path, reason, None)?;
+            if R::LEAVES_OUT_WIN32_ALIASES && win32_alias(&path) {
+                self.skip(path, DiscoverReason::UnportableName, None)?;
                 continue;
             }
             let file_type = match entry.file_type() {
@@ -1907,6 +1907,16 @@ mod tests {
     /// A name Win32 reads otherwise is refused on every platform: one
     /// ending in `.` or a space, holding a `:`, or naming a device. A `.`
     /// or space elsewhere, or a device name inside a longer stem, is kept.
+    #[test]
+    fn win32_alias_reads_a_path_by_its_own_name() {
+        for name in ["d.", "g.pak ", "con.pak", "a:b.pak"] {
+            assert!(win32_alias(&Path::new("root").join(name)), "{name}");
+        }
+        for name in ["e .pak", "ok.pak", "com0.pak"] {
+            assert!(!win32_alias(&Path::new("con.").join(name)), "{name}");
+        }
+    }
+
     #[test]
     fn member_name_refuses_a_name_win32_reads_otherwise() {
         let refused = [
