@@ -923,15 +923,16 @@ pub fn max_decode_warnings() -> u64 {
 /// asset parser's own reservations and buffer growth, FString reads among
 /// them; a `.ubulk`/`.uptnl` load or inflate, which reports the pak
 /// reader's fault; a [`crate::container::ContainerReader`] that reports
-/// one as `io::ErrorKind::OutOfMemory`), a refused
+/// one as `io::ErrorKind::OutOfMemory`, a loose file's read among them),
+/// a refused
 /// [`AssetContext::charge_derived`], or a read the archive's read budget
 /// refuses ([`crate::container::pak::PakReader::with_read_budget`]). Other
 /// caps that refuse before allocating, and the bulk-read budgets, degrade.
 pub(crate) fn ends_package_read(err: &crate::PaksmithError) -> bool {
     use crate::PaksmithError as E;
     use crate::error::{
-        AssetParseFault as A, DecompressionFault as D, IndexParseFault as I, OverflowSite,
-        WireField,
+        AssetParseFault as A, DecompressionFault as D, IndexParseFault as I, LooseEntryFault,
+        OverflowSite, WireField,
     };
     match err {
         E::AssetParse {
@@ -959,7 +960,11 @@ pub(crate) fn ends_package_read(err: &crate::PaksmithError) -> bool {
                 | D::BlockContextUnavailable { .. },
             ..
         } => true,
-        E::Io(e) => e.kind() == std::io::ErrorKind::OutOfMemory,
+        E::Io(source)
+        | E::LooseEntry {
+            fault: LooseEntryFault::Unreadable { source },
+            ..
+        } => source.kind() == std::io::ErrorKind::OutOfMemory,
         _ => false,
     }
 }
@@ -1260,6 +1265,17 @@ mod ends_package_read_tests {
         })
     }
 
+    /// A loose file's read failing with an I/O error of `kind`.
+    fn loose_unreadable(kind: std::io::ErrorKind) -> PaksmithError {
+        PaksmithError::LooseEntry {
+            root: "Mods".into(),
+            path: "a.ubulk".into(),
+            fault: crate::error::LooseEntryFault::Unreadable {
+                source: kind.into(),
+            },
+        }
+    }
+
     #[test]
     fn ends_package_read_matches_out_of_memory_and_the_budgets() {
         let ends = [
@@ -1311,6 +1327,7 @@ mod ends_package_read_tests {
                 block_index: 0,
             }),
             PaksmithError::Io(std::io::Error::from(std::io::ErrorKind::OutOfMemory)),
+            loose_unreadable(std::io::ErrorKind::OutOfMemory),
         ];
         for err in &ends {
             assert!(ends_package_read(err), "{err:?}");
@@ -1372,6 +1389,7 @@ mod ends_package_read_tests {
                 message: "bad".into(),
             }),
             PaksmithError::Io(std::io::Error::other("disk")),
+            loose_unreadable(std::io::ErrorKind::PermissionDenied),
             PaksmithError::EntryNotFound {
                 path: "a.ubulk".into(),
             },

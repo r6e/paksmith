@@ -42,6 +42,7 @@ Core is the load-bearing crate. CLI and GUI are thin presentation-layer frontend
 
 - `container/` — archive format readers. Each implements `ContainerReader` trait.
   - `container/pak/` — UE pak v3-v11 reader (current, Phase 1)
+  - `container/loose.rs` — `open_loose`: a directory of loose cooked files as a container, listed by `discover.rs`'s walk
   - `container/iostore/` — IoStore container reader (planned, Phase 8)
 - `asset/` — UAsset deserialization. Structural header parser (`PackageSummary`, `NameTable`, `ImportTable`, `ExportTable`, `Package`, `AssetContext`) + the full property system (`asset/property/`: tagged-property iteration, primitives, containers, object refs, unversioned/`.usmap` schema-driven props), typed engine structs (`asset/structs/`, Phase 3c), `.uexp` companion stitching, `FByteBulkData` resolution (`bulk_data.rs`), and typed export readers (`asset/exports/`: texture, mesh, audio, data-table).
 - `export/` — format handlers implementing `FormatHandler` trait (Phase 3, shipped): PNG (texture), glTF (static + skeletal mesh), WAV/OGG (audio), CSV/JSON (data table), registered in a `HandlerRegistry`.

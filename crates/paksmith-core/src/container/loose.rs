@@ -1,17 +1,18 @@
 //! A directory of loose cooked files, read as a container.
 
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "a loose container opens it in a later change")
-)]
-
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use super::discover::{LooseFile, identity};
+use super::discover::{LooseFile, identity, list_loose};
+use super::{ContainerFormat, ContainerReader, DiscoverNotice, EntryFlags, EntryMetadata, Mount};
 use crate::PaksmithError;
 use crate::error::{AllocationContext, IndexParseFault, LooseEntryFault};
+
+/// The mount point every loose container has: its files sit at the
+/// virtual root.
+const DEFAULT_MOUNT_POINT: &str = "../../../";
 
 /// Bytes offered to a loose file per read: std's `DEFAULT_BUF_SIZE`.
 const SCRATCH_BYTES: usize = 8192;
@@ -26,10 +27,108 @@ pub fn max_loose_entry_bytes() -> u64 {
     MAX_LOOSE_ENTRY_BYTES
 }
 
+/// How [`open_loose`] sets up the container it opens. There are no
+/// options yet: every loose container mounts at `../../../`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct LooseOptions {}
+
+impl LooseOptions {
+    /// The default options, the only ones there are: mount point
+    /// `../../../`, so the files sit at the virtual root.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+/// A directory [`open_loose`] opened.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct OpenedLoose {
+    /// The container, its files at the virtual root.
+    pub mount: Mount,
+    /// A notice for each entry left out of the listing, sorted by path.
+    pub skipped: Vec<DiscoverNotice>,
+}
+
+/// Open `root`, a directory, as a container whose entries are the regular
+/// files below it, each at its path below `root` joined with `/`.
+///
+/// The files are listed once, here: a file created later isn't an entry,
+/// and a read of one gone, replaced or resized since fails, as does a
+/// read of one listed past 8 GiB or, read whole off 64-bit, past `usize`.
+/// A file rewritten in place at its listed size is read as it now is. A
+/// `.pak`, `.utoc` or `.ucas` (ASCII case ignored) is passed over
+/// without a notice: the engine mounts a `.pak`, or a `.utoc` with its
+/// `.ucas` partitions, as a container in its own right. A link, special
+/// file, or entry whose name isn't UTF-8, holds `\` or `:`, ends in `.`
+/// or a space, or is a device name (see
+/// [`is_dos_device_name`](super::is_dos_device_name)) is left out with a
+/// notice, a directory unread. Win32 reads each otherwise: on Windows
+/// `d.` names a sibling `d`, `C:a` a path relative to drive `C`, `a:b`
+/// a stream of `a`, and `NUL` or `con.uasset` can open a device. On
+/// every platform the same names are refused, so a tree lists the same
+/// everywhere. A directory below the root that can't be listed whole
+/// keeps none of its files and gets one notice: its subdirectories left
+/// out whole keep their notices, and its other entries' notices go
+/// with its files. The root must be listed whole.
+///
+/// No link the listing finds below `root` is listed, opened or read
+/// through, and a read refuses a file whose path below `root` is a link
+/// when it is read. Off Windows the listing stats a link's target to
+/// name its notice: that stat can reach outside `root`, a network mount
+/// included, trigger an automount, block, or end the open as
+/// [`PaksmithError::LooseListing`] when it fails in a way that says
+/// nothing about the link. On Windows the listing classifies a link by
+/// its own type, a junction as a directory link, without touching its
+/// target. There a link is a name-surrogate reparse point, a symbolic
+/// link or a junction; any other reparse point, such as a cloud-files
+/// placeholder or a deduplicated file, is listed and read as the file or
+/// directory it presents, through its filter, which can fetch its
+/// contents from a provider.
+/// `root` itself is the caller's: a link there is followed, it isn't
+/// checked again, and a relative `root` resolves against the working
+/// directory at each read. Some windows remain. A directory swapped for
+/// a link while the listing runs is listed through it. A link swapped
+/// in between a read's stats and its open is followed. On Windows,
+/// following either link can contact its target, a UNC share included.
+/// A FIFO swapped in between the stats and the open blocks the read.
+/// The check on the opened handle then refuses all but a regular file
+/// at the listed size and, on unix, the listed device and inode, so a
+/// file deleted and recreated at its size can reuse both and pass, and
+/// off unix a same-size replacement is read. A hard link is listed like
+/// any file, so a file elsewhere on the same volume can be read through
+/// one. A process that can write to the tree is the caller's own trust
+/// domain.
+///
+/// # Errors
+///
+/// [`PaksmithError::LooseListing`] when `root` isn't a readable
+/// directory, an entry of `root` itself can't be typed or stat'd or its
+/// listing fails partway, a read below it fails in a way that says
+/// nothing about the entry, or the tree passes 1,048,576 directory
+/// entries, 32 levels or 256 MiB of paths; [`PaksmithError::InvalidIndex`]
+/// when the index can't be reserved.
+pub fn open_loose(root: &Path, options: &LooseOptions) -> crate::Result<OpenedLoose> {
+    let LooseOptions {} = options;
+    let tree = list_loose(root)?;
+    let reader = LooseReader {
+        root: root.to_path_buf(),
+        mount_point: DEFAULT_MOUNT_POINT.to_owned(),
+        files: tree.files,
+    };
+    Ok(OpenedLoose {
+        mount: Mount::at_mount_point(root, Arc::new(reader))?,
+        skipped: tree.skipped,
+    })
+}
+
 /// A loose container: the files listed under its root, sorted by path.
 #[derive(Debug)]
 struct LooseReader {
     root: PathBuf,
+    mount_point: String,
     files: Vec<LooseFile>,
 }
 
@@ -41,16 +140,9 @@ impl LooseReader {
     }
 
     /// The listed file at `path`, open for reading, and its listed size.
-    /// The root itself is the caller's: a link there is followed, it
-    /// isn't checked again, and a relative root resolves against the
-    /// working directory at each read. Below it, the stats before the
-    /// open don't follow links: no directory above the file may be a
-    /// link, and the file must be a regular file, so a stable FIFO, whose
-    /// open would block, is refused. A link swapped in between a read's
-    /// stats and its open is followed, and a FIFO swapped in there blocks
-    /// the open; [`Self::check_opened`] then decides what is read. A
-    /// process that can write to the tree is the caller's own trust
-    /// domain.
+    /// No-follow stats of each directory above the file and of the file
+    /// come first, then the authoritative check on the opened handle;
+    /// [`open_loose`] lists the windows that remain.
     fn open_listed(&self, path: &str) -> crate::Result<(File, u64)> {
         let Some(listed) = self.find(path) else {
             let path = path.to_owned();
@@ -163,7 +255,16 @@ fn gone_or_unreadable(source: io::Error) -> LooseEntryFault {
     }
 }
 
-impl LooseReader {
+/// The entry `file` is: its listed size both stored and read, no flags.
+fn metadata(file: &LooseFile) -> EntryMetadata {
+    EntryMetadata::new(file.path.clone(), file.size, file.size, EntryFlags::NONE)
+}
+
+impl ContainerReader for LooseReader {
+    fn entries(&self) -> Box<dyn Iterator<Item = EntryMetadata> + Send + '_> {
+        Box::new(self.files.iter().map(metadata))
+    }
+
     fn read_entry_to(&self, path: &str, writer: &mut dyn Write) -> crate::Result<u64> {
         let (file, size) = self.open_listed(path)?;
         self.stream(path, file, size, writer)
@@ -189,14 +290,24 @@ impl LooseReader {
         let _ = self.stream(path, file, size, &mut out)?;
         Ok(out)
     }
+
+    fn format(&self) -> ContainerFormat {
+        ContainerFormat::Loose
+    }
+
+    fn mount_point(&self) -> &str {
+        &self.mount_point
+    }
+
+    fn entry_metadata(&self, path: &str) -> crate::Result<Option<EntryMetadata>> {
+        Ok(self.find(path).map(metadata))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::path::Path;
 
-    use super::super::discover::list_loose;
     use super::*;
 
     /// A file or a directory above it gone is `Vanished`, any other error
@@ -230,17 +341,21 @@ mod tests {
         dir
     }
 
+    fn opened(root: &Path) -> OpenedLoose {
+        open_loose(root, &LooseOptions::new()).unwrap()
+    }
+
     /// A reader over `files` under `root`, with no listing behind it.
     fn bare(root: &Path, files: Vec<LooseFile>) -> LooseReader {
         LooseReader {
             root: root.to_path_buf(),
+            mount_point: DEFAULT_MOUNT_POINT.to_owned(),
             files,
         }
     }
 
-    fn reader(root: &Path) -> LooseReader {
-        let files = list_loose(root).unwrap().files;
-        bare(root, files)
+    fn reader(root: &Path) -> Arc<dyn ContainerReader> {
+        Arc::clone(opened(root).mount.reader())
     }
 
     /// The fault `err` carries, which must be a loose entry's.
@@ -283,7 +398,7 @@ mod tests {
 
     /// The fault a read of `path` failed with, through both read paths,
     /// which must agree.
-    fn read_fault(reader: &LooseReader, path: &str) -> LooseEntryFault {
+    fn read_fault(reader: &dyn ContainerReader, path: &str) -> LooseEntryFault {
         let read = |err: PaksmithError| {
             let named = matches!(&err, PaksmithError::LooseEntry { path: at, .. } if at == path);
             assert!(named, "{err}");
@@ -296,6 +411,23 @@ mod tests {
     }
 
     #[test]
+    fn a_loose_directory_opens_with_its_files_indexed() {
+        let root = tree(&[("b/x.uasset", b"xyz"), ("a.uasset", b"a"), ("c.pak", b"")]);
+        let opened = opened(root.path());
+        assert!(opened.skipped.is_empty());
+        assert_eq!(opened.mount.virtual_root(), "");
+        let reader = opened.mount.reader();
+        assert_eq!(reader.format(), ContainerFormat::Loose);
+        assert_eq!(reader.mount_point(), "../../../");
+        let sizes: Vec<(String, u64)> = reader
+            .entries()
+            .map(|e| (e.path().to_owned(), e.uncompressed_size()))
+            .collect();
+        let want = [("a.uasset".to_owned(), 1), ("b/x.uasset".to_owned(), 3)];
+        assert_eq!(sizes, want);
+    }
+
+    #[test]
     fn a_loose_entry_reads_whole_and_streamed() {
         let root = tree(&[("Z/a.uasset", b"upper"), ("a/a.uasset", b"lower")]);
         let reader = reader(root.path());
@@ -304,11 +436,13 @@ mod tests {
             let mut out = Vec::new();
             assert_eq!(reader.read_entry_to(path, &mut out).unwrap(), 5);
             assert_eq!(out, want);
+            let meta = reader.entry_metadata(path).unwrap().unwrap();
+            assert_eq!((meta.path(), meta.compressed_size()), (path, 5));
         }
     }
 
     /// A path the listing doesn't hold is not found, whatever is on disk
-    /// now.
+    /// now, and has no metadata.
     #[test]
     fn an_unlisted_path_is_not_found() {
         let root = tree(&[("a.uasset", b"")]);
@@ -319,7 +453,15 @@ mod tests {
             assert!(matches!(err, PaksmithError::EntryNotFound { .. }), "{err}");
             let err = reader.read_entry_to(path, &mut io::sink()).unwrap_err();
             assert!(matches!(err, PaksmithError::EntryNotFound { .. }), "{err}");
+            assert!(reader.entry_metadata(path).unwrap().is_none());
         }
+    }
+
+    #[test]
+    fn a_missing_root_fails_the_listing() {
+        let missing = tree(&[]).path().join("missing");
+        let err = open_loose(&missing, &LooseOptions::new()).unwrap_err();
+        assert!(matches!(err, PaksmithError::LooseListing { .. }), "{err}");
     }
 
     /// A file that grew or shrank since it was listed is refused, by
@@ -331,7 +473,7 @@ mod tests {
         fs::write(root.path().join("grew.uasset"), b"abcdef").unwrap();
         fs::write(root.path().join("shrank.uasset"), b"a").unwrap();
         for (path, want) in [("grew.uasset", 6), ("shrank.uasset", 1)] {
-            let fault = read_fault(&reader, path);
+            let fault = read_fault(&*reader, path);
             let found = match fault {
                 LooseEntryFault::Resized { listed: 2, found } => found,
                 other => panic!("{other}"),
@@ -399,6 +541,16 @@ mod tests {
         (read, out)
     }
 
+    /// A loose read running out of memory ends a package read, as a
+    /// pak's does, rather than degrading the export reading it.
+    #[test]
+    fn a_stream_out_of_memory_ends_a_package_read() {
+        let oom = io::Error::from(io::ErrorKind::OutOfMemory);
+        let (read, _) = stream_scripted(vec![Err(oom)], 3);
+        let err = read.unwrap_err();
+        assert!(crate::asset::ends_package_read(&err), "{err}");
+    }
+
     /// An interrupted read is retried; any other failure is the file's.
     #[test]
     fn a_stream_retries_an_interrupted_read_only() {
@@ -447,7 +599,7 @@ mod tests {
         fs::remove_dir_all(root.path().join("d")).unwrap();
         fs::write(root.path().join("d"), b"").unwrap();
         for path in ["a.uasset", "d/b.uasset"] {
-            let fault = read_fault(&reader, path);
+            let fault = read_fault(&*reader, path);
             assert!(matches!(fault, LooseEntryFault::Vanished { .. }), "{fault}");
         }
     }
@@ -460,7 +612,7 @@ mod tests {
         let a = root.path().join("a.uasset");
         fs::remove_file(&a).unwrap();
         fs::create_dir(&a).unwrap();
-        let fault = read_fault(&reader, "a.uasset");
+        let fault = read_fault(&*reader, "a.uasset");
         assert!(matches!(fault, LooseEntryFault::Replaced), "{fault}");
     }
 
@@ -469,7 +621,7 @@ mod tests {
     #[test]
     fn a_listed_file_opens_at_its_listed_size() {
         let root = tree(&[("a.uasset", b"abc"), ("d/e/b.uexp", b"hello")]);
-        let reader = reader(root.path());
+        let reader = bare(root.path(), list_loose(root.path()).unwrap().files);
         for (path, bytes) in [("a.uasset", &b"abc"[..]), ("d/e/b.uexp", b"hello")] {
             let (mut file, size) = reader.open_listed(path).unwrap();
             assert_eq!(size, u64::try_from(bytes.len()).unwrap());
@@ -489,7 +641,7 @@ mod tests {
         use std::sync::mpsc::RecvTimeoutError;
 
         let root = tree(&[("p.uasset", b"p")]);
-        let reader = reader(root.path());
+        let reader = bare(root.path(), list_loose(root.path()).unwrap().files);
         let fifo = root.path().join("p.uasset");
         fs::remove_file(&fifo).unwrap();
         crate::regular_file::test_support::make_fifo(&fifo);
@@ -547,6 +699,21 @@ mod tests {
         assert_eq!(source.to_string(), "sink full");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_loose_open_returns_its_notices() {
+        let root = tree(&[("a.uasset", b"")]);
+        let link = root.path().join("l.uasset");
+        std::os::unix::fs::symlink("a.uasset", &link).unwrap();
+        let opened = opened(root.path());
+        let [notice]: [DiscoverNotice; 1] = opened.skipped.try_into().unwrap();
+        assert_eq!(notice.path(), link);
+        assert_eq!(
+            notice.reason(),
+            crate::container::DiscoverReason::SymlinkedFile
+        );
+    }
+
     #[cfg(feature = "__test_utils")]
     #[test]
     fn max_loose_entry_bytes_is_8_gib() {
@@ -585,7 +752,7 @@ mod tests {
         let a = root.path().join("a.uasset");
         fs::remove_file(&a).unwrap();
         std::os::unix::fs::symlink(outside.path().join("secret"), &a).unwrap();
-        let fault = read_fault(&reader, "a.uasset");
+        let fault = read_fault(&*reader, "a.uasset");
         assert!(matches!(fault, LooseEntryFault::Replaced), "{fault}");
     }
 
@@ -599,7 +766,7 @@ mod tests {
         let reader = reader(root.path());
         let at = |name: &str| root.path().join(name);
         fs::rename(at("b.uasset"), at("a.uasset")).unwrap();
-        let fault = read_fault(&reader, "a.uasset");
+        let fault = read_fault(&*reader, "a.uasset");
         assert!(matches!(fault, LooseEntryFault::Replaced), "{fault}");
     }
 
@@ -613,7 +780,7 @@ mod tests {
         let reader = reader(root.path());
         fs::remove_dir_all(root.path().join("d")).unwrap();
         std::os::unix::fs::symlink(outside.path(), root.path().join("d")).unwrap();
-        let fault = read_fault(&reader, "d/x.uasset");
+        let fault = read_fault(&*reader, "d/x.uasset");
         assert!(matches!(fault, LooseEntryFault::Replaced), "{fault}");
     }
 
@@ -626,7 +793,7 @@ mod tests {
         let reader = reader(root.path());
         fs::remove_dir_all(root.path().join("d")).unwrap();
         crate::regular_file::test_support::make_junction(root.path(), "d", "outside");
-        let fault = read_fault(&reader, "d/x.uasset");
+        let fault = read_fault(&*reader, "d/x.uasset");
         assert!(matches!(fault, LooseEntryFault::Replaced), "{fault}");
     }
 
@@ -643,7 +810,7 @@ mod tests {
             let away = outside.path().join("away");
             fs::rename(root.path().join(moved), &away).unwrap();
             std::os::unix::fs::symlink(&away, root.path().join(moved)).unwrap();
-            let fault = read_fault(&reader, "d/e/x.uasset");
+            let fault = read_fault(&*reader, "d/e/x.uasset");
             assert!(
                 matches!(fault, LooseEntryFault::Replaced),
                 "{moved}: {fault}"
