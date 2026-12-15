@@ -420,6 +420,14 @@ trait Rules: Sized {
     /// Take `path`, a FIFO, socket or device.
     fn special(walk: &mut Walk<'_, Self>, path: PathBuf) -> crate::Result<()>;
 
+    /// Leave out `path`, an entry left out by its name before its path is
+    /// read, with an [`DiscoverReason::UnportableName`] notice; `subtree`
+    /// says whether its own type is a directory or a link, which may name
+    /// one.
+    fn unportable(walk: &mut Walk<'_, Self>, path: PathBuf, _subtree: bool) -> crate::Result<()> {
+        walk.skip(path, DiscoverReason::UnportableName, None)
+    }
+
     /// Reading `path` failed with `error`: the type of an entry being
     /// listed, or, `path` naming the directory, its listing partway. By
     /// default `path` is left out with a notice.
@@ -481,6 +489,12 @@ impl Rules for Discover {
             _ => Ok(()),
         }
     }
+}
+
+/// Whether an entry of type `found`, typed without its path being read,
+/// is a directory or a link, which may name one.
+fn may_hold_a_subtree(found: fs::FileType) -> bool {
+    found.is_dir() || found.is_symlink()
 }
 
 /// `name` below `dir`, joined by a separator rather than by
@@ -727,6 +741,14 @@ impl Rules for Loose {
         walk.skip(path, DiscoverReason::NotARegularFile, None)
     }
 
+    fn unportable(walk: &mut Walk<'_, Self>, path: PathBuf, subtree: bool) -> crate::Result<()> {
+        let reason = DiscoverReason::UnportableName;
+        if subtree {
+            return Self::skip_subtree(walk, path, reason);
+        }
+        walk.skip(path, reason, None)
+    }
+
     fn unreadable_entry(
         walk: &mut Walk<'_, Self>,
         path: PathBuf,
@@ -914,13 +936,14 @@ impl<'a, R: Rules> Walk<'a, R> {
             };
             let name = entry.file_name();
             let path = entry.path();
+            let subtree = || entry.file_type().is_ok_and(may_hold_a_subtree);
             // On Windows `a:b` joins as a path on drive `a`, not below `dir`.
             if path.file_name() != Some(name.as_os_str()) {
-                self.skip(join_below(dir, &name), DiscoverReason::UnportableName, None)?;
+                R::unportable(self, join_below(dir, &name), subtree())?;
                 continue;
             }
             if R::LEAVES_OUT_WIN32_ALIASES && name_aliases_on_windows(&name.to_string_lossy()) {
-                self.skip(path, DiscoverReason::UnportableName, None)?;
+                R::unportable(self, path, subtree())?;
                 continue;
             }
             let file_type = match entry.file_type() {
@@ -2742,6 +2765,36 @@ mod tests {
         }
         let mut notices = walk.skipped.iter().map(DiscoverNotice::reason);
         assert!(notices.all(|r| r == DiscoverReason::NotARegularFile));
+    }
+
+    /// A directory, or on unix a link, may hold a subtree; a file can't.
+    #[test]
+    fn a_directory_or_link_may_hold_a_subtree() {
+        let root = tree(&["f", "d/"]);
+        let at = |name: &str| root.path().join(name);
+        let typed = |name: &str| fs::symlink_metadata(at(name)).unwrap().file_type();
+        assert!(may_hold_a_subtree(typed("d")));
+        assert!(!may_hold_a_subtree(typed("f")));
+        #[cfg(unix)]
+        {
+            link(at("f"), &at("l"));
+            assert!(may_hold_a_subtree(typed("l")));
+        }
+    }
+
+    /// An entry left out by its name alone is a subtree when its own type
+    /// is a directory or a link, so its notice outlives a drop of the
+    /// directory holding it, and a leaf otherwise.
+    #[test]
+    fn a_name_left_out_unportable_keeps_its_subtree_notice() {
+        let root = tree(&[]);
+        let at = |name: &str| root.path().join(name);
+        let mut walk = loose_walk(root.path());
+        Loose::unportable(&mut walk, at("d"), true).unwrap();
+        Loose::unportable(&mut walk, at("f"), false).unwrap();
+        assert_eq!(walk.rules.subtrees, [0]);
+        let mut notices = walk.skipped.iter().map(DiscoverNotice::reason);
+        assert!(notices.all(|r| r == DiscoverReason::UnportableName));
     }
 
     /// Unix only: a file turned special file since its entry was typed,
