@@ -130,18 +130,18 @@ pub fn max_loose_path_bytes() -> usize {
 #[non_exhaustive]
 pub struct DiscoveredArchives {
     /// Each regular file under the root whose last extension is `pak`,
-    /// ASCII case ignored, as the root joined with the names on disk. A
-    /// symbolic link to a regular file is listed at its own path, so a
-    /// link and its target may both be listed: `dedup` doesn't collapse
-    /// them. In no particular order: sort them with
+    /// ASCII case ignored, as the root joined with the names on disk. Off
+    /// Windows a symbolic link to a regular file is listed at its own
+    /// path, so a link and its target may both be listed: `dedup` doesn't
+    /// collapse them. In no particular order: sort them with
     /// [`mount_order`](super::mount_order), then `dedup`, before opening
     /// them.
     pub archives: Vec<PathBuf>,
     /// Each IoStore table of contents under the root (last extension
     /// `utoc`, ASCII case ignored, so `.o.utoc` too), which this version
-    /// finds but can't read yet. A symbolic link to a regular file is
-    /// listed at its own path, so a link and its target may both be
-    /// listed. Sorted by path. Not left out for a fault.
+    /// finds but can't read yet. Off Windows a symbolic link to a regular
+    /// file is listed at its own path, so a link and its target may both
+    /// be listed. Sorted by path. Not left out for a fault.
     pub unsupported: Vec<PathBuf>,
     /// A notice for each entry left out, sorted by path.
     pub skipped: Vec<DiscoverNotice>,
@@ -155,17 +155,17 @@ pub enum DiscoverReason {
     /// The entry, or the directory, couldn't be read.
     Unreadable,
     /// The entry is a link that names a directory, which a walk doesn't
-    /// descend: by its target, or in a loose-file listing on Windows by
-    /// the link's own type, a directory symbolic link or a junction
-    /// whatever its target is, dangling included. That listing classifies
-    /// it without touching its target.
+    /// descend: by its target off Windows, and on Windows by the link's
+    /// own type, a directory symbolic link or a junction whatever its
+    /// target is, dangling included, classified without touching its
+    /// target.
     SymlinkedDirectory,
     /// The entry is neither a regular file nor a directory (a FIFO,
-    /// socket or device), or, except in a loose-file listing on Windows,
-    /// a link to one. A loose-file listing also gives it for an entry
-    /// listed as a regular file that is no longer one when it is stat'd,
-    /// such as a directory or link swapped in, and on Windows for an
-    /// entry listed as a link that is no longer one.
+    /// socket or device), or, off Windows, a link to one. On Windows a
+    /// walk also gives it for an entry listed as a link that is no longer
+    /// one, and a loose-file listing for an entry listed as a regular
+    /// file that is no longer one when it is stat'd, such as a directory
+    /// or link swapped in.
     /// [`discover_archives`] gives it only for an entry named like an
     /// archive.
     NotARegularFile,
@@ -174,7 +174,8 @@ pub enum DiscoverReason {
     /// link whatever its target is, a file, a directory or nothing. A
     /// loose-file listing leaves it out, never listing or reading through
     /// it, and on Windows classifies it without touching its target.
-    /// [`discover_archives`] never gives this.
+    /// [`discover_archives`] gives it only on Windows, where it keeps no
+    /// link, for one named like an archive.
     SymlinkedFile,
     /// The entry's name isn't valid UTF-8, holds a `\` (on unix) or a
     /// `:`, ends in `.` or a space, or is a Win32 device name (see
@@ -182,8 +183,9 @@ pub enum DiscoverReason {
     /// name a loose-file entry the same way on every platform. On Windows
     /// a trailing `.` or space is dropped, so `d.` names `d`; a `:` makes
     /// `C:a` drive-relative and `a:b` an alternate data stream; and `NUL`
-    /// or `con.uasset` can open a device. [`discover_archives`] never
-    /// gives this.
+    /// or `con.uasset` can open a device. [`discover_archives`] gives it
+    /// only on Windows, for any entry whose name has a `:`, ends in `.`
+    /// or a space, or is a device name, as Win32 would read it otherwise.
     UnportableName,
 }
 
@@ -236,17 +238,28 @@ impl DiscoverNotice {
 /// Find the archives under `root`, a directory, descending its
 /// subdirectories.
 ///
-/// Below the root, a symbolic link to a regular file is listed at the
-/// link's path. A link to a directory, or a Windows junction, found while
-/// listing is not descended but left out with a
-/// [`DiscoverReason::SymlinkedDirectory`] notice. An entry named like an
-/// archive that is neither a regular file nor a directory (a FIFO, socket
-/// or device), or a link to one, is left out with a
-/// [`DiscoverReason::NotARegularFile`] notice, and a link named like one
-/// that can't be followed (dangling, or a loop) with a
-/// [`DiscoverReason::Unreadable`] notice; one with any other name, a
-/// `.utoc` one included, is passed over without a notice. Nothing found
-/// is opened for reading.
+/// Below the root, off Windows, a symbolic link to a regular file is
+/// listed at the link's path, its target stat'd to learn what it names;
+/// that stat can reach outside the root, a network mount included. On
+/// Windows no link is followed: each is classified by its own type
+/// without its target being touched, so nothing found is opened through
+/// a link to a share, and a file symbolic link named like an archive is
+/// left out with a [`DiscoverReason::SymlinkedFile`] notice. A link to a
+/// directory, or a junction, found while listing is not descended but
+/// left out with a [`DiscoverReason::SymlinkedDirectory`] notice. An
+/// entry named like an archive that is neither a regular file nor a
+/// directory (a FIFO, socket or device), or off Windows a link to one, is
+/// left out with a [`DiscoverReason::NotARegularFile`] notice, and a link
+/// named like one that can't be followed (dangling, or a loop) or, on
+/// Windows, typed with a [`DiscoverReason::Unreadable`] notice; one with
+/// any other name, a `.utoc` one included, is passed over without a
+/// notice. On Windows an entry whose name Win32 would read as another
+/// file or a device, one with a `:`, ending in `.` or a space, or a
+/// device name such as `con.pak`, is left out with a
+/// [`DiscoverReason::UnportableName`] notice before its type is read:
+/// `d.` would list a sibling `d`. `root` itself is the caller's: its name
+/// isn't checked and a link there is followed. Nothing found is opened
+/// for reading.
 ///
 /// These checks are made when an entry is listed. A subdirectory swapped
 /// for a link to a directory after that is still read through the link,
@@ -390,6 +403,12 @@ trait Rules: Sized {
     /// Take `path`, a FIFO, socket or device.
     fn special(walk: &mut Walk<'_, Self>, path: PathBuf) -> crate::Result<()>;
 
+    /// Why `path` is left out by its name alone, before its type is read,
+    /// if it is.
+    fn screened(_path: &Path) -> Option<DiscoverReason> {
+        None
+    }
+
     /// Reading `path` failed with `error`: the type of an entry being
     /// listed, or, `path` naming the directory, its listing partway. By
     /// default `path` is left out with a notice.
@@ -449,6 +468,15 @@ impl Rules for Discover {
             Some(Listing::Archive) => walk.skip(path, DiscoverReason::NotARegularFile, None),
             _ => Ok(()),
         }
+    }
+
+    /// On Windows, an entry Win32 would read as another file or a device:
+    /// `d.` lists a sibling `d`, perhaps a junction to a share, and
+    /// `con.pak` can open the console. Off Windows a name aliases nothing.
+    #[cfg(windows)]
+    fn screened(path: &Path) -> Option<DiscoverReason> {
+        let name = path.file_name()?.to_string_lossy();
+        aliases_on_windows(&name).then_some(DiscoverReason::UnportableName)
     }
 }
 
@@ -512,10 +540,15 @@ fn link_reason(path: &Path) -> io::Result<(DiscoverReason, bool)> {
 /// perhaps a device.
 fn member_name(name: &OsStr) -> Result<&str, DiscoverReason> {
     name.to_str()
-        .filter(|name| {
-            !name.contains(['\\', ':']) && !name.ends_with(['.', ' ']) && !is_dos_device_name(name)
-        })
+        .filter(|name| !name.contains('\\') && !aliases_on_windows(name))
         .ok_or(DiscoverReason::UnportableName)
+}
+
+/// Whether Win32 would read `name`, one path segment, as something other
+/// than the entry it names: it holds a `:`, ends in `.` or a space, or is
+/// a device name.
+fn aliases_on_windows(name: &str) -> bool {
+    name.contains(':') || name.ends_with(['.', ' ']) || is_dos_device_name(name)
 }
 
 /// Whether Win32 would route `name`, one path segment, to a DOS device
@@ -870,6 +903,10 @@ impl<'a, R: Rules> Walk<'a, R> {
                 Err(e) => return R::unreadable_entry(self, dir.to_path_buf(), e),
             };
             let path = entry.path();
+            if let Some(reason) = R::screened(&path) {
+                self.skip(path, reason, None)?;
+                continue;
+            }
             let file_type = match entry.file_type() {
                 Ok(file_type) => file_type,
                 Err(e) => {
@@ -912,20 +949,23 @@ impl Walk<'_> {
         Ok(())
     }
 
-    /// Keep or leave out `path`, a symbolic link, by what it points to,
-    /// never descending a directory.
+    /// Keep or leave out `path`, a symbolic link, by what [`link_reason`]
+    /// says it names, never descending a directory. Only off Windows is a
+    /// link kept, one to a regular file: on Windows its target is never
+    /// touched, so nothing found is opened through a link to a share.
     fn follow(&mut self, path: PathBuf) -> crate::Result<()> {
         let listing = listing(&path);
-        let target = match fs::metadata(&path) {
-            Ok(target) => target,
+        let (reason, subtree) = match link_reason(&path) {
+            Ok(found) => found,
             Err(e) => return self.unfollowable(path, listing, e),
         };
-        if target.is_dir() {
-            return self.skip(path, DiscoverReason::SymlinkedDirectory, None);
+        if subtree {
+            return self.skip(path, reason, None);
         }
-        match listing {
-            Some(listing) if target.is_file() => self.keep(path, listing),
-            Some(Listing::Archive) => self.skip(path, DiscoverReason::NotARegularFile, None),
+        match (listing, reason) {
+            #[cfg(not(windows))]
+            (Some(listing), DiscoverReason::SymlinkedFile) => self.keep(path, listing),
+            (Some(Listing::Archive), _) => self.skip(path, reason, None),
             _ => {
                 pass_over(&path);
                 Ok(())
@@ -1762,18 +1802,98 @@ mod tests {
         assert_eq!(shown, want);
     }
 
+    /// Windows only: discovery follows no link. A junction or directory
+    /// link is left out as a directory link, dangling included, and a
+    /// file symbolic link named like an archive as a file link whatever
+    /// its target, without the target being touched; one named
+    /// otherwise, a table of contents included, is passed over. A
+    /// symbolic link needs a privilege some hosts lack, so without it
+    /// only the junctions are checked.
     #[cfg(windows)]
     #[test]
-    fn a_junction_is_left_out_not_descended() {
-        let root = tree(&["real/x.pak"]);
-        let junction = root.path().join("j");
-        crate::regular_file::test_support::make_junction(root.path(), "j", "real");
-        let found = discover_archives(root.path()).unwrap();
-        assert_eq!(found.archives, joined(root.path(), &["real/x.pak"]));
+    fn on_windows_discovery_follows_no_link() {
+        use std::os::windows::fs::{symlink_dir, symlink_file};
+
+        use crate::regular_file::test_support::{make_junction, symlink_made};
+
+        let root = tree(&["real/x.pak", "a.pak", "gone/"]);
+        let at = |n: &str| root.path().join(n);
+        make_junction(root.path(), "j", "real");
+        make_junction(root.path(), "dangling", "gone");
+        fs::remove_dir(at("gone")).unwrap();
+        let mut want = vec![
+            (at("dangling"), DiscoverReason::SymlinkedDirectory),
+            (at("j"), DiscoverReason::SymlinkedDirectory),
+        ];
+        if symlink_made(symlink_file("a.pak", at("f.pak"))) {
+            symlink_file("missing", at("g.pak")).unwrap();
+            symlink_file("a.pak", at("t.utoc")).unwrap();
+            symlink_dir("real", at("dl.pak")).unwrap();
+            want.extend([
+                (at("dl.pak"), DiscoverReason::SymlinkedDirectory),
+                (at("f.pak"), DiscoverReason::SymlinkedFile),
+                (at("g.pak"), DiscoverReason::SymlinkedFile),
+            ]);
+        }
+        let mut found = discover_archives(root.path()).unwrap();
+        found.archives.sort();
         assert_eq!(
-            notices(&found),
-            [(&*junction, DiscoverReason::SymlinkedDirectory)]
+            found.archives,
+            joined(root.path(), &["a.pak", "real/x.pak"])
         );
+        assert!(found.unsupported.is_empty());
+        want.sort_by(|a, b| a.0.cmp(&b.0));
+        let want: Vec<_> = want.iter().map(|(p, r)| (p.as_path(), *r)).collect();
+        assert_eq!(notices(&found), want);
+        assert!(found.skipped.iter().all(|n| n.error().is_none()));
+    }
+
+    /// Windows only: Win32 drops a trailing `.` or space and routes a
+    /// device stem to the device, so reading `d.` would list its sibling
+    /// `d`, here a junction out of the root, and opening `con.pak` could
+    /// open the console. Each is left out by its name before it is typed
+    /// or read, and nothing outside the root is found. A space before the
+    /// extension is kept: only the name's end is trimmed.
+    #[cfg(windows)]
+    #[test]
+    fn on_windows_a_name_win32_reads_otherwise_is_left_out_unportable() {
+        use crate::regular_file::test_support::make_junction;
+
+        let base = tree(&["outside/x.pak", "root/ok.pak"]);
+        let root = base.path().join("root");
+        make_junction(&root, "d", r"..\outside");
+        let verbatim = |n: &str| PathBuf::from(format!(r"\\?\{}", root.join(n).display()));
+        fs::create_dir(verbatim("d.")).unwrap();
+        fs::write(verbatim("d.").join("y.pak"), b"").unwrap();
+        for name in ["con.pak", "e .pak", "f.pak.", "g.pak "] {
+            fs::write(verbatim(name), b"").unwrap();
+        }
+        let mut found = discover_archives(&root).unwrap();
+        found.archives.sort();
+        assert_eq!(found.archives, joined(&root, &["e .pak", "ok.pak"]));
+        let want = [
+            ("con.pak", DiscoverReason::UnportableName),
+            ("d", DiscoverReason::SymlinkedDirectory),
+            ("d.", DiscoverReason::UnportableName),
+            ("f.pak.", DiscoverReason::UnportableName),
+            ("g.pak ", DiscoverReason::UnportableName),
+        ]
+        .map(|(name, reason)| (root.join(name), reason));
+        let want: Vec<_> = want.iter().map(|(p, r)| (p.as_path(), *r)).collect();
+        assert_eq!(notices(&found), want);
+    }
+
+    /// Off Windows a name Win32 reads otherwise aliases nothing, so an
+    /// archive or directory so named is found like any other.
+    #[cfg(unix)]
+    #[test]
+    fn off_windows_a_name_win32_reads_otherwise_is_found() {
+        let names = ["a:b.pak", "con.pak", "d./y.pak"];
+        let root = tree(&names);
+        let mut found = discover_archives(root.path()).unwrap();
+        found.archives.sort();
+        assert_eq!(found.archives, joined(root.path(), &names));
+        assert!(found.skipped.is_empty());
     }
 
     #[test]

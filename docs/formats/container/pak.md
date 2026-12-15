@@ -909,21 +909,28 @@ one, `.o.utoc` included, apart as found but not yet readable; `.ucas`
 and `.sig` files are ignored. A name with nothing before its only `.`,
 such as `.pak`, has no extension to paksmith, though CUE4Parse registers
 it[^20]. It prunes no directory, so it is best pointed at the game's
-`Content/Paks` rather than its install root. Below the root it follows a
-link to a regular file, listed at the link's path, and descends no link
-to a directory or Windows junction it finds while listing, leaving it
-out with a notice. These checks are made when an entry is listed: a
+`Content/Paks` rather than its install root. Below the root, off
+Windows, it follows a link to a regular file, listed at the link's path;
+on Windows it follows no link, classifying each by its own type without
+touching its target, so a link to a share is never opened, and leaves a
+file link named like an archive out with a notice. On Windows it also
+leaves out, with a notice and before reading its type, an entry whose
+name Win32 would read as another file or a device: one with a `:`,
+ending in `.` or a space, or a device name such as `con.pak`, since
+listing `d.` would list a sibling `d`. On every platform it descends no
+link to a directory or Windows junction it finds while listing, leaving
+it out with a notice. These checks are made when an entry is listed: a
 subdirectory swapped for a link to a directory after that is still read
 through the link, since Rust's standard library can't open a directory
 without following one, while one swapped for a looping link is left out.
 paksmith recognizes a loop by its OS error code on Linux, Android, Apple
 platforms, the BSDs, illumos, Solaris and Windows; elsewhere a looping
 link ends the walk. An entry named like an archive that is neither a
-regular file nor a directory, a FIFO say, is left out with a notice and
-never opened. A subdirectory paksmith can't read, an entry whose type it
-can't read or a link named like an archive that it can't follow is left
-out with a notice, even when the path is longer than the platform
-allows; a link with another name that it can't follow is passed over. A
+regular file nor a directory, a FIFO say, or off Windows a link to one,
+is left out with a notice and never opened. A subdirectory paksmith
+can't read, an entry whose type it can't read or a link named like an
+archive that it can't follow is left out with a notice, even when the
+path is longer than the platform allows; a link with another name that it can't follow is passed over. A
 failure that says nothing about the entry, such as running out of file
 handles, ends the walk, as does any failure reading the root. The
 archives come back in no order; `mount_order`, above, gives them one.
