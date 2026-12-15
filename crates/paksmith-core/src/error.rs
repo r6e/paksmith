@@ -215,17 +215,19 @@ pub enum PaksmithError {
         path: String,
     },
 
-    /// An archive's mount point cannot name a virtual root.
+    /// An archive's mount point, or the one a loose container was opened
+    /// with, cannot name a virtual root.
     #[error(
         "invalid mount point `{}` in `{}`: {fault}",
         clamp_path(.mount_point),
         clamp_fs_path(.archive)
     )]
     MountPoint {
-        /// The archive that names the mount point.
+        /// The archive that names the mount point, or the loose root it
+        /// was given for.
         archive: PathBuf,
-        /// The mount point as read; paksmith's producers clamp it past
-        /// 1,024 characters.
+        /// The mount point as read or given; paksmith's producers clamp
+        /// it past 1,024 characters.
         mount_point: String,
         /// What is wrong with it.
         fault: MountPointFault,
