@@ -36,14 +36,42 @@ pub(crate) fn require_regular_file(metadata: &Metadata, path: &Path) -> crate::R
 }
 
 /// Fixtures for tests of paths that aren't regular files.
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub(crate) mod test_support {
-    use std::path::Path;
-
     /// Make a FIFO at `at`.
-    pub(crate) fn make_fifo(at: &Path) {
+    #[cfg(unix)]
+    pub(crate) fn make_fifo(at: &std::path::Path) {
         let made = std::process::Command::new("mkfifo").arg(at).status();
         assert!(made.unwrap().success(), "mkfifo {}", at.display());
+    }
+
+    /// Make a junction `name` in `dir` to `target`, a directory there. A
+    /// junction needs no privilege to make, unlike a symbolic link.
+    #[cfg(windows)]
+    pub(crate) fn make_junction(dir: &std::path::Path, name: &str, target: &str) {
+        // Relative names keep the temp path, which cmd would parse, off its command line.
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J", name, target])
+            .current_dir(dir)
+            .status()
+            .unwrap();
+        assert!(made.success(), "mklink /J failed: {made}");
+    }
+
+    /// Whether `made`, the making of a symbolic link, succeeded: false,
+    /// with a note, on a host without the privilege a symbolic link needs.
+    #[cfg(windows)]
+    pub(crate) fn symlink_made(made: std::io::Result<()>) -> bool {
+        const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
+
+        match made {
+            Ok(()) => true,
+            Err(e) if e.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD) => {
+                eprintln!("skipped symbolic links: no symbolic link privilege");
+                false
+            }
+            Err(e) => panic!("making a symbolic link failed: {e}"),
+        }
     }
 }
 
