@@ -1,6 +1,7 @@
-//! What `list`, `search`, `extract` and `verify` do today with a directory,
-//! several archive paths, a missing path, and an archive whose mount point
-//! isn't `../../../`.
+//! `list`, `search`, `extract` and `verify` over several archive paths,
+//! one archive path, a missing path, a directory, and an archive whose
+//! mount point isn't `../../../`. A test named `_today` pins what a later
+//! change alters.
 #![allow(missing_docs)]
 
 use std::path::{Path, PathBuf};
@@ -9,7 +10,10 @@ use serde_json::Value;
 use tempfile::tempdir;
 
 mod common;
-use common::{FIXTURE_AES_KEY_HEX, column, doc, fixture_path, json_run, paksmith_unpinned};
+use common::{
+    FIXTURE_AES_KEY_HEX, column, doc, file_names, fixture_path, json_run, paksmith_unpinned,
+    v5_pak_file, write_file,
+};
 
 /// A directory holding a copy of `real_v8b_multi.pak`.
 fn dir_with_a_pak() -> tempfile::TempDir {
@@ -45,28 +49,85 @@ fn extract_on_a_directory_fails_before_the_output_root_today() {
     assert!(!out.exists());
 }
 
+/// Several archive paths run as a set: rows grouped by archive, in mount
+/// order rather than argument order, a path given twice listed once.
 #[test]
-fn two_archive_paths_are_a_usage_error_today() {
-    let a = fixture_path("real_v8b_multi.pak");
-    let b = fixture_path("real_v8b_uasset.pak");
-    let root = tempdir().unwrap();
-    let out = root.path().join("out");
-    for args in [
-        vec!["list".as_ref(), a.as_os_str(), b.as_os_str()],
-        vec!["search".as_ref(), a.as_os_str(), b.as_os_str()],
-        vec![
-            "extract".as_ref(),
-            a.as_os_str(),
-            b.as_os_str(),
-            "-o".as_ref(),
-            out.as_os_str(),
-        ],
-    ] {
-        let assert = json_run(&args).code(2);
-        let stderr = String::from_utf8_lossy(&assert.get_output().stderr);
-        assert!(stderr.contains("unexpected argument"), "{stderr}");
+fn several_archive_paths_list_as_a_set_in_mount_order() {
+    let dir = tempdir().unwrap();
+    let patch = v5_pak_file(dir.path(), "a_P.pak", b"PATCH");
+    let base = v5_pak_file(dir.path(), "b.pak", b"BASE");
+    for command in ["list", "search"] {
+        let args = [command.as_ref(), patch.as_os_str(), base.as_os_str()];
+        let doc = doc(json_run(&args), 0);
+        assert_eq!(
+            file_names(&doc, "entries", Some("source")),
+            ["b.pak", "a_P.pak"]
+        );
     }
-    assert!(!out.exists());
+    let twice = ["list".as_ref(), base.as_os_str(), base.as_os_str()];
+    let listed = doc(json_run(&twice), 0);
+    assert_eq!(file_names(&listed, "entries", Some("source")), ["b.pak"]);
+}
+
+/// Several archive paths extract as a set: the patch's copy wins, and the
+/// summary names every archive.
+#[test]
+fn several_archive_paths_extract_with_the_patch_winning() {
+    let dir = tempdir().unwrap();
+    let base = v5_pak_file(dir.path(), "b.pak", b"BASE");
+    let patch = v5_pak_file(dir.path(), "a_P.pak", b"PATCH");
+    let out = dir.path().join("out");
+    let args = ["extract", "-o"].map(std::ffi::OsStr::new);
+    let paths = [out.as_os_str(), base.as_os_str(), patch.as_os_str()];
+    let summary = doc(json_run(&[&args[..], &paths[..]].concat()), 0);
+    let sources: Vec<_> = summary["sources"].as_array().unwrap().iter().collect();
+    assert_eq!(sources.len(), 2, "{summary}");
+    assert_eq!(std::fs::read(out.join("Content/x.bin")).unwrap(), b"PATCH");
+}
+
+/// One of several archive paths that won't open is left out with exit 1,
+/// or fails the run under `--fail-fast`.
+#[test]
+fn one_of_several_archive_paths_that_wont_open_is_skipped() {
+    let dir = tempdir().unwrap();
+    let good = v5_pak_file(dir.path(), "a.pak", b"A");
+    let bad = write_file(dir.path(), "b.pak", b"not a pak");
+    let args = ["list".as_ref(), good.as_os_str(), bad.as_os_str()];
+    let listed = doc(json_run(&args), 1);
+    assert_eq!(file_names(&listed, "skipped", Some("archive")), ["b.pak"]);
+    let fail_fast = [&args[..], &["--fail-fast".as_ref()]].concat();
+    let _ = assert_run_error(json_run(&fail_fast));
+}
+
+/// Several archive paths under `--game` take each archive's key from the
+/// profile by its GUID, as one archive path does.
+#[test]
+fn several_archive_paths_take_profile_keys_as_one_does() {
+    let cfg = tempdir().unwrap();
+    let dir = tempdir().unwrap();
+    let encrypted = common::v8b_with_guid("real_v8b_encrypted_index.pak", 0x11);
+    let locked = write_file(dir.path(), "a.pak", &encrypted);
+    let plain = v5_pak_file(dir.path(), "b.pak", b"B");
+    common::add_pak_path_profile(cfg.path(), "hero", "unused/*.pak");
+    let _ = common::paksmith_table(cfg.path())
+        .args([
+            "profile",
+            "key",
+            "add",
+            "hero",
+            "--key",
+            FIXTURE_AES_KEY_HEX,
+        ])
+        .args(["--guid", &"11".repeat(16)])
+        .assert()
+        .success();
+    for paths in [&[&locked][..], &[&locked, &plain]] {
+        let _ = paksmith_unpinned(cfg.path())
+            .args(["--game", "hero", "--format", "json", "list"])
+            .args(paths)
+            .assert()
+            .success();
+    }
 }
 
 #[test]

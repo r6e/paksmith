@@ -41,7 +41,7 @@ pub(crate) fn run(
         detect,
     } = selectors;
     let sources = if args.paths.is_empty() {
-        crate::profile_paks::resolve_pak_sources(None, game, detect)?
+        crate::profile_paks::resolve_pak_sources(&[], game, detect)?
     } else {
         args.paths.clone()
     };

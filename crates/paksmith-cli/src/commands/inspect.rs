@@ -106,7 +106,7 @@ pub(crate) fn run(
                 .to_string(),
         });
     }
-    let sources = crate::profile_paks::resolve_pak_sources(explicit_pak.as_deref(), game, detect)?;
+    let sources = crate::profile_paks::resolve_pak_sources(explicit_pak.as_slice(), game, detect)?;
     let pak = select_containing_pak(sources, asset, aes_key, game, detect)?;
     let ctx = crate::key_resolve::resolve_pak_context(&pak, aes_key, game, detect)?;
     let usmap = crate::mappings_resolve::resolve_usmap(

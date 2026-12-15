@@ -17,7 +17,8 @@ use crate::key_resolve::resolve_pak_context;
 pub(crate) enum Mode {
     /// One archive path: the output keeps its single-archive shape.
     Single,
-    /// A profile's archives: the output names each row's archive.
+    /// Anything else, a profile's archives or several paths: the output
+    /// names each row's archive.
     Set,
 }
 

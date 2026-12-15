@@ -301,12 +301,13 @@ only for a hash that didn't match or was zeroed in an archive whose index is
 hashed, and 2 for an archive that couldn't be opened or verified, which a
 closed stdout masks as 0 like the 1 (`SPEC.md`).
 
-Addendum (#1084): `paksmith extract` over a profile's archives leaves out
-each archive that won't open, lists it under the summary's `skipped`, and
-exits 1. With `--fail-fast`, or with an explicit path, such an archive fails
-the run with exit 2 before anything is written (`SPEC.md`). `list` and
-`search` over a profile's archives leave such an archive out the same way,
-under their document's `skipped`, and exit 1, so 4c's 0/2 codes gain a 1.
+Addendum (#1084): `paksmith extract` over a profile's archives, or over
+several archive paths, leaves out each archive that won't open, lists it
+under the summary's `skipped`, and exits 1. With `--fail-fast`, or with one
+explicit archive path, such an archive fails the run with exit 2 before
+anything is written (`SPEC.md`). `list` and `search` over such a set leave
+an archive out the same way, under their document's `skipped`, and exit 1,
+so 4c's 0/2 codes gain a 1.
 
 **Goal:** Complete the CLI command surface — add `extract` and `search` — making paksmith a fully scriptable tool for batch operations. (`list` and `inspect` already ship; `inspect` dumps the full property tree + typed export data as JSON.)
 

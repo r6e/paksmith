@@ -12,9 +12,9 @@ use std::path::{Component, Path, PathBuf};
 
 use paksmith_core::PaksmithError;
 
-/// Resolve the archives a command operates on: the explicit pak path
-/// verbatim, or (when absent) the selected profile's expanded
-/// `pak_paths`.
+/// Resolve the archives a command operates on: the explicit pak paths in
+/// [`paksmith_core::container::mount_order`], each once, or (when there are
+/// none) the selected profile's expanded `pak_paths`.
 ///
 /// # Errors
 ///
@@ -22,12 +22,15 @@ use paksmith_core::PaksmithError;
 /// id, detection 0/many, no patterns), plus expansion failures from
 /// [`expand_patterns`].
 pub(crate) fn resolve_pak_sources(
-    explicit: Option<&Path>,
+    explicit: &[PathBuf],
     game: Option<&str>,
     detect: Option<&Path>,
 ) -> paksmith_core::Result<Vec<PathBuf>> {
-    if let Some(p) = explicit {
-        return Ok(vec![p.to_path_buf()]);
+    if !explicit.is_empty() {
+        let mut paths = explicit.to_vec();
+        paksmith_core::container::mount_order(&mut paths);
+        paths.dedup();
+        return Ok(paths);
     }
     let sel = paksmith_core::profile::resolve::profile_pak_patterns(game, detect)?;
     expand_patterns(&sel.id, &sel.patterns, detect)
@@ -351,7 +354,7 @@ mod tests {
     fn explicit_path_bypasses_profiles_entirely() {
         // resolve_pak_sources with an explicit path never touches the
         // store — a nonexistent profile setup cannot interfere.
-        let got = resolve_pak_sources(Some(Path::new("/x/y.pak")), None, None).unwrap();
+        let got = resolve_pak_sources(&[PathBuf::from("/x/y.pak")], None, None).unwrap();
         assert_eq!(got, vec![PathBuf::from("/x/y.pak")]);
     }
 }
