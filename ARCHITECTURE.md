@@ -93,9 +93,10 @@ The load-bearing library. All format knowledge, parsing logic, and data models l
     followed, and on Windows following it can contact its target, a UNC
     share included. A read refuses, as `LooseEntry`, a file gone,
     resized or, on unix by device and inode, replaced since the listing,
-    past the 8 GiB cap or, read whole off 64-bit, past `usize`, and
-    writes no more than the listed size, reading one byte past it at
-    most to see that the file grew.
+    past the 8 GiB cap or, read whole off 64-bit, past `usize`, writes
+    no more than the listed size, reading one byte past it at most to
+    see that the file grew, and can take a read budget, as a pak reader
+    can.
 - `asset/` — UAsset deserialization. The structural header parser
   (`PackageSummary`, `NameTable` with dual CityHash16 trailer,
   `ImportTable`, `ExportTable`, and the `AssetContext` bundle threaded

@@ -144,7 +144,9 @@ pub enum PakSeam {
     /// Surfaces as [`crate::error::IndexParseFault::AllocationFailed`]
     /// with `context: AllocationContext::ByPathKeyBytes`.
     ByPathKey,
-    /// `PakReader::with_read_budget`'s count of reads per entry (#848).
+    /// A budgeted reader's count of reads per entry, from
+    /// `PakReader::with_read_budget` (#848) or
+    /// `LooseOptions::with_read_budget`.
     /// Surfaces as [`crate::error::IndexParseFault::AllocationFailed`]
     /// with `context: AllocationContext::EntryReadCounts`.
     EntryReadCounts,
@@ -168,7 +170,8 @@ pub enum PakSeam {
     /// [`crate::error::IndexParseFault::AllocationFailed`] with
     /// `context: AllocationContext::MountedSetPathBytes`.
     MountedSetPathBytes,
-    /// A loose listing's room in its index for each file it keeps,
+    /// A loose listing's room in its index for each file it keeps, and a
+    /// loose read budget's scratch of the listed files' identities,
     /// through `crate::error::check_index_reserve`. Surfaces as
     /// [`crate::error::IndexParseFault::AllocationFailed`] with
     /// `context: AllocationContext::LooseIndex`.

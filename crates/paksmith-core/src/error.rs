@@ -189,13 +189,17 @@ pub enum PaksmithError {
     },
 
     /// The pak index is malformed, allocation-bombed, or otherwise
-    /// rejects parsing, or a budgeted reader
+    /// rejects parsing, or a pak reader's read budget
     /// ([`PakReader::with_read_budget`](crate::container::pak::PakReader::with_read_budget))
-    /// refuses a read or can't reserve its read counts, or
+    /// refuses a read, or a pak's or a loose container's
+    /// ([`LooseOptions::with_read_budget`](crate::container::LooseOptions::with_read_budget))
+    /// can't reserve its read counts, or
     /// [`MountedSet::winning_paths`](crate::container::MountedSet::winning_paths)
     /// can't reserve its winner lists, virtual paths or served-path set, or
     /// [`open_loose`](crate::container::open_loose) can't reserve its index
-    /// (`AllocationContext::LooseIndex`). The structured
+    /// (`AllocationContext::LooseIndex`). A loose container's budget
+    /// refuses a read as [`PaksmithError::LooseEntry`] with
+    /// [`LooseEntryFault::ReadBudget`] instead. The structured
     /// `fault` carries category-specific detail so consumers can match
     /// exhaustively rather than substring-scanning a `String` reason; the
     /// [`Display`] impl on [`IndexParseFault`] reproduces the same
@@ -1488,6 +1492,14 @@ pub enum LooseEntryFault {
         /// The I/O error.
         source: io::Error,
     },
+    /// The container's read budget refused the read: a third read of the
+    /// entry, or a first whose charge would pass the budget's bytes.
+    #[error("refused by the read budget: {fault}")]
+    ReadBudget {
+        /// The bound the read would pass, as a pak's read budget reports
+        /// it; boxed to keep [`PaksmithError`] small.
+        fault: Box<IndexParseFault>,
+    },
 }
 
 impl LooseEntryFault {
@@ -1508,6 +1520,9 @@ impl LooseEntryFault {
             },
             Self::Unreadable { source } => Self::Unreadable {
                 source: replay_io(source),
+            },
+            Self::ReadBudget { fault } => Self::ReadBudget {
+                fault: fault.clone(),
             },
         }
     }
@@ -1743,8 +1758,8 @@ pub enum WireField {
     /// [`PayloadLedger`](crate::container::PayloadLedger) has charged,
     /// including the entry that took the total past its budget.
     PayloadExtentTotal,
-    /// Per-entry: reads of an entry a pak reader's read budget has
-    /// admitted, including the one it refuses.
+    /// Per-entry: reads of an entry a budgeted reader's (pak or loose)
+    /// read budget has admitted, including the one it refuses.
     EntryReads,
     /// Per-entry: byte size of an FPakEntry record. An in-data copy whose
     /// parse needs bytes past its index record's size is a
@@ -1907,7 +1922,7 @@ pub enum AllocationContext {
     DedupSurvivorFlags,
     /// One surviving filename copied as its `by_path` lookup key.
     ByPathKeyBytes,
-    /// A pak reader's read budget's count of reads, one per entry.
+    /// A budgeted reader's (pak or loose) count of reads, one per entry.
     EntryReadCounts,
     /// `MountedSet::winning_paths`' per-mount path lists and its set of
     /// paths a later mount already serves.
@@ -6024,9 +6039,10 @@ pub enum MappingsParseFault {
 ///
 /// `seam`: names the [`crate::seams::PakSeam`] variant paired with
 /// this reservation. Mandatory (no `Option`) — every helper-routed
-/// allocation is structurally bound to one of the 12 helper-routed
+/// allocation is structurally bound to one of the 13 helper-routed
 /// [`crate::seams::PakSeam`] variants (the index parser's, a read
-/// budget's read counts, and a mounted set's winner lists). Armed from
+/// budget's read counts, a loose read budget's identity scratch, and a
+/// mounted set's winner lists). Armed from
 /// integration tests via `crate::testing::oom::arm_at`; the seam
 /// check is `__test_utils`-gated and production builds discard the
 /// dispatch.
@@ -6044,7 +6060,9 @@ pub enum MappingsParseFault {
 ///   lists, `discover.rs::Loose::file`'s `LooseIndex`) reserve one slot
 ///   per push with `try_reserve`, so growth stays amortized, through
 ///   [`check_index_reserve`]. The same context's outer list goes
-///   through this helper, so `MountedSetWinners` takes both routes.
+///   through this helper, so `MountedSetWinners` takes both routes, and
+///   a loose read budget's identity scratch reserves `LooseIndex`
+///   through it, so `LooseIndex` does too.
 /// - **String receivers** (`path_hash.rs` FDI full-path, `mod.rs`
 ///   `by_path` keys) go through [`try_index_string`]; this helper
 ///   specializes on `Vec<T>`.
@@ -6068,8 +6086,8 @@ pub enum MappingsParseFault {
 /// partial function. Those direct-call variants never reach this
 /// helper, and neither do `FdiFullPath` and `ByPathKey` (through
 /// [`try_index_string`]) or `DedupTracker`, `ByPathLookup`,
-/// `MountedSetPathBytes`, `LooseIndex`, `FstringUtf16` and `FstringUtf8` (through
-/// [`check_index_reserve`] directly), so the remaining 12 helper-routed
+/// `MountedSetPathBytes`, `FstringUtf16` and `FstringUtf8` (through
+/// [`check_index_reserve`] directly), so the remaining 13 helper-routed
 /// variants do pair 1:1 with their contexts — but the structural binding lives in
 /// [`crate::seams::PakSeam`]'s per-variant doc-comments rather than
 /// a `const fn` accessor. Future cleanup path: split `PakSeam` into
@@ -7018,6 +7036,18 @@ mod tests {
                 },
                 "unreadable: denied",
             ),
+            (
+                LooseEntryFault::ReadBudget {
+                    fault: Box::new(IndexParseFault::BoundsExceeded {
+                        field: WireField::EntryReads,
+                        value: 3,
+                        limit: 2,
+                        unit: BoundsUnit::Items,
+                        path: None,
+                    }),
+                },
+                "refused by the read budget: entry_reads 3 exceeds maximum 2 items",
+            ),
         ];
         for (fault, want) in cases {
             assert_eq!(fault.to_string(), want);
@@ -7071,6 +7101,15 @@ mod tests {
                 found: 5,
             }),
             entry(LooseEntryFault::TooLarge { size: 9, cap: 8 }),
+            entry(LooseEntryFault::ReadBudget {
+                fault: Box::new(IndexParseFault::BoundsExceeded {
+                    field: WireField::PayloadExtentTotal,
+                    value: 4,
+                    limit: 3,
+                    unit: BoundsUnit::Bytes,
+                    path: Some("a".into()),
+                }),
+            }),
         ];
         for err in &errors {
             let replayed = err.replay();

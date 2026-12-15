@@ -147,8 +147,9 @@ pub fn max_uncompressed_entry_bytes() -> u64 {
 pub use crate::codec::max_zstd_block_expansion_ratio;
 
 /// The reads of one entry a [`PakReader::with_read_budget`] reader
-/// admits. Exposed to tests via [`max_reads_per_entry`].
-const MAX_READS_PER_ENTRY: u8 = 2;
+/// admits. Tests in `container` read it directly; tests outside the
+/// crate use [`max_reads_per_entry`], behind `__test_utils`.
+pub(super) const MAX_READS_PER_ENTRY: u8 = 2;
 
 /// Test-only accessor for `MAX_READS_PER_ENTRY`, gated behind the
 /// `__test_utils` feature like [`max_uncompressed_entry_bytes`].
