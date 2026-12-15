@@ -1,7 +1,7 @@
 # Companion file resolution
 
 > How paksmith locates the `.uexp` and `.ubulk` siblings of a `.uasset`
-> across loose files, pak entries, and IoStore chunks (planned).
+> across pak entries, loose files, and IoStore chunks (planned).
 
 ## Overview
 
@@ -26,9 +26,10 @@ Paksmith implements four resolution flows:
 2. **Pak archive** — caller provides a `PakReader` and a virtual path to a
    `.uasset` entry; paksmith derives sibling virtual paths and looks them
    up in the pak index.
-3. **Loose filesystem** *(planned)* — caller provides a `.uasset` path on
-   disk; paksmith reads the file and probes for sibling files with the
-   same prefix and the `.uexp` / `.ubulk` extensions.
+3. **Loose filesystem** — caller opens a directory with `open_loose` and
+   mounts it in a set; the package then resolves as in the mounted-set
+   flow, the directory's listing standing in for an index (see
+   §*Variants*).
 4. **Mounted set** — caller provides a `MountedSet`, the `Mount` that
    serves the package and the package's virtual path; paksmith takes the
    `.uasset` from that mount and each companion it lacks from the
@@ -45,14 +46,14 @@ predicate on per-export `serial_offset + serial_size` extending past
 table, the `derive_companion_path` path-derivation rules (case-insensitive
 `.uasset` suffix strip with stem-casing preservation), the pak-archive
 resolution flow with `.ubulk` probe-only behavior, the mounted-set
-flow, and the
-loose-filesystem + IoStore flows declared planned (see §*Variants*).
+flow with loose directories in it, and the IoStore flow declared
+planned (see §*Variants*).
 
 **Paksmith parser status: `complete`.** Phase 2e (Tasks 3, 4)
 deliverable for the in-memory + pak-archive flows, with the
 mounted-set flow added for #1084; ships as part of
-`paksmith-core/src/asset/package.rs`. The loose-filesystem flow is
-planned but not yet implemented; the IoStore flow is Phase 8 (per
+`paksmith-core/src/asset/package.rs`. Loose files take the mounted-set
+flow through `container::open_loose`; the IoStore flow is Phase 8 (per
 [`../container/iostore-utoc.md`](../container/iostore-utoc.md)).
 
 ## Versions
@@ -198,17 +199,18 @@ converts it (a streamed static mesh to `.glb`).
 
 ## Variants
 
-### Loose filesystem flow (planned)
+### Loose filesystem flow
 
-Paksmith does not yet expose `Package::read_from_path` for loose-file
-input. When it lands, the resolution will mirror the pak flow:
-
-1. Read the `.uasset` file.
-2. Derive sibling paths via `derive_companion_path`.
-3. For each sibling: probe with `std::fs::metadata`; on success, read.
-4. Hand the buffers to `Package::read_from`.
-
-The four-state table applies identically.
+A directory opened with `open_loose`
+([`../container/loose-files.md`](../container/loose-files.md)) is a
+mount like any archive, its listing taken once at open, so the
+mounted-set flow applies unchanged: the owner's own `.uexp` comes first,
+and a companion the listing lacks comes from the set. A companion the
+listing holds but the disk no longer does fails the read with
+`LooseEntry` rather than reading as absent, so the set never pairs the
+owner with another mount's copy. A companion left out of the listing,
+a link or an unportable name, still falls through to the set; the
+open's notice names it. The four-state table applies identically.
 
 ### IoStore flow (planned)
 
@@ -269,11 +271,10 @@ index a virtual path and, by default, finds a package's `.ubulk` and
 
 **Parser module:** `crates/paksmith-core/src/asset/package.rs`.
 
-**Status:** `complete` for the in-scope flows (in-memory, pak-archive
-and mounted set).
-The loose-filesystem and IoStore flows are explicitly out-of-scope
-for this doc family — loose-filesystem is planned but unscheduled;
-IoStore lives under Phase 8. The `complete` status reflects
+**Status:** `complete` for the in-scope flows (in-memory, pak-archive,
+mounted set, and loose files through a mounted set).
+The IoStore flow is explicitly out-of-scope for this doc family; it
+lives under Phase 8. The `complete` status reflects
 coverage of the surface this doc claims, consistent with the
 inventory and the doc-level status block.
 
@@ -309,7 +310,7 @@ inventory and the doc-level status block.
 - In-memory flow + four-state detection: `docs/plans/phase-2e-companion-files.md`
   (Task 3 — Phase 2e PR #316).
 - Pak-archive flow: same plan (Task 4 — Phase 2e PR #317).
-- Loose-filesystem flow: not yet planned.
+- Loose-filesystem flow: #1084 (`container/loose.rs`).
 - IoStore flow: `docs/plans/ROADMAP.md` Phase 8.
 
 ## References

@@ -876,7 +876,8 @@ A `.uexp` that only a patch ships is used only when the base archive's
 `.uasset` needs a `.uexp` and its own archive has none; otherwise it
 changes nothing. See
 [`../asset/companion-resolution.md`](../asset/companion-resolution.md)'s
-*Across mounted archives*.
+*Across mounted archives*. To rank a directory of loose files below the
+archives, mount it first in the set ([`loose-files.md`](loose-files.md)).
 
 ### Finding archives in a directory
 
@@ -891,7 +892,7 @@ path holds `Binaries\ThirdParty\CEF` (case ignored),
 last are written with `\`, so they match only paths that use it. A
 `.uproject` file at the top makes the search recursive and stops any
 container from being registered, the directory then being read as loose
-files. FModel
+files ([`loose-files.md`](loose-files.md)). FModel
 builds every local provider with `SearchOption.AllDirectories`, so it
 finds archives in subdirectories such as `Paks/~mods`[^21]. retoc reads
 only the directory's own entries, keeps a name whose extension is
