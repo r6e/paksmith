@@ -193,7 +193,9 @@ pub enum PaksmithError {
     /// ([`PakReader::with_read_budget`](crate::container::pak::PakReader::with_read_budget))
     /// refuses a read or can't reserve its read counts, or
     /// [`MountedSet::winning_paths`](crate::container::MountedSet::winning_paths)
-    /// can't reserve its winner lists, virtual paths or served-path set. The structured
+    /// can't reserve its winner lists, virtual paths or served-path set, or
+    /// a loose listing can't reserve its index
+    /// (`AllocationContext::LooseIndex`). The structured
     /// `fault` carries category-specific detail so consumers can match
     /// exhaustively rather than substring-scanning a `String` reason; the
     /// [`Display`] impl on [`IndexParseFault`] reproduces the same
@@ -6037,10 +6039,10 @@ pub enum MappingsParseFault {
 ///   map pass it to [`check_index_reserve`], and the PHI map's stays
 ///   inline.
 /// - **Growing lists** (`mounted.rs::MountedSetWinners`' winner
-///   lists) reserve one slot per push with `try_reserve`, so growth
-///   stays amortized, through [`check_index_reserve`]. The same
-///   context's outer list goes through this helper, so
-///   `MountedSetWinners` takes both routes.
+///   lists, `discover.rs::Loose::file`'s `LooseIndex`) reserve one slot
+///   per push with `try_reserve`, so growth stays amortized, through
+///   [`check_index_reserve`]. The same context's outer list goes
+///   through this helper, so `MountedSetWinners` takes both routes.
 /// - **String receivers** (`path_hash.rs` FDI full-path, `mod.rs`
 ///   `by_path` keys) go through [`try_index_string`]; this helper
 ///   specializes on `Vec<T>`.
@@ -6064,7 +6066,7 @@ pub enum MappingsParseFault {
 /// partial function. Those direct-call variants never reach this
 /// helper, and neither do `FdiFullPath` and `ByPathKey` (through
 /// [`try_index_string`]) or `DedupTracker`, `ByPathLookup`,
-/// `MountedSetPathBytes`, `FstringUtf16` and `FstringUtf8` (through
+/// `MountedSetPathBytes`, `LooseIndex`, `FstringUtf16` and `FstringUtf8` (through
 /// [`check_index_reserve`] directly), so the remaining 12 helper-routed
 /// variants do pair 1:1 with their contexts — but the structural binding lives in
 /// [`crate::seams::PakSeam`]'s per-variant doc-comments rather than
@@ -6092,7 +6094,8 @@ pub(crate) fn try_reserve_index<T>(
 /// FString reads call it with the shared decoder's reservation, and
 /// `PakIndex::from_entries` with its hash tables', and
 /// `MountedSet::winning_paths` with its winner lists', virtual paths' and
-/// served-path set's.
+/// served-path set's, and a loose listing (`discover.rs::Loose::file`)
+/// with its index's.
 pub(crate) fn check_index_reserve(
     reserve: Result<(), std::collections::TryReserveError>,
     count: usize,
