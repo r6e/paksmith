@@ -83,18 +83,19 @@ The load-bearing library. All format knowledge, parsing logic, and data models l
     touching its target; the files come out sorted by path bytes.
   - `container/loose.rs` — `open_loose`, `LooseOptions` and
     `OpenedLoose`: a directory of loose cooked files as a container,
-    listed once and eagerly. Off Windows the listing's stat of a link's
-    target can reach outside the root, a network mount included,
-    trigger an automount, block, or end the open as `LooseListing`
-    when it fails in a way that says nothing about the link; on Windows
-    the listing classifies a link without touching its target. A
-    directory swapped for a link while the listing runs, or a link
-    swapped in before a read's open, is followed, and on Windows
-    following it can contact its target, a UNC share included. A read
-    refuses, as `LooseEntry`, a file gone, resized or, on unix by device
-    and inode, replaced since the listing, past the 8 GiB cap or, read
-    whole off 64-bit, past `usize`, and writes no more than the listed
-    size, reading one byte past it at most to see that the file grew.
+    listed once and eagerly, at an optional mount point. Off Windows
+    the listing's stat of a link's target can reach outside the root, a
+    network mount included, trigger an automount, block, or end the
+    open as `LooseListing` when it fails in a way that says nothing
+    about the link; on Windows the listing classifies a link without
+    touching its target. A directory swapped for a link while the
+    listing runs, or a link swapped in before a read's open, is
+    followed, and on Windows following it can contact its target, a UNC
+    share included. A read refuses, as `LooseEntry`, a file gone,
+    resized or, on unix by device and inode, replaced since the listing,
+    past the 8 GiB cap or, read whole off 64-bit, past `usize`, and
+    writes no more than the listed size, reading one byte past it at
+    most to see that the file grew.
 - `asset/` — UAsset deserialization. The structural header parser
   (`PackageSummary`, `NameTable` with dual CityHash16 trailer,
   `ImportTable`, `ExportTable`, and the `AssetContext` bundle threaded
