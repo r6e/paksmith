@@ -1097,7 +1097,10 @@ impl Package {
     /// bulk-data resolution actually needs them. A read that a
     /// [`PakReader::with_read_budget`](crate::container::pak::PakReader::with_read_budget)
     /// reader's budget refuses, a companion's during the parse included,
-    /// ends the package read with that fault.
+    /// ends the package read with that fault, as does a
+    /// [`LooseOptions::with_read_budget`](crate::container::LooseOptions::with_read_budget)
+    /// container's refusal, a [`PaksmithError::LooseEntry`] with
+    /// [`LooseEntryFault::ReadBudget`](crate::error::LooseEntryFault::ReadBudget).
     ///
     /// See [`Self::read_from_reader_with`] to also supply a profile's
     /// engine-version hint (#656).
@@ -2538,6 +2541,46 @@ mod tests {
                         ..
                     },
                 } if p == "m.ubulk"
+            ),
+            "got: {err:?}"
+        );
+    }
+
+    /// Unix only: a package read over a budgeted loose container ends
+    /// with the budget's refusal of a mesh's parse-time `.ubulk` read.
+    /// The `.ubulk` is a hard link to the `.uasset`, one file the budget
+    /// holds once, so its charge takes the total past the tree's bytes;
+    /// an unbudgeted container reads the package.
+    #[cfg(unix)]
+    #[test]
+    fn a_budgeted_loose_companion_refusal_fails_the_package_read() {
+        use crate::container::{LooseOptions, open_loose};
+        use crate::error::{IndexParseFault, LooseEntryFault, WireField};
+
+        let root = tempfile::tempdir().unwrap();
+        let uasset = root.path().join("m.uasset");
+        std::fs::write(&uasset, streamed_meshes(64, [0, 0])).unwrap();
+        std::fs::hard_link(&uasset, root.path().join("m.ubulk")).unwrap();
+        let read = |options: LooseOptions| {
+            let opened = open_loose(root.path(), &options).unwrap();
+            Package::read_from_reader(opened.mount.reader(), "m.uasset", None)
+        };
+        let _read = read(LooseOptions::new()).unwrap();
+        let err = read(LooseOptions::new().with_read_budget()).unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                PaksmithError::LooseEntry {
+                    path,
+                    fault: LooseEntryFault::ReadBudget { fault },
+                    ..
+                } if path == "m.ubulk" && matches!(
+                    **fault,
+                    IndexParseFault::BoundsExceeded {
+                        field: WireField::PayloadExtentTotal,
+                        ..
+                    }
+                )
             ),
             "got: {err:?}"
         );

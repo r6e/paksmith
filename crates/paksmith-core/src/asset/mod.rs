@@ -926,13 +926,13 @@ pub fn max_decode_warnings() -> u64 {
 /// one as `io::ErrorKind::OutOfMemory`, a loose file's read among them),
 /// a refused
 /// [`AssetContext::charge_derived`], or a read the archive's read budget
-/// refuses ([`crate::container::pak::PakReader::with_read_budget`]). Other
-/// caps that refuse before allocating, and the bulk-read budgets, degrade.
+/// refuses ([`crate::container::pak::PakReader::with_read_budget`]), or a
+/// loose container's. Other caps that refuse before allocating, and the
+/// bulk-read budgets, degrade.
 pub(crate) fn ends_package_read(err: &crate::PaksmithError) -> bool {
     use crate::PaksmithError as E;
     use crate::error::{
         AssetParseFault as A, DecompressionFault as D, IndexParseFault as I, LooseEntryFault,
-        OverflowSite, WireField,
     };
     match err {
         E::AssetParse {
@@ -940,16 +940,7 @@ pub(crate) fn ends_package_read(err: &crate::PaksmithError) -> bool {
             ..
         }
         | E::InvalidIndex {
-            fault:
-                I::AllocationFailed { .. }
-                | I::BoundsExceeded {
-                    field: WireField::PayloadExtentTotal | WireField::EntryReads,
-                    ..
-                }
-                | I::U64ArithmeticOverflow {
-                    operation: OverflowSite::PayloadExtentTotal,
-                    ..
-                },
+            fault: I::AllocationFailed { .. },
         }
         | E::Decompression {
             fault:
@@ -960,6 +951,11 @@ pub(crate) fn ends_package_read(err: &crate::PaksmithError) -> bool {
                 | D::BlockContextUnavailable { .. },
             ..
         } => true,
+        E::InvalidIndex { fault } => refused_by_a_read_budget(fault),
+        E::LooseEntry {
+            fault: LooseEntryFault::ReadBudget { fault },
+            ..
+        } => refused_by_a_read_budget(fault),
         E::Io(source)
         | E::LooseEntry {
             fault: LooseEntryFault::Unreadable { source },
@@ -967,6 +963,23 @@ pub(crate) fn ends_package_read(err: &crate::PaksmithError) -> bool {
         } => source.kind() == std::io::ErrorKind::OutOfMemory,
         _ => false,
     }
+}
+
+/// Whether `fault` is a read budget's refusal: a read past the entry's
+/// count, or a charge past the budget's bytes.
+fn refused_by_a_read_budget(fault: &crate::error::IndexParseFault) -> bool {
+    use crate::error::{IndexParseFault as I, OverflowSite, WireField};
+
+    matches!(
+        fault,
+        I::BoundsExceeded {
+            field: WireField::PayloadExtentTotal | WireField::EntryReads,
+            ..
+        } | I::U64ArithmeticOverflow {
+            operation: OverflowSite::PayloadExtentTotal,
+            ..
+        }
+    )
 }
 
 /// Running total of the bytes charged by
@@ -1276,6 +1289,20 @@ mod ends_package_read_tests {
         }
     }
 
+    /// A loose container's read budget refusing a read at `field`.
+    fn loose_budget(field: WireField) -> PaksmithError {
+        let PaksmithError::InvalidIndex { fault } = bounds_exceeded(field) else {
+            unreachable!("bounds_exceeded gives an index fault");
+        };
+        PaksmithError::LooseEntry {
+            root: "Mods".into(),
+            path: "a.ubulk".into(),
+            fault: crate::error::LooseEntryFault::ReadBudget {
+                fault: Box::new(fault),
+            },
+        }
+    }
+
     #[test]
     fn ends_package_read_matches_out_of_memory_and_the_budgets() {
         let ends = [
@@ -1328,6 +1355,8 @@ mod ends_package_read_tests {
             }),
             PaksmithError::Io(std::io::Error::from(std::io::ErrorKind::OutOfMemory)),
             loose_unreadable(std::io::ErrorKind::OutOfMemory),
+            loose_budget(WireField::EntryReads),
+            loose_budget(WireField::PayloadExtentTotal),
         ];
         for err in &ends {
             assert!(ends_package_read(err), "{err:?}");
@@ -1390,6 +1419,7 @@ mod ends_package_read_tests {
             }),
             PaksmithError::Io(std::io::Error::other("disk")),
             loose_unreadable(std::io::ErrorKind::PermissionDenied),
+            loose_budget(WireField::UncompressedSize),
             PaksmithError::EntryNotFound {
                 path: "a.ubulk".into(),
             },
