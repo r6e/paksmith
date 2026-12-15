@@ -10,12 +10,21 @@ use crate::output::OutputFormat;
 pub(crate) struct ListArgs {
     /// Path to .pak file. Optional when `--game`/`--detect` selects a
     /// profile with `pak_paths` patterns — then every matching archive
-    /// is listed.
+    /// is listed, and one that won't open is left out: it is logged as a
+    /// warning, listed under `skipped`, and the run exits 1. When none
+    /// opens, the run fails with the first one's error.
     pub(crate) path: Option<PathBuf>,
 
     /// Filter entries by glob pattern
     #[arg(long)]
     pub(crate) filter: Option<String>,
+
+    /// With a profile's archives, fail the run on the first one that won't
+    /// open instead of leaving it out, and on one the profile has no key
+    /// for even when its index isn't encrypted. An explicit pak path
+    /// always fails this way.
+    #[arg(long)]
+    pub(crate) fail_fast: bool,
 }
 
 pub(crate) fn run(
@@ -27,6 +36,7 @@ pub(crate) fn run(
     let pattern = crate::path_util::compile_opt_glob_arg("--filter", args.filter.as_deref())?;
     let run = EntryRun {
         positionals: args.path.as_slice(),
+        fail_fast: args.fail_fast,
         selectors,
     };
     run.print(format, quiet, |e| {

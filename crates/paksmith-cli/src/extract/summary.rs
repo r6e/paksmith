@@ -5,7 +5,7 @@ use std::io::{self, Write};
 use serde::Serialize;
 
 use crate::archive_set::SkippedRecord;
-use crate::output::{ResolvedFormat, sanitize_for_display, write_json};
+use crate::output::{ResolvedFormat, sanitize_for_display, write_json, write_skipped};
 
 #[derive(Debug, Clone)]
 pub(crate) enum EntryOutcome {
@@ -170,16 +170,7 @@ impl ExtractSummary {
                         sanitize_for_display(&f.error)
                     )?;
                 }
-                for s in &self.skipped {
-                    writeln!(
-                        w,
-                        "  SKIPPED {}: {}: {}",
-                        sanitize_for_display(&s.archive),
-                        s.reason,
-                        sanitize_for_display(&s.error)
-                    )?;
-                }
-                Ok(())
+                write_skipped(w, &self.skipped, "  ")
             }
         }
     }

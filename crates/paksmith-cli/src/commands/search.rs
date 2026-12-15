@@ -16,7 +16,8 @@ use crate::search::Predicates;
 pub(crate) struct SearchArgs {
     /// Path to the .pak file. Optional when `--game`/`--detect` selects
     /// a profile with `pak_paths` patterns — then every matching
-    /// archive is searched.
+    /// archive is searched, and one that won't open is left out as
+    /// `list` leaves it out.
     pub(crate) pak: Option<PathBuf>,
 
     /// Match entries whose file extension is any of these (repeatable,
@@ -44,6 +45,11 @@ pub(crate) struct SearchArgs {
     /// Maximum uncompressed size (e.g. `10MB`).
     #[arg(long, value_name = "SIZE")]
     pub(crate) max_size: Option<String>,
+
+    /// With a profile's archives, fail the run on the first one that won't
+    /// open, as `list --fail-fast` does.
+    #[arg(long)]
+    pub(crate) fail_fast: bool,
 }
 
 pub(crate) fn run(
@@ -57,6 +63,7 @@ pub(crate) fn run(
 
     let run = EntryRun {
         positionals: args.pak.as_slice(),
+        fail_fast: args.fail_fast,
         selectors,
     };
     run.print(format, quiet, |e| predicates.matches(e))
