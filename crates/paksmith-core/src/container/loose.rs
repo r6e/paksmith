@@ -87,8 +87,9 @@ pub struct OpenedLoose {
     /// The container, at the virtual root its mount point names.
     pub mount: Mount,
     /// A notice for each entry left out of the listing, sorted by path.
-    /// A `.pak`, `.utoc` or `.ucas` is a container, not an entry, and has
-    /// none; [`open_loose`] says which notices a directory left out keeps.
+    /// A regular `.pak`, `.utoc` or `.ucas` file is a container, not an
+    /// entry, and has none; [`open_loose`] says which notices a directory
+    /// left out keeps.
     pub skipped: Vec<DiscoverNotice>,
 }
 

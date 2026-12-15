@@ -133,7 +133,9 @@ pub struct DiscoveredArchives {
     /// ASCII case ignored, as the root joined with the names on disk. Off
     /// Windows a symbolic link to a regular file is listed at its own
     /// path, so a link and its target may both be listed: `dedup` doesn't
-    /// collapse them. In no particular order: sort them with
+    /// collapse them. On Windows one whose name Win32 reads otherwise is
+    /// left out (see [`DiscoverReason::UnportableName`]). In no
+    /// particular order: sort them with
     /// [`mount_order`](super::mount_order), then `dedup`, before opening
     /// them.
     pub archives: Vec<PathBuf>,
@@ -141,7 +143,8 @@ pub struct DiscoveredArchives {
     /// `utoc`, ASCII case ignored, so `.o.utoc` too), which this version
     /// finds but can't read yet. Off Windows a symbolic link to a regular
     /// file is listed at its own path, so a link and its target may both
-    /// be listed. Sorted by path. Not left out for a fault.
+    /// be listed, and on Windows one whose name Win32 reads otherwise is
+    /// left out. Sorted by path. Not left out for a fault.
     pub unsupported: Vec<PathBuf>,
     /// A notice for each entry left out, sorted by path.
     pub skipped: Vec<DiscoverNotice>,
@@ -164,10 +167,12 @@ pub enum DiscoverReason {
     /// socket or device), or, off Windows, a link to one.
     ///
     /// It is also given for an entry that changed type after it was
-    /// listed: on Windows, by either walk, for one listed as a link that
-    /// is no longer one, and by a loose-file listing for one listed as a
+    /// listed: on Windows for one listed as a link that is no longer one,
+    /// by a loose-file listing whatever it is now and by
+    /// [`discover_archives`] when it is now a directory or is named like
+    /// an archive; and by a loose-file listing for one listed as a
     /// regular file that is no longer one when it is stat'd.
-    /// [`discover_archives`] gives it otherwise only for an entry named
+    /// [`discover_archives`] otherwise gives it only for an entry named
     /// like an archive.
     NotARegularFile,
     /// The entry is a symbolic link that names a file: by its target off
@@ -178,15 +183,17 @@ pub enum DiscoverReason {
     /// [`discover_archives`] gives it only on Windows, where it keeps no
     /// link, for one named like an archive.
     SymlinkedFile,
-    /// The entry's name isn't valid UTF-8, holds a `\` (on unix) or a
-    /// `:`, ends in `.` or a space, or is a Win32 device name (see
-    /// [`is_dos_device_name`](super::is_dos_device_name)), so it can't
-    /// name a loose-file entry the same way on every platform. On Windows
-    /// a trailing `.` or space is dropped, so `d.` names `d`; a `:` makes
-    /// `C:a` drive-relative and `a:b` an alternate data stream; and `NUL`
-    /// or `con.uasset` can open a device. [`discover_archives`] gives it
-    /// only on Windows, for any entry whose name has a `:`, ends in `.`
-    /// or a space, or is a device name.
+    /// The entry's name holds a `:`, ends in `.` or a space, or is a
+    /// Win32 device name (see
+    /// [`is_dos_device_name`](super::is_dos_device_name)), which Win32
+    /// reads as another file or a device: a trailing `.` or space is
+    /// dropped, so `d.` names `d`; a `:` makes `C:a` drive-relative and
+    /// `a:b` an alternate data stream; and `NUL` or `con.uasset` can open
+    /// a device. A loose-file listing gives it for these on every
+    /// platform, so a tree lists the same everywhere, and also for a name
+    /// that isn't valid UTF-8 or, on unix, holds a `\`.
+    /// [`discover_archives`] gives it only on Windows, where these names
+    /// alias.
     UnportableName,
 }
 
@@ -243,7 +250,10 @@ impl DiscoverNotice {
 /// listed at the link's path, its target stat'd to learn what it names;
 /// that stat can reach outside the root, a network mount included. On
 /// Windows no link found while listing is followed or kept: each is
-/// classified by its own type without its target being touched, and a
+/// classified by its own type without its target being touched, a link
+/// being a name-surrogate reparse point (a symbolic link or a junction;
+/// any other reparse point, such as a cloud-files placeholder, is taken
+/// as the file or directory it presents), and a
 /// file symbolic link named like an archive is left out with a
 /// [`DiscoverReason::SymlinkedFile`] notice. A link to a directory, or a
 /// junction, found while listing is not descended but left out with a
@@ -473,11 +483,11 @@ impl Rules for Discover {
 }
 
 /// Whether Win32 would read `path`'s own name as another entry's or a
-/// device's, as [`aliases_on_windows`] decides; a name that isn't
+/// device's, as [`name_aliases_on_windows`] decides; a name that isn't
 /// Unicode is checked as its lossy form, which aliases the same way.
-fn win32_alias(path: &Path) -> bool {
+fn path_aliases_on_windows(path: &Path) -> bool {
     path.file_name()
-        .is_some_and(|name| aliases_on_windows(&name.to_string_lossy()))
+        .is_some_and(|name| name_aliases_on_windows(&name.to_string_lossy()))
 }
 
 /// Whether `path`'s last extension, ASCII case ignored, names a
@@ -540,14 +550,14 @@ fn link_reason(path: &Path) -> io::Result<(DiscoverReason, bool)> {
 /// perhaps a device.
 fn member_name(name: &OsStr) -> Result<&str, DiscoverReason> {
     name.to_str()
-        .filter(|name| !name.contains('\\') && !aliases_on_windows(name))
+        .filter(|name| !name.contains('\\') && !name_aliases_on_windows(name))
         .ok_or(DiscoverReason::UnportableName)
 }
 
 /// Whether Win32 would read `name`, one path segment, as something other
 /// than the entry it names: it holds a `:`, ends in `.` or a space, or is
 /// a device name.
-fn aliases_on_windows(name: &str) -> bool {
+fn name_aliases_on_windows(name: &str) -> bool {
     name.contains(':') || name.ends_with(['.', ' ']) || is_dos_device_name(name)
 }
 
@@ -903,7 +913,7 @@ impl<'a, R: Rules> Walk<'a, R> {
                 Err(e) => return R::unreadable_entry(self, dir.to_path_buf(), e),
             };
             let path = entry.path();
-            if R::LEAVES_OUT_WIN32_ALIASES && win32_alias(&path) {
+            if R::LEAVES_OUT_WIN32_ALIASES && path_aliases_on_windows(&path) {
                 self.skip(path, DiscoverReason::UnportableName, None)?;
                 continue;
             }
@@ -1843,8 +1853,7 @@ mod tests {
         );
         assert!(found.unsupported.is_empty());
         want.sort_by(|a, b| a.0.cmp(&b.0));
-        let want: Vec<_> = want.iter().map(|(p, r)| (p.as_path(), *r)).collect();
-        assert_eq!(notices(&found), want);
+        assert_eq!(notices(&found), borrowed(&want));
         assert!(found.skipped.iter().all(|n| n.error().is_none()));
     }
 
@@ -1879,8 +1888,7 @@ mod tests {
             ("g.pak ", DiscoverReason::UnportableName),
         ]
         .map(|(name, reason)| (root.join(name), reason));
-        let want: Vec<_> = want.iter().map(|(p, r)| (p.as_path(), *r)).collect();
-        assert_eq!(notices(&found), want);
+        assert_eq!(notices(&found), borrowed(&want));
     }
 
     /// Off Windows a name Win32 reads otherwise aliases nothing, so an
@@ -1908,12 +1916,18 @@ mod tests {
     /// `:` is left to `member_name`'s tests, since on Windows `a:b` joins
     /// as a drive-relative path.
     #[test]
-    fn win32_alias_reads_a_path_by_its_own_name() {
+    fn path_aliases_on_windows_reads_its_own_name() {
         for name in ["d.", "g.pak ", "con.pak"] {
-            assert!(win32_alias(&Path::new("ok").join(name)), "{name}");
+            assert!(
+                path_aliases_on_windows(&Path::new("ok").join(name)),
+                "{name}"
+            );
         }
         for name in ["e .pak", "ok.pak", "com0.pak"] {
-            assert!(!win32_alias(&Path::new("con.").join(name)), "{name}");
+            assert!(
+                !path_aliases_on_windows(&Path::new("con.").join(name)),
+                "{name}"
+            );
         }
     }
 
@@ -2058,6 +2072,12 @@ mod tests {
         files.iter().map(|f| &*f.path).collect()
     }
 
+    /// `want`'s paths borrowed, to compare with a walk's notices.
+    #[cfg(any(unix, windows))]
+    fn borrowed(want: &[(PathBuf, DiscoverReason)]) -> Vec<(&Path, DiscoverReason)> {
+        want.iter().map(|(p, r)| (p.as_path(), *r)).collect()
+    }
+
     #[cfg(any(unix, windows))]
     fn loose_notices(tree: &LooseTree) -> Vec<(&Path, DiscoverReason)> {
         let notices = tree.skipped.iter();
@@ -2172,8 +2192,7 @@ mod tests {
             (at("l."), DiscoverReason::UnportableName),
             (at("x "), DiscoverReason::UnportableName),
         ];
-        let want: Vec<_> = want.iter().map(|(p, r)| (p.as_path(), *r)).collect();
-        assert_eq!(loose_notices(&tree), want);
+        assert_eq!(loose_notices(&tree), borrowed(&want));
     }
 
     /// Windows only: Win32 drops a trailing `.`, so reading a directory
@@ -2207,8 +2226,7 @@ mod tests {
         }
         let tree = listed(&root);
         assert_eq!(paths(&tree.files), ["ok.uasset"]);
-        let want: Vec<_> = want.iter().map(|(p, r)| (p.as_path(), *r)).collect();
-        assert_eq!(loose_notices(&tree), want);
+        assert_eq!(loose_notices(&tree), borrowed(&want));
     }
 
     /// Linux only: APFS refuses a name that isn't UTF-8.
@@ -2262,8 +2280,7 @@ mod tests {
             (at("pipe.pak"), DiscoverReason::NotARegularFile),
             (at("sub/ghost.uasset"), DiscoverReason::Unreadable),
         ];
-        let want: Vec<_> = want.iter().map(|(p, r)| (p.as_path(), *r)).collect();
-        assert_eq!(loose_notices(&tree), want);
+        assert_eq!(loose_notices(&tree), borrowed(&want));
         let kind = tree.skipped[5].error().map(io::Error::kind);
         assert_eq!(kind, Some(io::ErrorKind::NotFound));
     }
@@ -2304,8 +2321,7 @@ mod tests {
         let tree = listed(root.path());
         assert_eq!(paths(&tree.files), ["a.uasset", "real/x.uasset"]);
         want.sort_by(|a, b| a.0.cmp(&b.0));
-        let want: Vec<_> = want.iter().map(|(p, r)| (p.as_path(), *r)).collect();
-        assert_eq!(loose_notices(&tree), want);
+        assert_eq!(loose_notices(&tree), borrowed(&want));
         assert!(tree.skipped.iter().all(|n| n.error().is_none()));
     }
 
