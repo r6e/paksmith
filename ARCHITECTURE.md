@@ -75,8 +75,9 @@ The load-bearing library. All format knowledge, parsing logic, and data models l
     directory it lists (not descended) and each special file, or link it
     can't follow, named like an archive. Off Windows a link to a regular
     file is listed at its own path; on Windows discovery follows no
-    link, leaving a file link named like an archive out, and leaves out
-    an entry whose name Win32 would read as another file or a device.
+    link below the root, leaving a file link named like an archive out,
+    and leaves out an entry whose name Win32 would read as another file
+    or a device.
     The module also lists loose trees (`list_loose`) through the same
     walk, with its own caps, keeping each regular file but a container
     with its size and, on unix, device and inode, a directory whole or

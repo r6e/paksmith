@@ -923,20 +923,20 @@ made when an entry is listed: a file swapped for a link after that is
 opened through the link, and a subdirectory swapped for a link to a
 directory is still read through it, since Rust's standard library can't
 open a directory without following one, while one swapped for a looping
-link is left out. On Windows, following a link swapped in like this
-can contact its target, a UNC share included. paksmith recognizes a
-loop by its OS error code on Linux, Android, Apple platforms, the BSDs,
-illumos, Solaris and Windows; elsewhere a looping link ends the walk. An entry named like an archive
-that is neither a regular file nor a directory, a FIFO say, or off
-Windows a link to one, is left out with a notice and never opened. A
-subdirectory paksmith can't read, an entry whose type it can't read or
-a link named like an archive that it can't follow, or on Windows can't
-type, is left out with a notice, even when the path is longer than the
-platform allows; a link with another name that it can't follow or
-type is passed over. A failure that says nothing about the entry, such
-as running out of file handles, ends the walk, as does any failure
-reading the root. The archives come back in no order; `mount_order`,
-above, gives them one.
+link is left out. On Windows, following a link swapped in like this can
+contact its target, a UNC share included. paksmith recognizes a loop by
+its OS error code on Linux, Android, Apple platforms, the BSDs, illumos,
+Solaris and Windows; elsewhere a looping link ends the walk. An entry
+named like an archive that is neither a regular file nor a directory, a
+FIFO say, or off Windows a link to one, is left out with a notice and
+never opened. A subdirectory paksmith can't read, an entry whose type it
+can't read or a link named like an archive that it can't follow, or on
+Windows can't type, is left out with a notice, even when the path is
+longer than the platform allows; a link with another name that it can't
+follow or type is passed over. A failure that says nothing about the
+entry, such as running out of file handles, ends the walk, as does any
+failure reading the root. The archives come back in no order;
+`mount_order`, above, gives them one.
 
 ## References
 

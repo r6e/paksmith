@@ -281,8 +281,9 @@ impl DiscoverNotice {
 /// Windows; elsewhere a looping link ends the walk.
 ///
 /// A subdirectory below the root that can't be read, an entry whose type
-/// can't be read, or a link named like an archive that can't be followed
-/// is left out with a [`DiscoverReason::Unreadable`] notice, also logged
+/// can't be read, or a link named like an archive that can't be followed,
+/// or on Windows typed, is left out with a [`DiscoverReason::Unreadable`]
+/// notice, also logged
 /// as a warning, when the I/O error's kind is one
 /// [`open_archives`](super::open_archives) leaves an archive out for, or
 /// the error is a symbolic-link loop.
@@ -420,10 +421,9 @@ trait Rules: Sized {
     /// Take `path`, a FIFO, socket or device.
     fn special(walk: &mut Walk<'_, Self>, path: PathBuf) -> crate::Result<()>;
 
-    /// Leave out `path`, an entry left out by its name before its path is
-    /// read, with an [`DiscoverReason::UnportableName`] notice; `subtree`
-    /// says whether its own type is a directory or a link, which may name
-    /// one.
+    /// Leave out `path`, refused by its name before its path is read,
+    /// with a [`DiscoverReason::UnportableName`] notice. `subtree` says
+    /// whether it is a directory; a link, never classified, is a leaf.
     fn unportable(walk: &mut Walk<'_, Self>, path: PathBuf, _subtree: bool) -> crate::Result<()> {
         walk.skip(path, DiscoverReason::UnportableName, None)
     }
@@ -489,12 +489,6 @@ impl Rules for Discover {
             _ => Ok(()),
         }
     }
-}
-
-/// Whether an entry of type `found`, typed without its path being read,
-/// is a directory or a link, which may name one.
-fn may_hold_a_subtree(found: fs::FileType) -> bool {
-    found.is_dir() || found.is_symlink()
 }
 
 /// `name` below `dir`, joined by a separator rather than by
@@ -692,10 +686,10 @@ impl Rules for Loose {
     }
 
     fn directory(walk: &mut Walk<'_, Self>, path: PathBuf, depth: usize) -> crate::Result<()> {
-        match unportable(&path) {
-            Some(reason) => Self::skip_subtree(walk, path, reason),
-            None => walk.descend(path, depth),
+        if unportable(&path).is_some() {
+            return Self::unportable(walk, path, true);
         }
+        walk.descend(path, depth)
     }
 
     fn file(walk: &mut Walk<'_, Self>, path: PathBuf) -> crate::Result<()> {
@@ -731,8 +725,8 @@ impl Rules for Loose {
     }
 
     fn link(walk: &mut Walk<'_, Self>, path: PathBuf) -> crate::Result<()> {
-        if let Some(reason) = unportable(&path) {
-            return walk.skip(path, reason, None);
+        if unportable(&path).is_some() {
+            return Self::unportable(walk, path, false);
         }
         Self::skip_link(walk, path, None)
     }
@@ -936,7 +930,7 @@ impl<'a, R: Rules> Walk<'a, R> {
             };
             let name = entry.file_name();
             let path = entry.path();
-            let subtree = || entry.file_type().is_ok_and(may_hold_a_subtree);
+            let subtree = || entry.file_type().is_ok_and(|t| t.is_dir());
             // On Windows `a:b` joins as a path on drive `a`, not below `dir`.
             if path.file_name() != Some(name.as_os_str()) {
                 R::unportable(self, join_below(dir, &name), subtree())?;
@@ -1880,7 +1874,7 @@ mod tests {
             found.archives,
             joined(root.path(), &["a.pak", "real/x.pak"])
         );
-        assert!(found.unsupported.is_empty());
+        assert_eq!(found.unsupported, Vec::<PathBuf>::new());
         want.sort_by(|a, b| a.0.cmp(&b.0));
         assert_eq!(notices(&found), borrowed(&want));
         assert!(found.skipped.iter().all(|n| n.error().is_none()));
@@ -2570,6 +2564,30 @@ mod tests {
         assert!(source.to_string().contains("a.uasset"), "{source}");
     }
 
+    /// Discovery leaves out an entry refused by its name as a leaf, since
+    /// it drops no directory's notices.
+    #[test]
+    fn a_name_left_out_unportable_by_discovery_is_noticed() {
+        let mut walk = walk(Path::new("Paks"));
+        Discover::unportable(&mut walk, "Paks/d".into(), true).unwrap();
+        Discover::unportable(&mut walk, "Paks/f".into(), false).unwrap();
+        let found = walk.finish();
+        assert_eq!(found.archives, Vec::<PathBuf>::new());
+        let notices: Vec<_> = found
+            .skipped
+            .iter()
+            .map(|n| (n.path(), n.reason()))
+            .collect();
+        let unportable = DiscoverReason::UnportableName;
+        assert_eq!(
+            notices,
+            [
+                (Path::new("Paks/d"), unportable),
+                (Path::new("Paks/f"), unportable)
+            ]
+        );
+    }
+
     /// Discovery leaves out an entry whose type can't be read on its own.
     #[test]
     fn an_untyped_entry_is_left_out_by_discovery() {
@@ -2767,24 +2785,9 @@ mod tests {
         assert!(notices.all(|r| r == DiscoverReason::NotARegularFile));
     }
 
-    /// A directory, or on unix a link, may hold a subtree; a file can't.
-    #[test]
-    fn a_directory_or_link_may_hold_a_subtree() {
-        let root = tree(&["f", "d/"]);
-        let at = |name: &str| root.path().join(name);
-        let typed = |name: &str| fs::symlink_metadata(at(name)).unwrap().file_type();
-        assert!(may_hold_a_subtree(typed("d")));
-        assert!(!may_hold_a_subtree(typed("f")));
-        #[cfg(unix)]
-        {
-            link(at("f"), &at("l"));
-            assert!(may_hold_a_subtree(typed("l")));
-        }
-    }
-
-    /// An entry left out by its name alone is a subtree when its own type
-    /// is a directory or a link, so its notice outlives a drop of the
-    /// directory holding it, and a leaf otherwise.
+    /// An entry left out by its name alone is a subtree when it is a
+    /// directory, so its notice outlives a drop of the directory holding
+    /// it, and a leaf otherwise.
     #[test]
     fn a_name_left_out_unportable_keeps_its_subtree_notice() {
         let root = tree(&[]);
