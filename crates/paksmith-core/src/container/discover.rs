@@ -161,14 +161,14 @@ pub enum DiscoverReason {
     /// target.
     SymlinkedDirectory,
     /// The entry is neither a regular file nor a directory (a FIFO,
-    /// socket or device), or, off Windows, a link to one. On Windows a
-    /// walk also gives it for an entry listed as a link that is no longer
-    /// one, and a loose-file listing for an entry listed as a regular
-    /// file that is no longer one when it is stat'd, such as a directory
-    /// or link swapped in.
-    /// [`discover_archives`] gives it for an entry named like an archive
-    /// and, on Windows, for one listed as a link that is now a directory,
-    /// whatever its name.
+    /// socket or device), or, off Windows, a link to one.
+    ///
+    /// It is also given for an entry that changed type after it was
+    /// listed: on Windows, by either walk, for one listed as a link that
+    /// is no longer one, and by a loose-file listing for one listed as a
+    /// regular file that is no longer one when it is stat'd.
+    /// [`discover_archives`] gives it otherwise only for an entry named
+    /// like an archive.
     NotARegularFile,
     /// The entry is a symbolic link that names a file: by its target off
     /// Windows, and on Windows by the link's own type, a file symbolic
@@ -389,6 +389,11 @@ trait Rules: Sized {
     /// The message each notice is logged with.
     const SKIPPED: &'static str;
 
+    /// Whether an entry whose name Win32 reads otherwise is left out by
+    /// its name alone, before its type is read. A constant, not a
+    /// `cfg`-gated method, so Linux builds and mutates the same code.
+    const LEAVES_OUT_WIN32_ALIASES: bool = false;
+
     /// The error ending a walk under `root`.
     fn error(root: &Path, fault: DiscoveryFault) -> PaksmithError;
 
@@ -403,11 +408,6 @@ trait Rules: Sized {
 
     /// Take `path`, a FIFO, socket or device.
     fn special(walk: &mut Walk<'_, Self>, path: PathBuf) -> crate::Result<()>;
-
-    /// Whether an entry whose name Win32 reads otherwise is left out by
-    /// its name alone, before its type is read. A constant, not a
-    /// `cfg`-gated method, so Linux builds and mutates the same code.
-    const LEAVES_OUT_WIN32_ALIASES: bool = false;
 
     /// Reading `path` failed with `error`: the type of an entry being
     /// listed, or, `path` naming the directory, its listing partway. By
@@ -1904,19 +1904,22 @@ mod tests {
         assert_eq!(refused, Err(DiscoverReason::UnportableName));
     }
 
-    /// A name Win32 reads otherwise is refused on every platform: one
-    /// ending in `.` or a space, holding a `:`, or naming a device. A `.`
-    /// or space elsewhere, or a device name inside a longer stem, is kept.
+    /// Only a path's own name counts: the parent `con.` would alias. A
+    /// `:` is left to `member_name`'s tests, since on Windows `a:b` joins
+    /// as a drive-relative path.
     #[test]
     fn win32_alias_reads_a_path_by_its_own_name() {
-        for name in ["d.", "g.pak ", "con.pak", "a:b.pak"] {
-            assert!(win32_alias(&Path::new("root").join(name)), "{name}");
+        for name in ["d.", "g.pak ", "con.pak"] {
+            assert!(win32_alias(&Path::new("ok").join(name)), "{name}");
         }
         for name in ["e .pak", "ok.pak", "com0.pak"] {
             assert!(!win32_alias(&Path::new("con.").join(name)), "{name}");
         }
     }
 
+    /// A name Win32 reads otherwise is refused on every platform: one
+    /// ending in `.` or a space, holding a `:`, or naming a device. A `.`
+    /// or space elsewhere, or a device name inside a longer stem, is kept.
     #[test]
     fn member_name_refuses_a_name_win32_reads_otherwise() {
         let refused = [
@@ -2231,7 +2234,8 @@ mod tests {
 
     /// No link is listed through: one to a file, to a directory, to a
     /// FIFO or to nothing is left out, each with its own reason. A FIFO is left
-    /// out whatever its name, without being opened.
+    /// out whatever its name, without being opened, by its type even when
+    /// Win32 would read its name otherwise.
     #[cfg(unix)]
     #[test]
     fn a_loose_link_or_special_file_is_left_out() {
@@ -2243,6 +2247,7 @@ mod tests {
         );
         make_fifo(&out("pipe"));
         make_fifo(&at("pipe.pak"));
+        make_fifo(&at("a:b"));
         link(out("secret.uasset"), &at("f.uasset"));
         link(out("dir"), &at("d"));
         link(out("pipe"), &at("p.uasset"));
@@ -2250,6 +2255,7 @@ mod tests {
         let tree = listed(root.path());
         assert_eq!(paths(&tree.files), ["real.uasset"]);
         let want = [
+            (at("a:b"), DiscoverReason::NotARegularFile),
             (at("d"), DiscoverReason::SymlinkedDirectory),
             (at("f.uasset"), DiscoverReason::SymlinkedFile),
             (at("p.uasset"), DiscoverReason::NotARegularFile),
@@ -2258,7 +2264,7 @@ mod tests {
         ];
         let want: Vec<_> = want.iter().map(|(p, r)| (p.as_path(), *r)).collect();
         assert_eq!(loose_notices(&tree), want);
-        let kind = tree.skipped[4].error().map(io::Error::kind);
+        let kind = tree.skipped[5].error().map(io::Error::kind);
         assert_eq!(kind, Some(io::ErrorKind::NotFound));
     }
 

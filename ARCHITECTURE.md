@@ -79,8 +79,8 @@ The load-bearing library. All format knowledge, parsing logic, and data models l
     entry whose name Win32 would read as another file or a device. It
     also lists loose trees (`list_loose`) through the same walk, with
     its own caps, keeping each regular file but a container with its
-    size and, on unix, device and inode, a
-    directory whole or not at all, and never listing or reading through
+    size and, on unix, device and inode, a directory whole or not at
+    all, and never listing or reading through
     a link it finds: off Windows it stats the link's target to name its
     notice, and on Windows it classifies a link by its own type without
     touching its target; the files come out sorted by path bytes.
