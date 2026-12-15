@@ -923,9 +923,10 @@ made when an entry is listed: a file swapped for a link after that is
 opened through the link, and a subdirectory swapped for a link to a
 directory is still read through it, since Rust's standard library can't
 open a directory without following one, while one swapped for a looping
-link is left out. paksmith recognizes a loop by its OS error code on
-Linux, Android, Apple platforms, the BSDs, illumos, Solaris and Windows;
-elsewhere a looping link ends the walk. An entry named like an archive
+link is left out. On Windows, following a link swapped in like this
+can contact its target, a UNC share included. paksmith recognizes a
+loop by its OS error code on Linux, Android, Apple platforms, the BSDs,
+illumos, Solaris and Windows; elsewhere a looping link ends the walk. An entry named like an archive
 that is neither a regular file nor a directory, a FIFO say, or off
 Windows a link to one, is left out with a notice and never opened. A
 subdirectory paksmith can't read, an entry whose type it can't read or

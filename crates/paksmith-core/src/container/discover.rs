@@ -136,16 +136,16 @@ pub struct DiscoveredArchives {
     /// collapse them. On Windows no link is listed, nor any entry whose
     /// name Win32 reads otherwise (see
     /// [`DiscoverReason::UnportableName`]). In no particular order: sort
-    /// them with
-    /// [`mount_order`](super::mount_order), then `dedup`, before opening
-    /// them.
+    /// them with [`mount_order`](super::mount_order), then `dedup`,
+    /// before opening them.
     pub archives: Vec<PathBuf>,
     /// Each IoStore table of contents under the root (last extension
     /// `utoc`, ASCII case ignored, so `.o.utoc` too), which this version
     /// finds but can't read yet. Off Windows a symbolic link to a regular
     /// file is listed at its own path, so a link and its target may both
     /// be listed. On Windows no link is listed, nor any entry whose name
-    /// Win32 reads otherwise. Sorted by path. Not left out for a fault.
+    /// Win32 reads otherwise (see [`DiscoverReason::UnportableName`]).
+    /// Sorted by path. Not left out for a fault.
     pub unsupported: Vec<PathBuf>,
     /// A notice for each entry left out, sorted by path.
     pub skipped: Vec<DiscoverNotice>,
@@ -167,17 +167,12 @@ pub enum DiscoverReason {
     /// The entry is neither a regular file nor a directory (a FIFO,
     /// socket or device), or, off Windows, a link to one.
     ///
-    /// It is also given for an entry that changed type after it was
-    /// listed:
-    /// - on Windows, for one listed as a link that is no longer one: by a
-    ///   loose-file listing whatever it is now, and by
-    ///   [`discover_archives`] when it is now a directory or is named
-    ///   like an archive;
-    /// - by a loose-file listing, for one listed as a regular file that
-    ///   is no longer one when it is stat'd.
-    ///
-    /// [`discover_archives`] otherwise gives it only for an entry named
-    /// like an archive.
+    /// [`discover_archives`] gives it only for an entry named like an
+    /// archive, except on Windows for one listed as a link that is now a
+    /// directory, whatever its name. A loose-file listing also gives it
+    /// for an entry that changed type after it was listed: on Windows for
+    /// one listed as a link that is no longer one, and for one listed as
+    /// a regular file that is no longer one when it is stat'd.
     NotARegularFile,
     /// The entry is a symbolic link that names a file: by its target off
     /// Windows, and on Windows by the link's own type, a file symbolic
@@ -279,7 +274,9 @@ impl DiscoverNotice {
 /// These checks are made when an entry is listed. A subdirectory swapped
 /// for a link to a directory after that is still read through the link,
 /// since `std` can't open a directory without following one; one swapped
-/// for a looping link is left out. A loop is recognized by its OS error
+/// for a looping link is left out. On Windows, following a link swapped
+/// in like this, here or by whatever opens what was found, can contact
+/// its target, a UNC share included. A loop is recognized by its OS error
 /// code on Linux, Android, Apple platforms, the BSDs, illumos, Solaris and
 /// Windows; elsewhere a looping link ends the walk.
 ///
@@ -490,10 +487,9 @@ impl Rules for Discover {
 /// [`Path::join`], which on Windows reads a name such as `a:b` as a path
 /// relative to drive `a` and drops `dir`.
 fn join_below(dir: &Path, name: &OsStr) -> PathBuf {
-    let mut path = dir.as_os_str().to_os_string();
-    path.push(std::path::MAIN_SEPARATOR_STR);
-    path.push(name);
-    path.into()
+    let mut path = dir.join("");
+    path.as_mut_os_string().push(name);
+    path
 }
 
 /// Whether `path`'s last extension, ASCII case ignored, names a
@@ -560,9 +556,7 @@ fn member_name(name: &OsStr) -> Result<&str, DiscoverReason> {
 
 /// Whether Win32 would read `name`, one path segment, as something other
 /// than the entry it names: it holds a `:`, ends in `.` or a space, or is
-/// a device name. `d.` would name a sibling `d`, perhaps a link, `C:a` a
-/// path relative to drive `C`, `a:b` a stream of `a`, and `NUL` perhaps
-/// a device.
+/// a device name (see [`DiscoverReason::UnportableName`] for why).
 fn name_aliases_on_windows(name: &str) -> bool {
     name.contains(':') || name.ends_with(['.', ' ']) || is_dos_device_name(name)
 }
@@ -1930,6 +1924,8 @@ mod tests {
     fn join_below_keeps_a_name_below_its_directory() {
         let dir = Path::new("dir");
         assert_eq!(join_below(dir, OsStr::new("x.pak")), dir.join("x.pak"));
+        let sep = dir.join("");
+        assert_eq!(join_below(&sep, OsStr::new("x.pak")), dir.join("x.pak"));
         #[cfg(windows)]
         assert_eq!(join_below(dir, OsStr::new("a:b")).as_os_str(), r"dir\a:b");
     }
