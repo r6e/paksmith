@@ -1,5 +1,7 @@
 use std::path::{Component, Path, PathBuf};
 
+use paksmith_core::container::is_dos_device_name;
+
 /// Why a pak entry path could not be safely mapped under the output root.
 #[derive(Debug)]
 pub(crate) enum SafePathError {
@@ -39,36 +41,6 @@ impl std::fmt::Display for SafePathError {
 /// they list a directory.
 fn is_name_hazard(c: char) -> bool {
     crate::output::is_terminal_hazard(c) || matches!(c, '\u{F001}'..='\u{F01F}')
-}
-
-/// Whether Win32 would route `component` to a DOS device: its name up to
-/// the first `.` or `:`, with trailing spaces dropped, is a reserved device
-/// name in any case, so `NUL`, `con.txt`, `aux:stream` and `COM1 .bin` all
-/// qualify. This is the widest mapping; Windows 11 routes fewer shapes.
-fn is_dos_device_name(component: &str) -> bool {
-    let stem = component
-        .split_once(['.', ':'])
-        .map_or(component, |(stem, _)| stem)
-        .trim_end_matches(' ');
-    is_reserved_device(&stem.to_ascii_uppercase())
-}
-
-fn is_reserved_device(upper: &str) -> bool {
-    if matches!(upper, "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$") {
-        return true;
-    }
-    let Some(port) = upper
-        .strip_prefix("COM")
-        .or_else(|| upper.strip_prefix("LPT"))
-    else {
-        return false;
-    };
-    // Microsoft's naming doc also reserves the ISO 8859-1 superscripts as ports.
-    let mut chars = port.chars();
-    matches!(
-        (chars.next(), chars.next()),
-        (Some('1'..='9' | '¹' | '²' | '³'), None)
-    )
 }
 
 /// Map an untrusted pak `entry_path` to a path strictly under `output_root`.

@@ -1,5 +1,6 @@
 //! Finding the archives under a directory.
 
+use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -24,6 +25,11 @@ const ARCHIVE_EXTENSION: &[u8] = b"pak";
 
 /// The last extension of an IoStore table of contents, ASCII case ignored.
 const IOSTORE_TOC_EXTENSION: &[u8] = b"utoc";
+
+/// The last extensions of the containers a loose listing passes over,
+/// ASCII case ignored: the engine mounts a `.pak`, or a `.utoc` with its
+/// `.ucas` partitions, as a container in its own right.
+const CONTAINER_EXTENSIONS: [&[u8]; 3] = [ARCHIVE_EXTENSION, IOSTORE_TOC_EXTENSION, b"ucas"];
 
 /// The OS error code for a symbolic-link loop, which `std` reports as
 /// `ErrorKind::FilesystemLoop`, a kind not yet stable to match on.
@@ -126,9 +132,14 @@ pub enum DiscoverReason {
     /// it, and on Windows classifies it without touching its target.
     /// [`discover_archives`] never gives this.
     SymlinkedFile,
-    /// The entry's name isn't valid UTF-8, or on unix holds a `\`, so it
-    /// can't name a loose-file entry the same way on every platform.
-    /// [`discover_archives`] never gives this.
+    /// The entry's name isn't valid UTF-8, holds a `\` (on unix) or a
+    /// `:`, ends in `.` or a space, or is a Win32 device name (see
+    /// [`is_dos_device_name`](super::is_dos_device_name)), so it can't
+    /// name a loose-file entry the same way on every platform. On Windows
+    /// a trailing `.` or space is dropped, so `d.` names `d`; a `:` makes
+    /// `C:a` drive-relative and `a:b` an alternate data stream; and `NUL`
+    /// or `con.uasset` can open a device. [`discover_archives`] never
+    /// gives this.
     UnportableName,
 }
 
@@ -369,6 +380,98 @@ impl Rules for Discover {
             _ => Ok(()),
         }
     }
+}
+
+/// Whether `path`'s last extension, ASCII case ignored, names a
+/// container file: the engine mounts a `.pak`, or a `.utoc` with its
+/// `.ucas` partitions, as a container in its own right.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "a loose listing uses it in a later change")
+)]
+fn is_container(path: &Path) -> bool {
+    path.extension().is_some_and(|extension| {
+        let extension = extension.as_encoded_bytes();
+        CONTAINER_EXTENSIONS
+            .iter()
+            .any(|container| extension.eq_ignore_ascii_case(container))
+    })
+}
+
+/// `name` as a segment of a loose entry's path, or why it can't be one:
+/// it isn't UTF-8, holds a `\` or a `:`, ends in `.` or a space, or is a
+/// Win32 device name, so it wouldn't name the same entry on every
+/// platform. On Windows `d.` would name a sibling `d`, perhaps a link,
+/// `C:a` a path relative to drive `C`, `a:b` a stream of `a`, and `NUL`
+/// perhaps a device.
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "only relative_path, itself unused until a later change, calls it; \
+                  rustc 1.92 counts that a use and later releases don't"
+    )
+)]
+fn member_name(name: &OsStr) -> Result<&str, DiscoverReason> {
+    name.to_str()
+        .filter(|name| {
+            !name.contains(['\\', ':']) && !name.ends_with(['.', ' ']) && !is_dos_device_name(name)
+        })
+        .ok_or(DiscoverReason::UnportableName)
+}
+
+/// Whether Win32 would route `name`, one path segment, to a DOS device
+/// rather than a file: its stem, up to the first `.` or `:` with trailing
+/// spaces dropped, is `CON`, `PRN`, `AUX`, `NUL`, `CONIN$`, `CONOUT$`, or
+/// `COM` or `LPT` followed by one of `1`-`9`, `¹`, `²` or `³`, in any
+/// ASCII case. So `NUL`, `con.txt`, `aux:stream` and `COM1 .bin` qualify,
+/// and `COM0`, `COM10`, `console.txt` and `data:COM1` don't. This is the
+/// widest mapping; Windows 11 routes fewer shapes.
+pub fn is_dos_device_name(name: &str) -> bool {
+    let stem = name
+        .split_once(['.', ':'])
+        .map_or(name, |(stem, _)| stem)
+        .trim_end_matches(' ');
+    is_reserved_device(&stem.to_ascii_uppercase())
+}
+
+fn is_reserved_device(upper: &str) -> bool {
+    if matches!(upper, "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$") {
+        return true;
+    }
+    let Some(port) = upper
+        .strip_prefix("COM")
+        .or_else(|| upper.strip_prefix("LPT"))
+    else {
+        return false;
+    };
+    // Microsoft's naming doc also reserves the ISO 8859-1 superscripts as ports.
+    let mut chars = port.chars();
+    matches!(
+        (chars.next(), chars.next()),
+        (Some('1'..='9' | '¹' | '²' | '³'), None)
+    )
+}
+
+/// `path`'s segments below `root`, joined with `/`, or why one of them
+/// can't name a loose entry. A path not below `root`, which the walk
+/// never builds, is `Unreadable`.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "a loose listing uses it in a later change")
+)]
+fn relative_path(root: &Path, path: &Path) -> Result<String, DiscoverReason> {
+    let below = path
+        .strip_prefix(root)
+        .map_err(|_| DiscoverReason::Unreadable)?;
+    let mut joined = String::new();
+    for segment in below {
+        if !joined.is_empty() {
+            joined.push('/');
+        }
+        joined.push_str(member_name(segment)?);
+    }
+    Ok(joined)
 }
 
 /// A depth-first walk, its directories still to read on a stack rather
@@ -1331,5 +1434,145 @@ mod tests {
             notices(&found),
             [(&*junction, DiscoverReason::SymlinkedDirectory)]
         );
+    }
+
+    #[test]
+    fn member_name_refuses_a_backslash() {
+        assert_eq!(member_name("a.uasset".as_ref()), Ok("a.uasset"));
+        assert_eq!(member_name(".hidden".as_ref()), Ok(".hidden"));
+        let refused = member_name(r"a\b".as_ref());
+        assert_eq!(refused, Err(DiscoverReason::UnportableName));
+    }
+
+    /// A name Win32 reads otherwise is refused on every platform: one
+    /// ending in `.` or a space, holding a `:`, or naming a device. A `.`
+    /// or space elsewhere, or a device name inside a longer stem, is kept.
+    #[test]
+    fn member_name_refuses_a_name_win32_reads_otherwise() {
+        let refused = [
+            "d.",
+            "x ",
+            "a.uasset.",
+            "...",
+            "C:a.uasset",
+            "a:b",
+            ":",
+            "con.uasset",
+            "NUL",
+            "com1.txt",
+            "Lpt9.x",
+            "aux:s",
+        ];
+        for name in refused {
+            let refused = member_name(name.as_ref());
+            assert_eq!(refused, Err(DiscoverReason::UnportableName), "{name:?}");
+        }
+        let kept = [
+            "a.b",
+            "a b.uasset",
+            ".hidden",
+            "com0.uasset",
+            "console.uasset",
+            "nul_.uasset",
+        ];
+        for name in kept {
+            assert_eq!(member_name(name.as_ref()), Ok(name), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn a_dos_device_name_is_its_stem_to_the_first_dot_or_colon() {
+        let devices = [
+            "NUL",
+            "con",
+            "CON.uasset",
+            "nul.tar.gz",
+            "Aux.",
+            "PRN ",
+            "NUL .txt",
+            "COM1",
+            "LPT9.txt",
+            "COM¹",
+            "lpt²",
+            "lpt³.dat",
+            "NUL:",
+            "aux:stream",
+            "NUL:.txt",
+            "CONIN$",
+            "conout$.txt",
+        ];
+        for name in devices {
+            assert!(is_dos_device_name(name), "{name:?}");
+        }
+        let lookalikes = [
+            "CONSOLE.uasset",
+            "NULL",
+            "COM10",
+            "LPT",
+            "con_data.bin",
+            "xCON",
+            " NUL",
+            "COM1x.bin",
+            "CONIN",
+            "CONERR$",
+            "data:stream",
+            "data:COM1",
+            "com0.bin",
+            "LPT0",
+            "",
+            "COM",
+            "LPT¹0",
+        ];
+        for name in lookalikes {
+            assert!(!is_dos_device_name(name), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn a_relative_path_joins_its_segments_with_a_slash() {
+        let root = Path::new("Mods");
+        let path = root.join("Game").join("Content").join("A.uasset");
+        assert_eq!(
+            relative_path(root, &path).as_deref(),
+            Ok("Game/Content/A.uasset")
+        );
+        assert_eq!(relative_path(root, &root.join("a")).as_deref(), Ok("a"));
+    }
+
+    /// A path outside the root has no entry path, rather than its own
+    /// full path standing in for one.
+    #[test]
+    fn a_path_outside_the_root_has_no_relative_path() {
+        let outside = Path::new("Other").join("A.uasset");
+        let refused = relative_path(Path::new("Mods"), &outside);
+        assert_eq!(refused, Err(DiscoverReason::Unreadable));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn member_name_refuses_a_name_that_is_not_utf8() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let name = std::ffi::OsStr::from_bytes(b"\xff");
+        assert_eq!(member_name(name), Err(DiscoverReason::UnportableName));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn member_name_refuses_an_unpaired_surrogate() {
+        use std::os::windows::ffi::OsStringExt;
+
+        let name = std::ffi::OsString::from_wide(&[0x61, 0xD800]);
+        assert_eq!(member_name(&name), Err(DiscoverReason::UnportableName));
+    }
+
+    #[test]
+    fn is_container_reads_the_last_extension_ignoring_case() {
+        for name in ["a.pak", "a.PAK", "b.utoc", "c.Ucas", "d.o.utoc"] {
+            assert!(is_container(Path::new(name)), "{name}");
+        }
+        for name in ["pak", ".pak", "a.pak.bak", "a.uasset", "a.ucas2"] {
+            assert!(!is_container(Path::new(name)), "{name}");
+        }
     }
 }
