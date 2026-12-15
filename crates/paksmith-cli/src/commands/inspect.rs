@@ -29,6 +29,7 @@ use clap::Args;
 use paksmith_core::AesKey;
 use paksmith_core::asset::Package;
 
+use crate::archive_set::Selectors;
 use crate::output::OutputFormat;
 
 #[derive(Args)]
@@ -76,11 +77,14 @@ pub(crate) struct InspectArgs {
 pub(crate) fn run(
     args: &InspectArgs,
     format: OutputFormat,
-    aes_key: Option<&AesKey>,
-    game: Option<&str>,
-    detect: Option<&std::path::Path>,
+    selectors: Selectors<'_>,
     quiet: bool,
 ) -> paksmith_core::Result<()> {
+    let Selectors {
+        aes_key,
+        game,
+        detect,
+    } = selectors;
     // Two positionals = pak + asset (pre-#655 shape, byte-identical
     // behavior); one positional = the asset, sourced via profile paks.
     let (explicit_pak, asset): (Option<PathBuf>, &str) = match args.asset.as_deref() {

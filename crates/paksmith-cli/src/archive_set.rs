@@ -1,9 +1,155 @@
-//! What a command that runs over a set of archives reports about them.
+//! Opening the archives a command runs over as one [`MountedSet`].
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::Serialize;
 
-use paksmith_core::KeyGuid;
-use paksmith_core::container::SkipNotice;
+use paksmith_core::asset::{ParseInputs, Usmap};
+use paksmith_core::container::{Mount, MountedSet, OpenOptions, SkipNotice, open_archives};
+use paksmith_core::profile::resolve::resolve_set_context;
+use paksmith_core::{AesKey, KeyGuid, MappingsSource};
+
+use crate::key_resolve::resolve_pak_context;
+
+/// How the archive arguments name the archives a run reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mode {
+    /// One archive path: the output keeps its single-archive shape.
+    Single,
+    /// A profile's archives: the output names each row's archive.
+    Set,
+}
+
+impl Mode {
+    /// The mode `positionals`, the archive arguments, select.
+    pub(crate) fn of(positionals: &[PathBuf]) -> Self {
+        match positionals {
+            [_] => Self::Single,
+            _ => Self::Set,
+        }
+    }
+}
+
+/// What opening does with an archive that won't open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Policy {
+    /// Fail the run, before anything is written.
+    FailFast,
+    /// Leave the archive out and record why.
+    Skip,
+}
+
+impl Policy {
+    /// One archive path always fails fast; a set does under `--fail-fast`.
+    pub(crate) fn of(mode: Mode, fail_fast: bool) -> Self {
+        if mode == Mode::Single || fail_fast {
+            Self::FailFast
+        } else {
+            Self::Skip
+        }
+    }
+}
+
+/// The run's usmap, or why it couldn't be loaded, as the closure that
+/// opens a run's archives returns it.
+pub(crate) type UsmapResult = paksmith_core::Result<Option<Arc<Usmap>>>;
+
+/// The global flags that pick the keys and parse inputs.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Selectors<'a> {
+    pub(crate) aes_key: Option<&'a AesKey>,
+    pub(crate) game: Option<&'a str>,
+    pub(crate) detect: Option<&'a Path>,
+}
+
+/// The archives that opened, in mount order (a later one overrides), the
+/// ones left out, and the once-resolved parse inputs.
+pub(crate) struct OpenedSet {
+    pub(crate) inputs: ParseInputs,
+    pub(crate) set: Arc<MountedSet>,
+    pub(crate) skipped: Vec<SkipNotice>,
+}
+
+/// Open every one of `sources` with `options` before anything is written.
+///
+/// [`Policy::FailFast`] resolves each archive's key on its own, as an
+/// explicit path always has, and the first that won't open fails the run.
+/// [`Policy::Skip`] resolves the keys once and leaves out the archives
+/// that won't open (`open_archives` logs each); when none opens, the run
+/// fails with the first one's error. `usmap` turns the selected profile's
+/// mappings source into the run's usmap, once.
+pub(crate) fn open_set(
+    sources: &[PathBuf],
+    policy: Policy,
+    selectors: Selectors<'_>,
+    options: &OpenOptions,
+    usmap: impl FnOnce(Option<&MappingsSource>) -> UsmapResult,
+) -> paksmith_core::Result<OpenedSet> {
+    match policy {
+        Policy::FailFast => open_each(sources, selectors, options, usmap),
+        Policy::Skip => open_skipping(sources, selectors, options, usmap),
+    }
+}
+
+/// [`Policy::FailFast`]: every reader (open file handle + parsed index) is
+/// held at once, the memory price of the all-open-before-write guarantee.
+/// The usmap and the engine-version hint are profile-derived and
+/// pak-independent, so both are resolved from the first archive's context.
+fn open_each(
+    sources: &[PathBuf],
+    selectors: Selectors<'_>,
+    options: &OpenOptions,
+    usmap: impl FnOnce(Option<&MappingsSource>) -> UsmapResult,
+) -> paksmith_core::Result<OpenedSet> {
+    let Selectors {
+        aes_key,
+        game,
+        detect,
+    } = selectors;
+    let mut usmap = Some(usmap);
+    let mut inputs = ParseInputs::default();
+    let mut mounts = Vec::with_capacity(sources.len());
+    for pak in sources {
+        let ctx = resolve_pak_context(pak, aes_key, game, detect)?;
+        if let Some(usmap) = usmap.take() {
+            inputs = ctx.parse_inputs(usmap(ctx.mappings.as_ref())?);
+        }
+        let reader = paksmith_core::container::open_with(pak, ctx.key.as_ref(), options)?;
+        mounts.push(Mount::new(pak.clone(), reader));
+    }
+    Ok(OpenedSet {
+        inputs,
+        set: Arc::new(MountedSet::new(mounts)),
+        skipped: Vec::new(),
+    })
+}
+
+/// [`Policy::Skip`].
+fn open_skipping(
+    sources: &[PathBuf],
+    selectors: Selectors<'_>,
+    options: &OpenOptions,
+    usmap: impl FnOnce(Option<&MappingsSource>) -> UsmapResult,
+) -> paksmith_core::Result<OpenedSet> {
+    let Selectors {
+        aes_key,
+        game,
+        detect,
+    } = selectors;
+    let ctx = crate::block_on(resolve_set_context(aes_key, game, detect))?;
+    let inputs = ctx.parse_inputs(usmap(ctx.mappings.as_ref())?);
+    let opened = open_archives(sources, options, |_, guid| ctx.key_for(guid))?;
+    let mut skipped = opened.skipped;
+    if opened.mounts.is_empty() && !skipped.is_empty() {
+        return Err(skipped.swap_remove(0).into_error());
+    }
+    Ok(OpenedSet {
+        inputs,
+        set: Arc::new(MountedSet::new(opened.mounts)),
+        skipped,
+    })
+}
 
 /// An archive a run left out, and why.
 #[derive(Debug, Serialize)]
@@ -31,11 +177,21 @@ impl From<&SkipNotice> for SkippedRecord {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
-    use paksmith_core::container::{OpenOptions, open_archives};
-
     use super::*;
+
+    #[test]
+    fn one_archive_path_is_single_and_anything_else_a_set() {
+        assert_eq!(Mode::of(&[PathBuf::from("a.pak")]), Mode::Single);
+        assert_eq!(Mode::of(&[]), Mode::Set);
+    }
+
+    #[test]
+    fn only_a_set_without_fail_fast_skips() {
+        assert_eq!(Policy::of(Mode::Single, false), Policy::FailFast);
+        assert_eq!(Policy::of(Mode::Single, true), Policy::FailFast);
+        assert_eq!(Policy::of(Mode::Set, true), Policy::FailFast);
+        assert_eq!(Policy::of(Mode::Set, false), Policy::Skip);
+    }
 
     /// An encrypted index opened with no key is left out as `no_key` with
     /// its zero GUID.

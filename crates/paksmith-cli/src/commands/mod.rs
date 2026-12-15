@@ -53,16 +53,19 @@ impl Command {
         detect: Option<&Path>,
         quiet: bool,
     ) -> paksmith_core::Result<u8> {
+        let selectors = crate::archive_set::Selectors {
+            aes_key,
+            game,
+            detect,
+        };
         match self {
             Self::List(args) => list::run(args, format, aes_key, game, detect, quiet).map(|()| 0),
-            Self::Inspect(args) => {
-                inspect::run(args, format, aes_key, game, detect, quiet).map(|()| 0)
-            }
-            Self::Extract(args) => extract::run(args, format, aes_key, game, detect, quiet),
+            Self::Inspect(args) => inspect::run(args, format, selectors, quiet).map(|()| 0),
+            Self::Extract(args) => extract::run(args, format, selectors, quiet),
             Self::Search(args) => {
                 search::run(args, format, aes_key, game, detect, quiet).map(|()| 0)
             }
-            Self::Verify(args) => verify::run(args, format, aes_key, game, detect, quiet),
+            Self::Verify(args) => verify::run(args, format, selectors, quiet),
             Self::Profile { cmd } => profile::run(cmd, format, quiet),
         }
     }
