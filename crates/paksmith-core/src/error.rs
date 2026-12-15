@@ -1911,6 +1911,8 @@ pub enum AllocationContext {
     /// `MountedSet::winning_paths`' room for a mount's virtual root in
     /// front of one entry's path.
     MountedSetPathBytes,
+    /// A loose-file container's index, one item per file listed.
+    LooseIndex,
 }
 
 impl AllocationContext {
@@ -1941,6 +1943,7 @@ impl AllocationContext {
             | Self::DedupSurvivorFlags
             | Self::EntryReadCounts
             | Self::MountedSetWinners
+            | Self::LooseIndex
             | Self::ByPathLookup
             | Self::V10NonEncodedEntries
             | Self::V10PhiEntries
@@ -1981,6 +1984,7 @@ impl fmt::Display for AllocationContext {
             Self::EntryReadCounts => "read counts for entries",
             Self::MountedSetWinners => "mounted-set winner entries",
             Self::MountedSetPathBytes => "mounted-set virtual path",
+            Self::LooseIndex => "loose-file index entries",
         };
         f.write_str(s)
     }
@@ -8877,6 +8881,7 @@ mod tests {
                 AllocationContext::MountedSetPathBytes,
                 "mounted-set virtual path",
             ),
+            (AllocationContext::LooseIndex, "loose-file index entries"),
         ];
         for (context, expected) in cases {
             assert_eq!(context.to_string(), *expected);
@@ -8927,6 +8932,7 @@ mod tests {
             (AllocationContext::EntryReadCounts, BoundsUnit::Items),
             (AllocationContext::MountedSetWinners, BoundsUnit::Items),
             (AllocationContext::MountedSetPathBytes, BoundsUnit::Bytes),
+            (AllocationContext::LooseIndex, BoundsUnit::Items),
         ];
         for (context, expected) in cases {
             assert_eq!(

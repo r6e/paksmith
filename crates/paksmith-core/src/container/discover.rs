@@ -106,7 +106,8 @@ pub struct DiscoveredArchives {
     pub skipped: Vec<DiscoverNotice>,
 }
 
-/// Why [`discover_archives`] left an entry out.
+/// Why a directory walk, such as [`discover_archives`]'s, left an entry
+/// out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DiscoverReason {
@@ -118,23 +119,37 @@ pub enum DiscoverReason {
     /// The entry is named like an archive but is neither a regular file
     /// nor a directory (a FIFO, socket or device), or a link to one.
     NotARegularFile,
+    /// The entry is a symbolic link that names a file: by its target off
+    /// Windows, and on Windows by the link's own type, a file symbolic
+    /// link whatever its target is, a file, a directory or nothing. A
+    /// loose-file listing leaves it out, never listing or reading through
+    /// it, and on Windows classifies it without touching its target.
+    /// [`discover_archives`] never gives this.
+    SymlinkedFile,
+    /// The entry's name isn't valid UTF-8, or on unix holds a `\`, so it
+    /// can't name a loose-file entry the same way on every platform.
+    /// [`discover_archives`] never gives this.
+    UnportableName,
 }
 
 impl DiscoverReason {
-    /// The reason's token: `unreadable`, `symlinked_directory` or
-    /// `not_a_regular_file`. Wire vocabulary: renaming one is a breaking
-    /// change.
+    /// The reason's token: `unreadable`, `symlinked_directory`,
+    /// `not_a_regular_file`, `symlinked_file` or `unportable_name`. Wire
+    /// vocabulary: renaming one is a breaking change.
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Unreadable => "unreadable",
             Self::SymlinkedDirectory => "symlinked_directory",
             Self::NotARegularFile => "not_a_regular_file",
+            Self::SymlinkedFile => "symlinked_file",
+            Self::UnportableName => "unportable_name",
         }
     }
 }
 
-/// An entry [`discover_archives`] left out, and why.
+/// An entry a directory walk, such as [`discover_archives`]'s, left out,
+/// and why.
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct DiscoverNotice {
@@ -743,11 +758,19 @@ mod tests {
             DiscoverReason::Unreadable,
             DiscoverReason::SymlinkedDirectory,
             DiscoverReason::NotARegularFile,
+            DiscoverReason::SymlinkedFile,
+            DiscoverReason::UnportableName,
         ]
         .map(DiscoverReason::as_str);
         assert_eq!(
             tokens,
-            ["unreadable", "symlinked_directory", "not_a_regular_file"]
+            [
+                "unreadable",
+                "symlinked_directory",
+                "not_a_regular_file",
+                "symlinked_file",
+                "unportable_name",
+            ]
         );
     }
 
