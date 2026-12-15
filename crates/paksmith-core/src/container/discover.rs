@@ -1,4 +1,5 @@
-//! Finding the archives under a directory.
+//! Finding the archives under a directory, and listing a tree of loose
+//! files.
 
 use std::ffi::OsStr;
 use std::fs;
@@ -119,11 +120,18 @@ pub struct DiscoveredArchives {
 pub enum DiscoverReason {
     /// The entry, or the directory, couldn't be read.
     Unreadable,
-    /// The entry is a symbolic link (or a Windows junction) to a
-    /// directory, which discovery doesn't descend.
+    /// The entry is a link that names a directory, which a walk doesn't
+    /// descend: by its target, or in a loose-file listing on Windows by
+    /// the link's own type, a directory symbolic link or a junction
+    /// whatever its target is, dangling included. That listing classifies
+    /// it without touching its target.
     SymlinkedDirectory,
-    /// The entry is named like an archive but is neither a regular file
-    /// nor a directory (a FIFO, socket or device), or a link to one.
+    /// The entry is neither a regular file nor a directory (a FIFO,
+    /// socket or device), or, except in a loose-file listing on Windows,
+    /// a link to one. On Windows a loose-file listing also gives it for
+    /// an entry listed as a link that is no longer one when it is stat'd.
+    /// [`discover_archives`] gives it only for an entry named like an
+    /// archive.
     NotARegularFile,
     /// The entry is a symbolic link that names a file: by its target off
     /// Windows, and on Windows by the link's own type, a file symbolic
@@ -297,13 +305,18 @@ struct Limits {
 
 /// [`discover_archives`] with `limits` for its caps.
 fn discover_within(root: &Path, limits: Limits) -> crate::Result<DiscoveredArchives> {
-    let metadata =
-        fs::metadata(root).map_err(|source| root_unreadable::<Discover>(root, source))?;
+    walk_tree(Walk::new(root, limits)).map(Walk::finish)
+}
+
+/// Read `walk`'s root, which must be a directory, then every
+/// subdirectory it queues.
+fn walk_tree<R: Rules>(mut walk: Walk<'_, R>) -> crate::Result<Walk<'_, R>> {
+    let root = walk.root;
+    let metadata = fs::metadata(root).map_err(|source| root_unreadable::<R>(root, source))?;
     if !metadata.is_dir() {
-        return Err(Discover::error(root, DiscoveryFault::NotADirectory));
+        return Err(R::error(root, DiscoveryFault::NotADirectory));
     }
-    let entries = fs::read_dir(root).map_err(|source| root_unreadable::<Discover>(root, source))?;
-    let mut walk = Walk::new(root, limits);
+    let entries = fs::read_dir(root).map_err(|source| root_unreadable::<R>(root, source))?;
     walk.read(root, entries, 0)?;
     while let Some((dir, depth)) = walk.pending.pop() {
         match fs::read_dir(&dir) {
@@ -311,7 +324,7 @@ fn discover_within(root: &Path, limits: Limits) -> crate::Result<DiscoveredArchi
             Err(e) => walk.leave_out(dir, e)?,
         }
     }
-    Ok(walk.finish())
+    Ok(walk)
 }
 
 /// `root` itself couldn't be read.
@@ -385,10 +398,6 @@ impl Rules for Discover {
 /// Whether `path`'s last extension, ASCII case ignored, names a
 /// container file: the engine mounts a `.pak`, or a `.utoc` with its
 /// `.ucas` partitions, as a container in its own right.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "a loose listing uses it in a later change")
-)]
 fn is_container(path: &Path) -> bool {
     path.extension().is_some_and(|extension| {
         let extension = extension.as_encoded_bytes();
@@ -398,20 +407,49 @@ fn is_container(path: &Path) -> bool {
     })
 }
 
+/// Why `path`'s own name can't name a loose entry, if it can't. A
+/// directory or link is checked by it before it is read or stat'd: on
+/// Windows `d.` would reach a sibling `d`.
+fn unportable(path: &Path) -> Option<DiscoverReason> {
+    path.file_name().and_then(|name| member_name(name).err())
+}
+
+/// What the link at `path` names, as a notice gives it. Off Windows the
+/// target is stat'd, which can reach outside the root; an entry that
+/// has stopped being a link by then is named by its own type, a file
+/// `SymlinkedFile` and a directory `SymlinkedDirectory`. On Windows the
+/// link is classified by its own type without touching its target, a
+/// junction being a directory link, so a dangling link is classified
+/// too; an entry that has stopped being a link by then is
+/// `NotARegularFile`.
+fn link_reason(path: &Path) -> io::Result<DiscoverReason> {
+    #[cfg(windows)]
+    let (dir, file) = {
+        use std::os::windows::fs::FileTypeExt;
+
+        let own = fs::symlink_metadata(path)?.file_type();
+        (own.is_symlink_dir(), own.is_symlink_file())
+    };
+    #[cfg(not(windows))]
+    let (dir, file) = {
+        let target = fs::metadata(path)?;
+        (target.is_dir(), target.is_file())
+    };
+    Ok(if dir {
+        DiscoverReason::SymlinkedDirectory
+    } else if file {
+        DiscoverReason::SymlinkedFile
+    } else {
+        DiscoverReason::NotARegularFile
+    })
+}
+
 /// `name` as a segment of a loose entry's path, or why it can't be one:
 /// it isn't UTF-8, holds a `\` or a `:`, ends in `.` or a space, or is a
 /// Win32 device name, so it wouldn't name the same entry on every
 /// platform. On Windows `d.` would name a sibling `d`, perhaps a link,
 /// `C:a` a path relative to drive `C`, `a:b` a stream of `a`, and `NUL`
 /// perhaps a device.
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "only relative_path, itself unused until a later change, calls it; \
-                  rustc 1.92 counts that a use and later releases don't"
-    )
-)]
 fn member_name(name: &OsStr) -> Result<&str, DiscoverReason> {
     name.to_str()
         .filter(|name| {
@@ -456,10 +494,6 @@ fn is_reserved_device(upper: &str) -> bool {
 /// `path`'s segments below `root`, joined with `/`, or why one of them
 /// can't name a loose entry. A path not below `root`, which the walk
 /// never builds, is `Unreadable`.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "a loose listing uses it in a later change")
-)]
 fn relative_path(root: &Path, path: &Path) -> Result<String, DiscoverReason> {
     let below = path
         .strip_prefix(root)
@@ -472,6 +506,101 @@ fn relative_path(root: &Path, path: &Path) -> Result<String, DiscoverReason> {
         joined.push_str(member_name(segment)?);
     }
     Ok(joined)
+}
+
+/// A regular file a loose listing keeps.
+#[derive(Debug)]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "a loose container opens it in a later change")
+)]
+struct LooseFile {
+    /// The file's path below the root, its segments joined with `/`.
+    path: String,
+}
+
+/// What a loose listing found under a directory.
+#[derive(Debug)]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "a loose container opens it in a later change")
+)]
+struct LooseTree {
+    /// The files kept, in no particular order.
+    files: Vec<LooseFile>,
+    /// A notice for each entry left out, sorted by path.
+    skipped: Vec<DiscoverNotice>,
+}
+
+/// A loose listing's rules, holding the files kept so far. Every regular
+/// file is kept but a container; a link is never listed or read
+/// through, and [`link_reason`] says when its target is stat'd.
+#[derive(Debug, Default)]
+struct Loose {
+    files: Vec<LooseFile>,
+}
+
+impl Rules for Loose {
+    const SKIPPED: &'static str = "entry skipped while listing loose files";
+
+    fn error(root: &Path, fault: DiscoveryFault) -> PaksmithError {
+        PaksmithError::LooseListing {
+            root: root.to_path_buf(),
+            fault,
+        }
+    }
+
+    fn directory(walk: &mut Walk<'_, Self>, path: PathBuf, depth: usize) -> crate::Result<()> {
+        match unportable(&path) {
+            Some(reason) => walk.skip(path, reason, None),
+            None => walk.descend(path, depth),
+        }
+    }
+
+    fn file(walk: &mut Walk<'_, Self>, path: PathBuf) -> crate::Result<()> {
+        if is_container(&path) {
+            tracing::debug!(
+                path = clamp_fs_path(&path),
+                "container passed over while listing loose files"
+            );
+            return Ok(());
+        }
+        match relative_path(walk.root, &path) {
+            Ok(relative) => walk.rules.files.push(LooseFile { path: relative }),
+            Err(reason) => return walk.skip(path, reason, None),
+        }
+        Ok(())
+    }
+
+    fn link(walk: &mut Walk<'_, Self>, path: PathBuf) -> crate::Result<()> {
+        if let Some(reason) = unportable(&path) {
+            return walk.skip(path, reason, None);
+        }
+        match link_reason(&path) {
+            Ok(reason) => walk.skip(path, reason, None),
+            Err(e) => walk.leave_out(path, e),
+        }
+    }
+
+    fn special(walk: &mut Walk<'_, Self>, path: PathBuf) -> crate::Result<()> {
+        walk.skip(path, DiscoverReason::NotARegularFile, None)
+    }
+}
+
+/// List the loose files under `root`, a directory, with `limits` for
+/// the walk's caps.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "a loose container opens it in a later change")
+)]
+fn list_loose_within(root: &Path, limits: Limits) -> crate::Result<LooseTree> {
+    let walk = Walk::with_rules(root, limits, Loose::default());
+    let walk = walk_tree(walk)?;
+    let (rules, skipped) = walk.into_parts();
+    Ok(LooseTree {
+        files: rules.files,
+        skipped,
+    })
 }
 
 /// A depth-first walk, its directories still to read on a stack rather
@@ -1421,13 +1550,7 @@ mod tests {
     fn a_junction_is_left_out_not_descended() {
         let root = tree(&["real/x.pak"]);
         let junction = root.path().join("j");
-        // Relative names keep the temp path, which cmd would parse, off its command line.
-        let made = std::process::Command::new("cmd")
-            .args(["/C", "mklink", "/J", "j", "real"])
-            .current_dir(root.path())
-            .status()
-            .unwrap();
-        assert!(made.success(), "mklink /J failed: {made}");
+        crate::regular_file::test_support::make_junction(root.path(), "j", "real");
         let found = discover_archives(root.path()).unwrap();
         assert_eq!(found.archives, joined(root.path(), &["real/x.pak"]));
         assert_eq!(
@@ -1574,5 +1697,289 @@ mod tests {
         for name in ["pak", ".pak", "a.pak.bak", "a.uasset", "a.ucas2"] {
             assert!(!is_container(Path::new(name)), "{name}");
         }
+    }
+
+    fn listed(root: &Path) -> LooseTree {
+        list_loose_within(root, limits(64, 8)).unwrap()
+    }
+
+    fn listed_paths(tree: &LooseTree) -> Vec<&str> {
+        let mut paths: Vec<&str> = tree.files.iter().map(|f| &*f.path).collect();
+        paths.sort_unstable();
+        paths
+    }
+
+    #[cfg(any(unix, windows))]
+    fn loose_notices(tree: &LooseTree) -> Vec<(&Path, DiscoverReason)> {
+        let notices = tree.skipped.iter();
+        notices.map(|n| (n.path(), n.reason())).collect()
+    }
+
+    fn listing_fault(err: PaksmithError) -> DiscoveryFault {
+        let PaksmithError::LooseListing { fault, .. } = err else {
+            panic!("{err}");
+        };
+        fault
+    }
+
+    /// Every regular file is an entry at its relative path, joined with
+    /// `/`, dotfiles included, except a `.pak`, `.utoc` or `.ucas`: the
+    /// engine mounts a `.pak`, or a `.utoc` with its `.ucas` partitions,
+    /// as a container in its own right, so the listing passes over all
+    /// three with a debug line and no notice.
+    #[test]
+    #[tracing_test::traced_test]
+    fn a_loose_tree_lists_every_file_but_containers() {
+        let root = tree(&[
+            "Game/Content/A.uasset",
+            "Game/Content/Sub/B.ubulk",
+            ".hidden",
+            "noext",
+            "x.pak.bak",
+            "x.PAK",
+            "Game/y.utoc",
+            "Game/y.UCAS",
+            "empty/",
+        ]);
+        let tree = listed(root.path());
+        let want = [
+            ".hidden",
+            "Game/Content/A.uasset",
+            "Game/Content/Sub/B.ubulk",
+            "noext",
+            "x.pak.bak",
+        ];
+        assert_eq!(listed_paths(&tree), want);
+        assert!(tree.skipped.is_empty());
+        logs_assert(|lines: &[&str]| {
+            let passed = "container passed over while listing loose files";
+            let logged = lines.iter().filter(|l| l.contains(passed)).count();
+            (logged == 3)
+                .then_some(())
+                .ok_or(format!("{logged} logged"))
+        });
+    }
+
+    #[test]
+    fn a_missing_loose_root_is_unreadable() {
+        let missing = tree(&[]).path().join("missing");
+        let err = list_loose_within(&missing, limits(8, 8)).unwrap_err();
+        let shown = err.to_string();
+        assert!(
+            shown.starts_with("cannot list loose files under"),
+            "{shown}"
+        );
+        let DiscoveryFault::Unreadable { source } = listing_fault(err) else {
+            panic!("{shown}");
+        };
+        assert_eq!(source.kind(), io::ErrorKind::NotFound);
+    }
+
+    /// A name with a backslash, a directory's included, is left out with
+    /// a notice; such a directory is not descended.
+    #[cfg(unix)]
+    #[test]
+    fn a_backslash_name_is_left_out_unportable() {
+        let root = tree(&[r"a\b.uasset", r"d\e/inner.uasset", "ok/c.uasset"]);
+        let tree = listed(root.path());
+        assert_eq!(listed_paths(&tree), ["ok/c.uasset"]);
+        let (file, dir) = (root.path().join(r"a\b.uasset"), root.path().join(r"d\e"));
+        let want = [
+            (&*file, DiscoverReason::UnportableName),
+            (&*dir, DiscoverReason::UnportableName),
+        ];
+        assert_eq!(loose_notices(&tree), want);
+    }
+
+    /// A name Win32 reads otherwise, ending in `.` or a space, holding a
+    /// `:` or naming a device, a directory's or a link's included, is left
+    /// out with a notice; such a directory is not descended, and such a
+    /// link is not classified. A device name inside a longer stem is kept.
+    #[cfg(unix)]
+    #[test]
+    fn a_name_win32_reads_otherwise_is_left_out_unportable() {
+        let root = tree(&[
+            "a.uasset.",
+            "d./inner.uasset",
+            "x ",
+            "C:a.uasset",
+            "a:b/inner.uasset",
+            "con.uasset",
+            "NUL/inner.uasset",
+            "com0.uasset",
+            "ok/c.uasset",
+        ]);
+        let at = |n: &str| root.path().join(n);
+        link("ok", &at("l."));
+        let tree = listed(root.path());
+        assert_eq!(listed_paths(&tree), ["com0.uasset", "ok/c.uasset"]);
+        let want = [
+            (at("C:a.uasset"), DiscoverReason::UnportableName),
+            (at("NUL"), DiscoverReason::UnportableName),
+            (at("a.uasset."), DiscoverReason::UnportableName),
+            (at("a:b"), DiscoverReason::UnportableName),
+            (at("con.uasset"), DiscoverReason::UnportableName),
+            (at("d."), DiscoverReason::UnportableName),
+            (at("l."), DiscoverReason::UnportableName),
+            (at("x "), DiscoverReason::UnportableName),
+        ];
+        let want: Vec<_> = want.iter().map(|(p, r)| (p.as_path(), *r)).collect();
+        assert_eq!(loose_notices(&tree), want);
+    }
+
+    /// Windows only: Win32 drops a trailing `.`, so reading a directory
+    /// `d.` as `root\d.` would list its sibling `d`, here a junction
+    /// out of the root. `d.` is refused before it is read, a link `l.`
+    /// beside a junction `l` before it is classified, and nothing outside
+    /// the root is listed. A symbolic link needs a privilege some hosts
+    /// lack, so without it `l.` is not made.
+    #[cfg(windows)]
+    #[test]
+    fn a_trailing_dot_directory_on_windows_does_not_alias_its_sibling() {
+        use crate::regular_file::test_support::{make_junction, symlink_made};
+
+        let base = tree(&["outside/x.uasset", "root/ok.uasset"]);
+        let root = base.path().join("root");
+        make_junction(&root, "d", r"..\outside");
+        make_junction(&root, "l", r"..\outside");
+        let verbatim = |n: &str| PathBuf::from(format!(r"\\?\{}", root.join(n).display()));
+        fs::create_dir(verbatim("d.")).unwrap();
+        fs::write(verbatim("d.").join("y.uasset"), b"").unwrap();
+        fs::write(verbatim("a.uasset."), b"").unwrap();
+        let mut want = vec![
+            (root.join("a.uasset."), DiscoverReason::UnportableName),
+            (root.join("d"), DiscoverReason::SymlinkedDirectory),
+            (root.join("d."), DiscoverReason::UnportableName),
+            (root.join("l"), DiscoverReason::SymlinkedDirectory),
+        ];
+        let made = std::os::windows::fs::symlink_dir(r"..\outside", verbatim("l."));
+        if symlink_made(made) {
+            want.push((root.join("l."), DiscoverReason::UnportableName));
+        }
+        let tree = listed(&root);
+        assert_eq!(listed_paths(&tree), ["ok.uasset"]);
+        let want: Vec<_> = want.iter().map(|(p, r)| (p.as_path(), *r)).collect();
+        assert_eq!(loose_notices(&tree), want);
+    }
+
+    /// Linux only: APFS refuses a name that isn't UTF-8.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_name_that_is_not_utf8_is_left_out_unportable() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let root = tree(&["ok.uasset"]);
+        let file = root.path().join(OsStr::from_bytes(b"\xff.uasset"));
+        let dir = root.path().join(OsStr::from_bytes(b"\xfe"));
+        fs::write(&file, b"").unwrap();
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("inner.uasset"), b"").unwrap();
+        let tree = listed(root.path());
+        let want = [
+            (&*dir, DiscoverReason::UnportableName),
+            (&*file, DiscoverReason::UnportableName),
+        ];
+        assert_eq!(loose_notices(&tree), want);
+        assert_eq!(listed_paths(&tree), ["ok.uasset"]);
+    }
+
+    /// No link is listed through: one to a file, to a directory, to a
+    /// FIFO or to nothing is left out, each with its own reason. A FIFO is left
+    /// out whatever its name, without being opened.
+    #[cfg(unix)]
+    #[test]
+    fn a_loose_link_or_special_file_is_left_out() {
+        let outside = tree(&["secret.uasset", "dir/x.uasset"]);
+        let root = tree(&["real.uasset", "sub/"]);
+        let (out, at) = (
+            |n: &str| outside.path().join(n),
+            |n: &str| root.path().join(n),
+        );
+        make_fifo(&out("pipe"));
+        make_fifo(&at("pipe.pak"));
+        link(out("secret.uasset"), &at("f.uasset"));
+        link(out("dir"), &at("d"));
+        link(out("pipe"), &at("p.uasset"));
+        link("missing", &at("sub/ghost.uasset"));
+        let tree = listed(root.path());
+        assert_eq!(listed_paths(&tree), ["real.uasset"]);
+        let want = [
+            (at("d"), DiscoverReason::SymlinkedDirectory),
+            (at("f.uasset"), DiscoverReason::SymlinkedFile),
+            (at("p.uasset"), DiscoverReason::NotARegularFile),
+            (at("pipe.pak"), DiscoverReason::NotARegularFile),
+            (at("sub/ghost.uasset"), DiscoverReason::Unreadable),
+        ];
+        let want: Vec<_> = want.iter().map(|(p, r)| (p.as_path(), *r)).collect();
+        assert_eq!(loose_notices(&tree), want);
+        let kind = tree.skipped[4].error().map(io::Error::kind);
+        assert_eq!(kind, Some(io::ErrorKind::NotFound));
+    }
+
+    /// Windows only: a link is classified by its own type without
+    /// touching its target. A junction is a directory link even once its
+    /// target is gone, and a file symbolic link is a file link even
+    /// dangling, or naming a directory; none is listed through. A
+    /// symbolic link needs a privilege some hosts lack, so without it
+    /// only the junctions are checked.
+    #[cfg(windows)]
+    #[test]
+    fn a_loose_link_on_windows_is_classified_by_its_own_type() {
+        use std::os::windows::fs::{symlink_dir, symlink_file};
+
+        use crate::regular_file::test_support::{make_junction, symlink_made};
+
+        let root = tree(&["real/x.uasset", "a.uasset", "gone/"]);
+        let at = |n: &str| root.path().join(n);
+        make_junction(root.path(), "j", "real");
+        make_junction(root.path(), "dangling", "gone");
+        fs::remove_dir(at("gone")).unwrap();
+        let mut want = vec![
+            (at("dangling"), DiscoverReason::SymlinkedDirectory),
+            (at("j"), DiscoverReason::SymlinkedDirectory),
+        ];
+        if symlink_made(symlink_file("a.uasset", at("f.uasset"))) {
+            symlink_file("missing", at("g.uasset")).unwrap();
+            symlink_file("real", at("fd")).unwrap();
+            symlink_dir("real", at("dl")).unwrap();
+            want.extend([
+                (at("dl"), DiscoverReason::SymlinkedDirectory),
+                (at("f.uasset"), DiscoverReason::SymlinkedFile),
+                (at("fd"), DiscoverReason::SymlinkedFile),
+                (at("g.uasset"), DiscoverReason::SymlinkedFile),
+            ]);
+        }
+        let tree = listed(root.path());
+        assert_eq!(listed_paths(&tree), ["a.uasset", "real/x.uasset"]);
+        want.sort_by(|a, b| a.0.cmp(&b.0));
+        let want: Vec<_> = want.iter().map(|(p, r)| (p.as_path(), *r)).collect();
+        assert_eq!(loose_notices(&tree), want);
+        assert!(tree.skipped.iter().all(|n| n.error().is_none()));
+    }
+
+    /// Windows only: an entry that is no longer a link when classified,
+    /// a file or a directory, is neither link reason.
+    #[cfg(windows)]
+    #[test]
+    fn link_reason_on_windows_gives_a_non_link_not_a_regular_file() {
+        let root = tree(&["a.uasset", "d/"]);
+        for name in ["a.uasset", "d"] {
+            let reason = link_reason(&root.path().join(name)).unwrap();
+            assert_eq!(reason, DiscoverReason::NotARegularFile, "{name}");
+        }
+    }
+
+    #[test]
+    #[tracing_test::traced_test]
+    fn a_loose_notice_is_logged_with_its_path_clamped() {
+        use crate::untrusted::test_support::{hostile_path, lines_clamped};
+
+        let mut walk = Walk::with_rules(Path::new("Mods"), limits(8, 8), Loose::default());
+        let error = io::Error::from(io::ErrorKind::PermissionDenied);
+        walk.leave_out(hostile_path("D").into(), error).unwrap();
+        logs_assert(lines_clamped(
+            "entry skipped while listing loose files",
+            "D",
+        ));
     }
 }
