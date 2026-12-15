@@ -40,7 +40,8 @@ The load-bearing library. All format knowledge, parsing logic, and data models l
 ### Modules — current
 
 - `container/` — archive format readers. Each format implements the
-  `ContainerReader` trait. Currently ships `pak` only; `iostore` is planned.
+  `ContainerReader` trait. Currently ships `pak` and loose directories;
+  `iostore` is planned.
   - `container/pak/` — UE pak format reader, versions v3 through v11. Streaming
     `read_entry_to`, opt-in SHA-1 verification (`verify`, `verify_entry`,
     `verify_index`, including FDI/PHI region hashing on v10+), zlib, Gzip,
@@ -80,6 +81,20 @@ The load-bearing library. All format knowledge, parsing logic, and data models l
     a link it finds: off Windows it stats the link's target to name its
     notice, and on Windows it classifies a link by its own type without
     touching its target; the files come out sorted by path bytes.
+  - `container/loose.rs` — `open_loose`, `LooseOptions` and
+    `OpenedLoose`: a directory of loose cooked files as a container,
+    listed once and eagerly. Off Windows the listing's stat of a link's
+    target can reach outside the root, a network mount included,
+    trigger an automount, block, or end the open as `LooseListing`
+    when it fails in a way that says nothing about the link; on Windows
+    the listing classifies a link without touching its target. A
+    directory swapped for a link while the listing runs, or a link
+    swapped in before a read's open, is followed, and on Windows
+    following it can contact its target, a UNC share included. A read
+    refuses, as `LooseEntry`, a file gone, resized or, on unix by device
+    and inode, replaced since the listing, past the 8 GiB cap or, read
+    whole off 64-bit, past `usize`, and writes no more than the listed
+    size, reading one byte past it at most to see that the file grew.
 - `asset/` — UAsset deserialization. The structural header parser
   (`PackageSummary`, `NameTable` with dual CityHash16 trailer,
   `ImportTable`, `ExportTable`, and the `AssetContext` bundle threaded
