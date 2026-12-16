@@ -165,7 +165,9 @@ pub enum DiscoverReason {
     /// target.
     SymlinkedDirectory,
     /// The entry is neither a regular file nor a directory (a FIFO,
-    /// socket or device), or, off Windows, a link to one.
+    /// socket or device), or, off Windows, a link to one. On Windows
+    /// `std` types no special file, so a socket there is taken as a
+    /// regular file and fails when it is opened.
     ///
     /// [`discover_archives`] gives it only for an entry named like an
     /// archive, except on Windows for one listed as a link that is now a
@@ -186,11 +188,12 @@ pub enum DiscoverReason {
     /// Win32 device name (see
     /// [`is_dos_device_name`](super::is_dos_device_name)), which Win32
     /// reads as another file or a device: a trailing `.` or space is
-    /// dropped, so `d.` names `d`; a `:` makes `C:a` drive-relative and
-    /// `a:b` an alternate data stream; and `NUL` or `con.uasset` can open
-    /// a device. A loose-file listing gives it for these on every
-    /// platform, so a tree lists the same everywhere, and also for a name
-    /// that isn't valid UTF-8 or, on unix, holds a `\`.
+    /// dropped, so `d.` names `d`; a `:` makes a bare `a:b` relative to
+    /// drive `a` and, below a directory, a stream of `a`; and `NUL` or
+    /// `con.uasset` can open a device. A loose-file listing gives it for
+    /// a regular file, directory or link with such a name on every
+    /// platform, and also for a name that isn't valid UTF-8 or, on unix,
+    /// holds a `\`.
     /// [`discover_archives`] gives it only on Windows, where these names
     /// alias.
     UnportableName,
@@ -421,10 +424,11 @@ trait Rules: Sized {
     /// Take `path`, a FIFO, socket or device.
     fn special(walk: &mut Walk<'_, Self>, path: PathBuf) -> crate::Result<()>;
 
-    /// Leave out `path`, refused by its name before its path is read,
-    /// with a [`DiscoverReason::UnportableName`] notice. `subtree` says
-    /// whether it is a directory; a link, never classified, is a leaf.
-    fn unportable(walk: &mut Walk<'_, Self>, path: PathBuf, _subtree: bool) -> crate::Result<()> {
+    /// Leave out `path`, refused by its name before it is stat'd or a
+    /// link's target is touched, with a
+    /// [`DiscoverReason::UnportableName`] notice. `is_dir` is its listed
+    /// type, so a link is never one.
+    fn unportable(walk: &mut Walk<'_, Self>, path: PathBuf, _is_dir: bool) -> crate::Result<()> {
         walk.skip(path, DiscoverReason::UnportableName, None)
     }
 
@@ -512,11 +516,12 @@ fn is_container(path: &Path) -> bool {
     })
 }
 
-/// Why `path`'s own name can't name a loose entry, if it can't. A
-/// directory or link is checked by it before it is read or stat'd: on
-/// Windows `d.` would reach a sibling `d`.
-fn unportable(path: &Path) -> Option<DiscoverReason> {
-    path.file_name().and_then(|name| member_name(name).err())
+/// Whether `path`'s own name can't name a loose entry. A directory or
+/// link is checked by it before it is read or stat'd: on Windows `d.`
+/// would reach a sibling `d`.
+fn has_unportable_name(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| member_name(name).is_err())
 }
 
 /// What the link at `path` names, as a notice gives it. Off Windows the
@@ -686,7 +691,7 @@ impl Rules for Loose {
     }
 
     fn directory(walk: &mut Walk<'_, Self>, path: PathBuf, depth: usize) -> crate::Result<()> {
-        if unportable(&path).is_some() {
+        if has_unportable_name(&path) {
             return Self::unportable(walk, path, true);
         }
         walk.descend(path, depth)
@@ -725,7 +730,7 @@ impl Rules for Loose {
     }
 
     fn link(walk: &mut Walk<'_, Self>, path: PathBuf) -> crate::Result<()> {
-        if unportable(&path).is_some() {
+        if has_unportable_name(&path) {
             return Self::unportable(walk, path, false);
         }
         Self::skip_link(walk, path, None)
@@ -735,9 +740,9 @@ impl Rules for Loose {
         walk.skip(path, DiscoverReason::NotARegularFile, None)
     }
 
-    fn unportable(walk: &mut Walk<'_, Self>, path: PathBuf, subtree: bool) -> crate::Result<()> {
+    fn unportable(walk: &mut Walk<'_, Self>, path: PathBuf, is_dir: bool) -> crate::Result<()> {
         let reason = DiscoverReason::UnportableName;
-        if subtree {
+        if is_dir {
             return Self::skip_subtree(walk, path, reason);
         }
         walk.skip(path, reason, None)
@@ -930,14 +935,14 @@ impl<'a, R: Rules> Walk<'a, R> {
             };
             let name = entry.file_name();
             let path = entry.path();
-            let subtree = || entry.file_type().is_ok_and(|t| t.is_dir());
+            let is_dir = || entry.file_type().is_ok_and(|t| t.is_dir());
             // On Windows `a:b` joins as a path on drive `a`, not below `dir`.
             if path.file_name() != Some(name.as_os_str()) {
-                R::unportable(self, join_below(dir, &name), subtree())?;
+                R::unportable(self, join_below(dir, &name), is_dir())?;
                 continue;
             }
             if R::LEAVES_OUT_WIN32_ALIASES && name_aliases_on_windows(&name.to_string_lossy()) {
-                R::unportable(self, path, subtree())?;
+                R::unportable(self, path, is_dir())?;
                 continue;
             }
             let file_type = match entry.file_type() {
@@ -2564,23 +2569,16 @@ mod tests {
         assert!(source.to_string().contains("a.uasset"), "{source}");
     }
 
-    /// Discovery leaves out an entry refused by its name as a leaf, since
-    /// it drops no directory's notices.
+    /// Discovery leaves out an entry refused by its name with an
+    /// UnportableName notice, directory or not.
     #[test]
     fn a_name_left_out_unportable_by_discovery_is_noticed() {
         let mut walk = walk(Path::new("Paks"));
         Discover::unportable(&mut walk, "Paks/d".into(), true).unwrap();
         Discover::unportable(&mut walk, "Paks/f".into(), false).unwrap();
-        let found = walk.finish();
-        assert_eq!(found.archives, Vec::<PathBuf>::new());
-        let notices: Vec<_> = found
-            .skipped
-            .iter()
-            .map(|n| (n.path(), n.reason()))
-            .collect();
         let unportable = DiscoverReason::UnportableName;
         assert_eq!(
-            notices,
+            notices(&walk.finish()),
             [
                 (Path::new("Paks/d"), unportable),
                 (Path::new("Paks/f"), unportable)
