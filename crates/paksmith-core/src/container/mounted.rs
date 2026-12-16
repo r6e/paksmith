@@ -62,6 +62,9 @@ fn virtual_root_of(mount: &str) -> Result<Box<str>, MountPointFault> {
         {
             return Err(MountPointFault::InvalidSegment);
         }
+        if segment.ends_with(['.', ' ']) {
+            return Err(MountPointFault::UnportableSegment);
+        }
         root.push_str(segment);
         root.push('/');
     }
@@ -98,7 +101,8 @@ impl Mount {
     ///
     /// [`PaksmithError::MountPoint`] when the mount point is over 256
     /// bytes, does not start with three `..` segments, or has a further
-    /// `..`, a `.`, or a segment holding `\`, `:` or a control character.
+    /// `..`, a `.`, a segment holding `\`, `:` or a control character, or a
+    /// segment ending in `.` or a space.
     pub fn at_mount_point(
         source: impl Into<PathBuf>,
         reader: Arc<dyn ContainerReader>,
@@ -875,7 +879,7 @@ mod tests {
     }
 
     const MOUNT_POINTS: &[(&str, Result<&str, MountPointFault>)] = {
-        use MountPointFault::{EscapesRoot, InvalidSegment, NotEngineRelative};
+        use MountPointFault::{EscapesRoot, InvalidSegment, NotEngineRelative, UnportableSegment};
         &[
             ("../../../", Ok("")),
             ("../../..", Ok("")),
@@ -897,6 +901,10 @@ mod tests {
             ("../../../G\\..\\x/", Err(InvalidSegment)),
             ("../../../C:/", Err(InvalidSegment)),
             ("../../../a\u{1}/", Err(InvalidSegment)),
+            ("../../../Game./", Err(UnportableSegment)),
+            ("../../../G/a /", Err(UnportableSegment)),
+            ("../../../.../", Err(UnportableSegment)),
+            ("../../../.a/b.c/", Ok(".a/b.c/")),
         ]
     };
 
