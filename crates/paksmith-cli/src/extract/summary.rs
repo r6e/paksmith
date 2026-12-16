@@ -4,8 +4,8 @@ use std::io::{self, Write};
 
 use serde::Serialize;
 
-use crate::archive_set::SkippedRecord;
-use crate::output::{ResolvedFormat, sanitize_for_display, write_json, write_skipped};
+use crate::archive_set::RunNotices;
+use crate::output::{ResolvedFormat, sanitize_for_display, write_json, write_notices};
 
 #[derive(Debug, Clone)]
 pub(crate) enum EntryOutcome {
@@ -76,10 +76,9 @@ pub(crate) struct ExtractSummary {
     pub(crate) counts: Counts,
     pub(crate) failures: Vec<FailureRecord>,
     pub(crate) outputs: Vec<OutputRecord>,
-    /// The archives a profile-paks run left out because they wouldn't
-    /// open, in mount order. Additive: absent when none were.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub(crate) skipped: Vec<SkippedRecord>,
+    /// The archives left out.
+    #[serde(flatten)]
+    pub(crate) notices: RunNotices,
 }
 
 impl ExtractSummary {
@@ -135,7 +134,7 @@ impl ExtractSummary {
             counts,
             failures,
             outputs,
-            skipped: Vec::new(),
+            notices: RunNotices::default(),
         }
     }
 
@@ -170,7 +169,7 @@ impl ExtractSummary {
                         sanitize_for_display(&f.error)
                     )?;
                 }
-                write_skipped(w, &self.skipped, "  ")
+                write_notices(w, &self.notices, "  ")
             }
         }
     }
@@ -280,8 +279,8 @@ mod tests {
         );
     }
 
-    fn skipped(guid: Option<&str>) -> SkippedRecord {
-        SkippedRecord {
+    fn skipped(guid: Option<&str>) -> crate::archive_set::SkippedRecord {
+        crate::archive_set::SkippedRecord {
             archive: "Paks/d\u{1b}[2J.pak".into(),
             reason: "no_key",
             guid: guid.map(str::to_string),
@@ -300,7 +299,7 @@ mod tests {
     #[test]
     fn table_lists_skipped_archives_sanitized() {
         let mut s = sample();
-        s.skipped = vec![skipped(Some(&"22".repeat(16)))];
+        s.notices.skipped = vec![skipped(Some(&"22".repeat(16)))];
         let table = rendered(&s, ResolvedFormat::Table);
         assert!(
             table.contains(
@@ -314,7 +313,7 @@ mod tests {
     #[test]
     fn json_lists_skipped_archives_and_omits_the_key_when_none() {
         let mut s = sample();
-        s.skipped = vec![skipped(Some(&"22".repeat(16))), skipped(None)];
+        s.notices.skipped = vec![skipped(Some(&"22".repeat(16))), skipped(None)];
         let v: serde_json::Value =
             serde_json::from_str(&rendered(&s, ResolvedFormat::Json)).unwrap();
         assert_eq!(v["schema_version"], 1);

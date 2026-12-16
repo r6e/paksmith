@@ -12,7 +12,7 @@ use clap::Subcommand;
 use paksmith_core::AesKey;
 use paksmith_core::container::OpenOptions;
 
-use crate::archive_set::{Mode, Policy, Selectors, SkippedRecord, open_set};
+use crate::archive_set::{Mode, Policy, Selectors, open_set};
 use crate::output::{EntryRowData, OutputFormat, entry_groups, print_entry_groups};
 
 #[derive(Subcommand)]
@@ -98,9 +98,8 @@ impl EntryRun<'_> {
         let options = OpenOptions::new();
         let opened = open_set(&sources, policy, self.selectors, &options, |_| Ok(None))?;
         let groups = entry_groups(&opened.set, keep);
-        let skipped: Vec<_> = opened.skipped.iter().map(SkippedRecord::from).collect();
         let resolved = format.resolve_with_notice(quiet);
-        print_entry_groups(&groups, mode, &skipped, resolved)?;
-        Ok(u8::from(!skipped.is_empty()))
+        print_entry_groups(&groups, mode, &opened.notices, resolved)?;
+        Ok(u8::from(!opened.notices.skipped.is_empty()))
     }
 }

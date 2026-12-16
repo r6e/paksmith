@@ -63,12 +63,21 @@ pub(crate) struct Selectors<'a> {
     pub(crate) detect: Option<&'a Path>,
 }
 
-/// The archives that opened, in mount order (a later one overrides), the
-/// ones left out, and the once-resolved parse inputs.
+/// The archives that opened, in mount order (a later one overrides), what
+/// the run reports about them, and the once-resolved parse inputs.
 pub(crate) struct OpenedSet {
     pub(crate) inputs: ParseInputs,
     pub(crate) set: Arc<MountedSet>,
-    pub(crate) skipped: Vec<SkipNotice>,
+    pub(crate) notices: RunNotices,
+}
+
+/// What a run over archives reports beside its own output. Each list is
+/// additive, absent from the JSON when empty, and kept by `--quiet`.
+#[derive(Debug, Default, Serialize)]
+pub(crate) struct RunNotices {
+    /// The archives left out because they wouldn't open, in mount order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) skipped: Vec<SkippedRecord>,
 }
 
 /// Open every one of `sources` with `options` before anything is written.
@@ -86,11 +95,22 @@ pub(crate) fn open_set(
     options: &OpenOptions,
     usmap: impl FnOnce(Option<&MappingsSource>) -> UsmapResult,
 ) -> paksmith_core::Result<OpenedSet> {
-    match policy {
-        Policy::FailFast => open_each(sources, selectors, options, usmap),
-        Policy::Skip => open_skipping(sources, selectors, options, usmap),
-    }
+    let (inputs, mounts, skipped) = match policy {
+        Policy::FailFast => open_each(sources, selectors, options, usmap)?,
+        Policy::Skip => open_skipping(sources, selectors, options, usmap)?,
+    };
+    Ok(OpenedSet {
+        inputs,
+        set: Arc::new(MountedSet::new(mounts)),
+        notices: RunNotices {
+            skipped: skipped.iter().map(SkippedRecord::from).collect(),
+        },
+    })
 }
+
+/// What an open policy yields: the parse inputs, the mounts at the root,
+/// and the archives left out.
+type Opened = (ParseInputs, Vec<Mount>, Vec<SkipNotice>);
 
 /// [`Policy::FailFast`]: every reader (open file handle + parsed index) is
 /// held at once, the memory price of the all-open-before-write guarantee.
@@ -101,7 +121,7 @@ fn open_each(
     selectors: Selectors<'_>,
     options: &OpenOptions,
     usmap: impl FnOnce(Option<&MappingsSource>) -> UsmapResult,
-) -> paksmith_core::Result<OpenedSet> {
+) -> paksmith_core::Result<Opened> {
     let Selectors {
         aes_key,
         game,
@@ -118,11 +138,7 @@ fn open_each(
         let reader = paksmith_core::container::open_with(pak, ctx.key.as_ref(), options)?;
         mounts.push(Mount::new(pak.clone(), reader));
     }
-    Ok(OpenedSet {
-        inputs,
-        set: Arc::new(MountedSet::new(mounts)),
-        skipped: Vec::new(),
-    })
+    Ok((inputs, mounts, Vec::new()))
 }
 
 /// [`Policy::Skip`].
@@ -131,7 +147,7 @@ fn open_skipping(
     selectors: Selectors<'_>,
     options: &OpenOptions,
     usmap: impl FnOnce(Option<&MappingsSource>) -> UsmapResult,
-) -> paksmith_core::Result<OpenedSet> {
+) -> paksmith_core::Result<Opened> {
     let Selectors {
         aes_key,
         game,
@@ -144,11 +160,7 @@ fn open_skipping(
     if opened.mounts.is_empty() && !skipped.is_empty() {
         return Err(skipped.swap_remove(0).into_error());
     }
-    Ok(OpenedSet {
-        inputs,
-        set: Arc::new(MountedSet::new(opened.mounts)),
-        skipped,
-    })
+    Ok((inputs, opened.mounts, skipped))
 }
 
 /// An archive a run left out, and why.
