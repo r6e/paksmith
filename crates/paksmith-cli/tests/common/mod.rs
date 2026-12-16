@@ -336,6 +336,23 @@ pub fn add_pak_path_profile(config_dir: &std::path::Path, id: &str, pattern: &st
         .success();
 }
 
+/// `paksmith --format json <args>` under a fresh config dir.
+pub fn json_run(args: &[&std::ffi::OsStr]) -> assert_cmd::assert::Assert {
+    let cfg = tempfile::tempdir().unwrap();
+    paksmith_json(cfg.path()).args(args).assert()
+}
+
+/// The JSON document of a run, which must have exited `code`.
+pub fn doc(assert: assert_cmd::assert::Assert, code: i32) -> serde_json::Value {
+    serde_json::from_slice(&assert.code(code).get_output().stdout).unwrap()
+}
+
+/// The `field` of each element of `doc[key]`.
+pub fn column<'a>(doc: &'a serde_json::Value, key: &str, field: &str) -> Vec<&'a str> {
+    let rows = doc[key].as_array().unwrap().iter();
+    rows.map(|r| r[field].as_str().unwrap()).collect()
+}
+
 /// A `paksmith` invocation pinned to JSON output (#658).
 pub fn paksmith_json(config_dir: &std::path::Path) -> assert_cmd::Command {
     let mut c = assert_cmd::Command::cargo_bin("paksmith").unwrap();

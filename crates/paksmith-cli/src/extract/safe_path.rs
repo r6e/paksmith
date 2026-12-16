@@ -43,6 +43,36 @@ fn is_name_hazard(c: char) -> bool {
     crate::output::is_terminal_hazard(c) || matches!(c, '\u{F001}'..='\u{F01F}')
 }
 
+/// Whether `path` starts with a Windows drive prefix (`C:`).
+fn starts_with_drive(path: &str) -> bool {
+    matches!(path.as_bytes(), [d, b':', ..] if d.is_ascii_alphabetic())
+}
+
+/// Refuses `member`, an entry's path below its mount's root, as
+/// [`safe_join`] refuses it at the engine root when it names no file below
+/// the root (empty, or only `.` and empty segments) or starts with a
+/// separator or a drive prefix, before the root is prefixed and would hide
+/// that.
+pub(crate) fn check_member(member: &str) -> Result<(), SafePathError> {
+    if member.is_empty() {
+        return Err(SafePathError::Empty);
+    }
+    let names_nothing = member.split(['/', '\\']).all(|s| s.is_empty() || s == ".");
+    if names_nothing {
+        return Err(SafePathError::Escapes(member.to_owned()));
+    }
+    refuse_rooted(member)
+}
+
+/// Refuses `path` when it starts with a separator or a Windows drive
+/// prefix (`C:`).
+fn refuse_rooted(path: &str) -> Result<(), SafePathError> {
+    if path.starts_with(['/', '\\']) || starts_with_drive(path) {
+        return Err(SafePathError::Escapes(path.to_owned()));
+    }
+    Ok(())
+}
+
 /// Map an untrusted pak `entry_path` to a path strictly under `output_root`.
 ///
 /// Lexical only — never canonicalizes: the leaf does not exist yet, and where
@@ -63,16 +93,9 @@ pub(crate) fn safe_join(
         return Err(SafePathError::Empty);
     }
 
-    let normalized = entry_path.replace('\\', "/");
-
     // Reject POSIX-absolute and Windows drive/UNC up front.
-    if normalized.starts_with('/') {
-        return Err(SafePathError::Escapes(entry_path.to_string()));
-    }
-    let bytes = normalized.as_bytes();
-    if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
-        return Err(SafePathError::Escapes(entry_path.to_string())); // C:
-    }
+    refuse_rooted(entry_path)?;
+    let normalized = entry_path.replace('\\', "/");
 
     // Collect clean components; reject any `..` or rooted component.
     let mut parts: Vec<&str> = Vec::new();

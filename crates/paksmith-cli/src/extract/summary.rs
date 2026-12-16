@@ -55,10 +55,12 @@ pub(crate) struct FailureRecord {
 #[derive(Debug, Serialize)]
 pub(crate) struct ExtractSummary {
     /// Schema version for forward-compatibility. Consumers may check this
-    /// before parsing; currently always 1. A key that appears only in runs
-    /// for which every earlier version emitted no document does not bump:
-    /// `sources` (#655, a mode that didn't exist) and `skipped` (#1084,
-    /// runs that used to exit 2).
+    /// before parsing; 2 since #1084, when `entry` values and the output
+    /// tree moved under each archive's mount point. Additive optional keys
+    /// don't bump it: `sources` (#655) and `skipped` (#1084) appear only in runs
+    /// that emitted no document before, and `mount_fallbacks` (#1084, an
+    /// archive whose mount point is refused) leaves every other key and
+    /// path as it was.
     pub(crate) schema_version: u32,
     /// Source archive label. Explicit-path runs: the one path,
     /// unchanged from pre-#655. Profile-paks runs: every mounted
@@ -76,7 +78,7 @@ pub(crate) struct ExtractSummary {
     pub(crate) counts: Counts,
     pub(crate) failures: Vec<FailureRecord>,
     pub(crate) outputs: Vec<OutputRecord>,
-    /// The archives left out.
+    /// The archives left out, and those mounted at the root.
     #[serde(flatten)]
     pub(crate) notices: RunNotices,
 }
@@ -127,7 +129,7 @@ impl ExtractSummary {
         failures.sort_by(|a, b| a.entry.cmp(&b.entry));
         Self {
             sources: Vec::new(),
-            schema_version: 1,
+            schema_version: 2,
             pak,
             output_dir,
             dry_run,
@@ -316,7 +318,7 @@ mod tests {
         s.notices.skipped = vec![skipped(Some(&"22".repeat(16))), skipped(None)];
         let v: serde_json::Value =
             serde_json::from_str(&rendered(&s, ResolvedFormat::Json)).unwrap();
-        assert_eq!(v["schema_version"], 1);
+        assert_eq!(v["schema_version"], 2);
         assert_eq!(v["skipped"][0]["archive"], "Paks/d\u{1b}[2J.pak");
         assert_eq!(v["skipped"][0]["reason"], "no_key");
         assert_eq!(v["skipped"][0]["guid"], "22".repeat(16));
@@ -342,7 +344,7 @@ mod tests {
         let mut buf = Vec::new();
         s.render(ResolvedFormat::Json, &mut buf).unwrap();
         let v: serde_json::Value = serde_json::from_slice(&buf).unwrap();
-        assert_eq!(v["schema_version"], 1);
+        assert_eq!(v["schema_version"], 2);
         assert_eq!(v["pak"], "Game.pak");
         assert_eq!(v["counts"]["converted"], 1);
         assert_eq!(v["failures"][0]["entry"], "B.uasset");

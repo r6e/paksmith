@@ -178,6 +178,20 @@ pak path always does, and as before, to fail on an archive the profile has
 no key for even when its index isn't encrypted. `inspect` still fails on
 such an archive.
 
+Each archive's entries sit under the virtual root its mount point names, in
+`list` and `search` rows, `--filter`, `--regex`, and `extract`'s summary and
+output tree, one explicit archive included: under `../../../Game/` the entry
+`Content/A.uasset` is `Game/Content/A.uasset`. An archive whose mount point
+paksmith refuses, such as one that doesn't start with `../../../`, keeps its
+raw paths: it is logged as a warning and recorded under `mount_fallbacks`
+(`{archive, mount_point, error}`, `error` naming the rule it breaks) and on a
+`MOUNT FALLBACK` table line, which `--quiet` keeps. The exit code is
+unchanged. Under any root, `extract` refuses an entry whose own path starts
+with `/`, `\` or a drive prefix such as `C:`, or names no file (empty, or
+only `.` segments). `inspect` still takes the entry's path inside the archive,
+`Content/A.uasset` here, rather than the path `list` prints. Because paths
+moved, the `schema_version` of `list`, `search` and `extract` JSON is 2.
+
 `paksmith list` auto-detects whether stdout is a terminal — emits a human-readable
 table (with color; set `NO_COLOR` to disable) interactively, JSON when piped or
 redirected. Override with `--format table` or `--format json`. `--quiet` silences
@@ -196,7 +210,7 @@ which governs the stdout payload. The JSON shape is
 a versioned envelope shared with `search`:
 
 ```json
-{ "schema_version": 1, "entries": [ { "path": "...", "size": 123, "...": "..." } ] }
+{ "schema_version": 2, "entries": [ { "path": "...", "size": 123, "...": "..." } ] }
 ```
 
 ### `paksmith profile`
@@ -333,8 +347,13 @@ classes (textures, meshes, data tables, sound waves) additionally
 surface their typed export data.
 
 ```sh
-cargo run -p paksmith-cli -- inspect path/to/archive.pak Game/Maps/Demo.uasset
+cargo run -p paksmith-cli -- inspect path/to/archive.pak Content/Maps/Demo.uasset
 ```
+
+The asset is named by its path inside the archive, without the root its
+mount point names, also when a profile's archives are searched for it
+(`--game hero inspect Content/A.uasset`): under `../../../Game/` that is
+`Content/A.uasset`, not the `Game/Content/A.uasset` that `list` prints.
 
 ## Testing
 

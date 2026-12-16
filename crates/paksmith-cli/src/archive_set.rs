@@ -8,7 +8,7 @@ use serde::Serialize;
 use paksmith_core::asset::{ParseInputs, Usmap};
 use paksmith_core::container::{Mount, MountedSet, OpenOptions, SkipNotice, open_archives};
 use paksmith_core::profile::resolve::resolve_set_context;
-use paksmith_core::{AesKey, KeyGuid, MappingsSource};
+use paksmith_core::{AesKey, KeyGuid, MappingsSource, PaksmithError};
 
 use crate::key_resolve::resolve_pak_context;
 
@@ -78,6 +78,53 @@ pub(crate) struct RunNotices {
     /// The archives left out because they wouldn't open, in mount order.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) skipped: Vec<SkippedRecord>,
+    /// The archives mounted at the root because their mount point was
+    /// refused, in mount order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) mount_fallbacks: Vec<MountFallback>,
+}
+
+/// An archive whose mount point was refused, so its entries sit at the
+/// virtual root under their raw paths.
+#[derive(Debug, Serialize)]
+pub(crate) struct MountFallback {
+    pub(crate) archive: String,
+    /// The mount point as read, clamped by core.
+    pub(crate) mount_point: String,
+    /// The rule the mount point breaks.
+    pub(crate) error: String,
+}
+
+/// Each of `mounts` under the virtual root its mount point names, or at the
+/// root with a [`MountFallback`] (also logged as a warning) when core
+/// refuses the mount point.
+fn at_mount_points(mounts: Vec<Mount>) -> paksmith_core::Result<(Vec<Mount>, Vec<MountFallback>)> {
+    let mut placed = Vec::with_capacity(mounts.len());
+    let mut fallbacks = Vec::new();
+    for mount in mounts {
+        match Mount::at_mount_point(mount.source(), Arc::clone(mount.reader())) {
+            Ok(rooted) => placed.push(rooted),
+            Err(PaksmithError::MountPoint {
+                mount_point, fault, ..
+            }) => {
+                let fallback = MountFallback {
+                    archive: mount.source().display().to_string(),
+                    mount_point,
+                    error: fault.to_string(),
+                };
+                tracing::warn!(
+                    archive = fallback.archive.as_str(),
+                    mount_point = fallback.mount_point.as_str(),
+                    error = fallback.error.as_str(),
+                    "mount point refused; archive mounted at the root"
+                );
+                fallbacks.push(fallback);
+                placed.push(mount);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok((placed, fallbacks))
 }
 
 /// Open every one of `sources` with `options` before anything is written.
@@ -99,11 +146,13 @@ pub(crate) fn open_set(
         Policy::FailFast => open_each(sources, selectors, options, usmap)?,
         Policy::Skip => open_skipping(sources, selectors, options, usmap)?,
     };
+    let (mounts, mount_fallbacks) = at_mount_points(mounts)?;
     Ok(OpenedSet {
         inputs,
         set: Arc::new(MountedSet::new(mounts)),
         notices: RunNotices {
             skipped: skipped.iter().map(SkippedRecord::from).collect(),
+            mount_fallbacks,
         },
     })
 }

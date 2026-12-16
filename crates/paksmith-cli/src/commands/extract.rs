@@ -35,9 +35,11 @@ pub(crate) struct ExtractArgs {
     /// a profile with `pak_paths` patterns — then every matching
     /// archive is extracted. Archives mount in UE patch order (`_P`
     /// patches after base archives, a higher `_N_P` after a lower one,
-    /// otherwise path order), and a virtual path present in several
-    /// archives extracts from the LAST one only; shadowed copies are
-    /// skipped, not collisions.
+    /// otherwise path order). Each archive's entries sit under the
+    /// virtual root its mount point names, or, when that mount point is
+    /// refused, at their raw paths with a `mount_fallbacks` record. A
+    /// virtual path present in several archives extracts from the LAST
+    /// one only; shadowed copies are skipped, not collisions.
     ///
     /// A matching archive that won't open is left out: it is logged as a
     /// warning, listed under `skipped` in the summary, and the run exits 1.
