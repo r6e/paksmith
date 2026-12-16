@@ -87,6 +87,9 @@ pub struct OpenedLoose {
     /// The container, at the virtual root its mount point names.
     pub mount: Mount,
     /// A notice for each entry left out of the listing, sorted by path.
+    /// A regular `.pak`, `.utoc` or `.ucas` file is a container, not an
+    /// entry, and has none; [`open_loose`] says which notices a directory
+    /// left out keeps.
     pub skipped: Vec<DiscoverNotice>,
 }
 
@@ -149,7 +152,8 @@ pub struct OpenedLoose {
 /// listing fails partway, a read below it fails in a way that says
 /// nothing about the entry, or the tree passes 1,048,576 directory
 /// entries, 32 levels or 256 MiB of paths; [`PaksmithError::InvalidIndex`]
-/// when the index, or a read budget's counts, can't be reserved.
+/// when the index, or a read budget's counts or its scratch of file
+/// identities, can't be reserved.
 pub fn open_loose(root: &Path, options: &LooseOptions) -> crate::Result<OpenedLoose> {
     let mount_point = options
         .mount_point

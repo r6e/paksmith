@@ -45,8 +45,9 @@ pub(crate) mod test_support {
         assert!(made.unwrap().success(), "mkfifo {}", at.display());
     }
 
-    /// Make a junction `name` in `dir` to `target`, a directory there. A
-    /// junction needs no privilege to make, unlike a symbolic link.
+    /// Make a junction `name` in `dir` to `target`, a directory, relative
+    /// to `dir`. A junction needs no privilege to make, unlike a symbolic
+    /// link.
     #[cfg(windows)]
     pub(crate) fn make_junction(dir: &std::path::Path, name: &str, target: &str) {
         // Relative names keep the temp path, which cmd would parse, off its command line.
