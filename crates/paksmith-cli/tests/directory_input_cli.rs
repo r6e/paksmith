@@ -13,7 +13,10 @@ fn list_and_search_read_the_archives_under_a_directory() {
     let _ = v5_pak_file(dir.path(), "Paks/b.pak", b"B");
     let _ = v5_pak_file(dir.path(), "Paks/sub/a_P.pak", b"A");
     for command in ["list", "search"] {
-        let doc = doc(json_run(&[command.as_ref(), dir.path().as_os_str()]), 0);
+        let assert = json_run(&[command.as_ref(), dir.path().as_os_str()]).success();
+        let stderr = String::from_utf8_lossy(&assert.get_output().stderr);
+        assert!(!stderr.contains("IoStore"), "{stderr}");
+        let doc = doc(assert, 0);
         assert_eq!(
             file_names(&doc, "entries", Some("source")),
             ["b.pak", "a_P.pak"]
@@ -51,6 +54,45 @@ fn directory_and_file_arguments_merge_in_patch_order() {
         file_names(&doc, "entries", Some("source")),
         ["b.pak", "a_P.pak"]
     );
+}
+
+/// A directory with no archive below it counts the IoStore containers it
+/// found instead.
+#[test]
+fn a_directory_without_archives_counts_its_iostore_containers() {
+    let dir = tempdir().unwrap();
+    std::fs::write(dir.path().join("global.utoc"), b"x").unwrap();
+    let assert = json_run(&["list".as_ref(), dir.path().as_os_str()]).code(2);
+    let stderr = String::from_utf8_lossy(&assert.get_output().stderr);
+    assert!(stderr.contains("only 1 IoStore container"), "{stderr}");
+}
+
+/// An IoStore container beside an archive is noted, without changing the
+/// exit code; `--quiet` drops the note.
+#[test]
+fn an_iostore_container_beside_an_archive_is_noted() {
+    let dir = tempdir().unwrap();
+    let _ = v5_pak_file(dir.path(), "a.pak", b"A");
+    std::fs::write(dir.path().join("global.utoc"), b"x").unwrap();
+    let loud = json_run(&["list".as_ref(), dir.path().as_os_str()]).success();
+    let stderr = String::from_utf8_lossy(&loud.get_output().stderr);
+    assert!(stderr.contains("note: 1 IoStore container"), "{stderr}");
+    let quiet = ["--quiet".as_ref(), "list".as_ref(), dir.path().as_os_str()];
+    let quiet = json_run(&quiet).success();
+    assert!(quiet.get_output().stderr.is_empty(), "{quiet:?}");
+}
+
+/// A tree nested past discovery's depth cap fails the run, saying where to
+/// point the argument instead.
+#[test]
+fn a_directory_past_the_depth_cap_says_where_to_point() {
+    let dir = tempdir().unwrap();
+    let deep = (0..40).fold(dir.path().to_path_buf(), |p, i| p.join(i.to_string()));
+    std::fs::create_dir_all(&deep).unwrap();
+    let assert = json_run(&["list".as_ref(), dir.path().as_os_str()]).code(2);
+    let stderr = String::from_utf8_lossy(&assert.get_output().stderr);
+    assert!(stderr.contains("nested deeper than"), "{stderr}");
+    assert!(stderr.contains("Content/Paks"), "{stderr}");
 }
 
 /// A subdirectory symbolically linked in isn't descended: it is reported
@@ -239,6 +281,7 @@ fn a_directory_without_archives_fails_the_run() {
             "{stderr}"
         );
         assert!(!stderr.contains("left out"), "{stderr}");
+        assert!(!stderr.contains("IoStore"), "{stderr}");
     }
     assert!(!out.exists());
 }

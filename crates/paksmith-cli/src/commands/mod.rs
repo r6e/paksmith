@@ -79,7 +79,7 @@ pub(crate) fn print_entries_of(
     quiet: bool,
     keep: impl Fn(&EntryRowData) -> bool,
 ) -> paksmith_core::Result<u8> {
-    let opened = inputs.open(&OpenOptions::new(), |_| Ok(None))?;
+    let opened = inputs.open(&OpenOptions::new(), quiet, |_| Ok(None))?;
     let groups = entry_groups(&opened.set, keep);
     let resolved = format.resolve_with_notice(quiet);
     print_entry_groups(&groups, opened.mode, &opened.notices, resolved)?;

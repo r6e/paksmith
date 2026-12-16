@@ -137,7 +137,7 @@ pub(crate) fn run(
         fail_fast: args.fail_fast,
         selectors,
     };
-    let opened = inputs.open(&extract_open_options(), |profile| {
+    let opened = inputs.open(&extract_open_options(), quiet, |profile| {
         extract_usmap(args.mappings.as_deref(), profile, selectors.game)
     })?;
     let winning = opened

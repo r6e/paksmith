@@ -78,9 +78,10 @@ pub(crate) struct Inputs<'a> {
 }
 
 impl Inputs<'_> {
-    /// Resolve the arguments to archives, each directory searched, and
-    /// open them with `options` as [`open_set`] does, in the mode the
-    /// arguments select.
+    /// Resolve the arguments to archives, each directory searched (with a
+    /// note `quiet` drops for IoStore containers found), and open them
+    /// with `options` as [`open_set`] does, in the mode the arguments
+    /// select.
     ///
     /// # Errors
     ///
@@ -88,10 +89,11 @@ impl Inputs<'_> {
     pub(crate) fn open(
         &self,
         options: &OpenOptions,
+        quiet: bool,
         usmap: impl FnOnce(Option<&MappingsSource>) -> UsmapResult,
     ) -> paksmith_core::Result<OpenedSet> {
         let Selectors { game, detect, .. } = self.selectors;
-        let sources = resolve_sources(self.positionals, game, detect)?;
+        let sources = resolve_sources(self.positionals, game, detect, quiet)?;
         let mode = Mode::of(self.positionals);
         let policy = Policy::of(mode, self.fail_fast);
         open_set(&sources, mode, policy, self.selectors, options, usmap)
