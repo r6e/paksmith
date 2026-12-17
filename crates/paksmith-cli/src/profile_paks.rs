@@ -21,17 +21,36 @@ pub(crate) struct Sources {
     pub(crate) discovery_skipped: Vec<DiscoverNotice>,
 }
 
-/// [`resolve_pak_sources`] with each directory argument replaced by the
-/// archives [`discover_archives`] finds below it.
+/// [`resolve_pak_sources`] over [`expand_directories`]' archives, which
+/// puts them all in one mount order in place of the order each directory
+/// argument's archives keep where it stands.
 ///
 /// # Errors
 ///
-/// [`resolve_pak_sources`]'s, a search's, and `InvalidArgument` for a
-/// directory argument with no archive below it, whatever the others hold.
+/// [`resolve_pak_sources`]'s and [`expand_directories`]'.
 pub(crate) fn resolve_sources(
     explicit: &[PathBuf],
     game: Option<&str>,
     detect: Option<&Path>,
+    quiet: bool,
+) -> paksmith_core::Result<Sources> {
+    let expanded = expand_directories(explicit, quiet)?;
+    Ok(Sources {
+        archives: resolve_pak_sources(&expanded.archives, game, detect)?,
+        discovery_skipped: expanded.discovery_skipped,
+    })
+}
+
+/// `explicit` with each directory replaced, where it stands, by the
+/// archives [`discover_archives`] finds below it, in mount order, and a
+/// note `quiet` drops for the IoStore containers found.
+///
+/// # Errors
+///
+/// A search's, and `InvalidArgument` for a directory argument with no
+/// archive below it, whatever the others hold.
+pub(crate) fn expand_directories(
+    explicit: &[PathBuf],
     quiet: bool,
 ) -> paksmith_core::Result<Sources> {
     let mut archives = Vec::new();
@@ -42,10 +61,11 @@ pub(crate) fn resolve_sources(
             archives.push(path.clone());
             continue;
         }
-        let found = discover(path)?;
+        let mut found = discover(path)?;
         if found.archives.is_empty() {
             return Err(no_archives_below(path, &found));
         }
+        paksmith_core::container::mount_order(&mut found.archives);
         archives.extend(found.archives);
         iostore += found.unsupported.len();
         discovery_skipped.extend(found.skipped);
@@ -54,7 +74,6 @@ pub(crate) fn resolve_sources(
         let msg = format!("{iostore} IoStore container(s) (.utoc) left unread (#1079)");
         crate::output::note(quiet, &msg);
     }
-    let archives = resolve_pak_sources(&archives, game, detect)?;
     Ok(Sources {
         archives,
         discovery_skipped,

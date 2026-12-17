@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 
 mod common;
+#[cfg(unix)]
+use common::RestoreMode;
 use common::{
     HOSTILE_ENTRY, add_pak_path_profile, assert_closed_stdout_exits_clean, assert_envelope_first,
     assert_neutralized, assert_no_raw_json_hazards, finish_v5_pak, fixture_path, paksmith_table,
@@ -527,4 +529,98 @@ fn help_states_the_exit_codes() {
     ] {
         assert!(help.contains(clause), "{clause:?} missing from {help}");
     }
+}
+
+/// The archives a directory argument stands for are verified one by one,
+/// in mount order, where the directory stood among the arguments, and the
+/// run exits with the highest code.
+#[test]
+fn a_directory_argument_verifies_each_archive_below_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let paks = dir.path().join("Paks");
+    std::fs::create_dir_all(&paks).unwrap();
+    let base = write_file(
+        &paks,
+        "b.pak",
+        &std::fs::read(fixture_path("real_v8b_multi.pak")).unwrap(),
+    );
+    let patch = paks.join("a_P.pak");
+    std::fs::rename(flipped_v8b(dir.path()), &patch).unwrap();
+    let first = write_file(
+        dir.path(),
+        "z.pak",
+        &std::fs::read(fixture_path("real_v8b_multi.pak")).unwrap(),
+    );
+    let rows = archives(&[first.clone(), paks], 1);
+    let names: Vec<_> = rows
+        .iter()
+        .map(|a| a["archive"].as_str().unwrap())
+        .collect();
+    let expected = [first, base, patch].map(|p| p.display().to_string());
+    assert_eq!(names, expected);
+    let codes: Vec<_> = rows.iter().map(|a| a["code"].clone()).collect();
+    assert_eq!(codes, [0, 0, 1]);
+}
+
+/// An archive named both on its own and through its directory, spelled
+/// the same, is verified once, where it is first named.
+#[test]
+fn an_archive_named_twice_is_verified_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let pak = write_file(
+        dir.path(),
+        "a.pak",
+        &std::fs::read(fixture_path("real_v8b_multi.pak")).unwrap(),
+    );
+    let rows = archives(&[pak.clone(), dir.path().to_path_buf(), pak.clone()], 0);
+    let names: Vec<_> = rows.iter().map(|a| a["archive"].clone()).collect();
+    assert_eq!(names, [pak.display().to_string()]);
+}
+
+/// A directory with no archive below it fails the run, as it does `list`,
+/// even beside an archive.
+#[test]
+fn a_directory_without_archives_fails_verify() {
+    let dir = tempfile::tempdir().unwrap();
+    let empty = dir.path().join("empty");
+    std::fs::create_dir(&empty).unwrap();
+    let pak = fixture_path("real_v8b_multi.pak");
+    for args in [vec![empty.clone()], vec![pak, empty.clone()]] {
+        let cfg = tempfile::tempdir().unwrap();
+        let out = paksmith_unpinned(cfg.path())
+            .args(["--format", "json", "verify"])
+            .args(&args)
+            .assert()
+            .code(2);
+        assert!(out.get_output().stdout.is_empty(), "{out:?}");
+        let stderr = String::from_utf8_lossy(&out.get_output().stderr);
+        assert!(stderr.contains("no .pak archives found below"), "{stderr}");
+    }
+}
+
+/// A subdirectory that couldn't be read is reported, and raises the exit
+/// code to at least 1.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_subdirectory_raises_verify_to_1() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let _ = write_file(
+        dir.path(),
+        "a.pak",
+        &std::fs::read(fixture_path("real_v8b_multi.pak")).unwrap(),
+    );
+    let locked = dir.path().join("locked");
+    std::fs::create_dir(&locked).unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let _restore = RestoreMode(&locked);
+    if std::fs::read_dir(&locked).is_ok() {
+        eprintln!("skipped: this user (root?) reads a mode-000 directory");
+        return;
+    }
+    let doc: Value = serde_json::from_str(&verify(&[dir.path().to_path_buf()], "json", 1)).unwrap();
+    assert_eq!(doc["archives"][0]["code"], 0, "{doc}");
+    assert_eq!(doc["discovery_skipped"][0]["reason"], "unreadable", "{doc}");
+    let table = verify(&[dir.path().to_path_buf()], "table", 1);
+    assert!(table.contains("DISCOVERY SKIPPED "), "{table}");
 }

@@ -1,6 +1,7 @@
 //! `paksmith verify [<path>...]` — hash-check archives and report, per
 //! archive, what was checked.
 
+use std::collections::HashSet;
 use std::io::{self, Write};
 use std::path::PathBuf;
 
@@ -11,12 +12,20 @@ use paksmith_core::container::{IntegritySurvey, RegionVerifyState, VerifyStats};
 use paksmith_core::error::ProfileFault;
 use paksmith_core::{AesKey, PaksmithError};
 
-use crate::archive_set::Selectors;
+use crate::archive_set::{RunNotices, Selectors};
 use crate::output::{OutputFormat, ResolvedFormat, sanitize_for_display};
 
 /// `verify` JSON schema version. Bump on a breaking change to the
 /// document.
 const VERIFY_SCHEMA_VERSION: u32 = 1;
+
+/// `paths` with each path after its first spelling dropped, as `list`
+/// drops it, in their order.
+fn first_of_each(mut paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut seen = HashSet::new();
+    paths.retain(|p| seen.insert(p.clone()));
+    paths
+}
 
 /// The `error` of an archive whose reader has no verify.
 const NO_VERIFY: &str = "this archive's reader can't verify it";
@@ -24,8 +33,16 @@ const NO_VERIFY: &str = "this archive's reader can't verify it";
 #[derive(Args)]
 pub(crate) struct VerifyArgs {
     /// Paths to .pak files. Optional when `--game`/`--detect` selects a
-    /// profile with `pak_paths` patterns — then every matching archive
-    /// is reported.
+    /// profile with `pak_paths` patterns — then every matching archive is
+    /// reported. A directory stands, where it is given, for the .pak
+    /// archives below it in UE patch order, found as `list` finds them,
+    /// each verified on its own; a path given twice, spelled the same, is
+    /// verified once. A directory with no archive below it fails the run
+    /// with exit 2 and no report. An entry the search couldn't read, such
+    /// as a subdirectory or a link named like an archive that can't be
+    /// followed, is listed under `discovery_skipped` and makes the exit
+    /// code at least 1.
+    #[arg(value_name = "PATH")]
     pub(crate) paths: Vec<PathBuf>,
 }
 
@@ -40,10 +57,14 @@ pub(crate) fn run(
         game,
         detect,
     } = selectors;
-    let sources = if args.paths.is_empty() {
-        crate::profile_paks::resolve_pak_sources(&[], game, detect)?
+    let (sources, notices) = if args.paths.is_empty() {
+        let sources = crate::profile_paks::resolve_pak_sources(&[], game, detect)?;
+        (sources, RunNotices::default())
     } else {
-        args.paths.clone()
+        let expanded = crate::profile_paks::expand_directories(&args.paths, quiet)?;
+        let mut notices = RunNotices::default();
+        notices.record_discovery(&expanded.discovery_skipped);
+        (first_of_each(expanded.archives), notices)
     };
     // Every key is looked up before any archive is verified, so a fault
     // that fails the run does so with nothing verified.
@@ -60,8 +81,8 @@ pub(crate) fn run(
         .into_iter()
         .map(|(path, key)| verify_one(path, key))
         .collect();
-    print(&reports, format.resolve_with_notice(quiet))?;
-    Ok(highest_exit_code(&reports))
+    print(&reports, &notices, format.resolve_with_notice(quiet))?;
+    Ok(highest_exit_code(&reports).max(u8::from(notices.incomplete())))
 }
 
 /// Whether a key lookup's failure fails the run, as it does for `list`,
@@ -157,9 +178,11 @@ fn highest_exit_code(reports: &[ArchiveReport]) -> u8 {
 /// The `{"schema_version": 1, "archives": [...]}` document.
 /// `schema_version` is declared first so serde emits it first.
 #[derive(Serialize)]
-struct VerifyOutput {
+struct VerifyOutput<'a> {
     schema_version: u32,
     archives: Vec<ArchiveJson>,
+    #[serde(flatten)]
+    notices: &'a RunNotices,
 }
 
 /// One archive's object. `archive` is its path, and `code` its own exit
@@ -257,16 +280,22 @@ fn region_token(state: RegionVerifyState) -> &'static str {
     }
 }
 
-fn print(reports: &[ArchiveReport], format: ResolvedFormat) -> io::Result<()> {
+fn print(
+    reports: &[ArchiveReport],
+    notices: &RunNotices,
+    format: ResolvedFormat,
+) -> io::Result<()> {
     if matches!(format, ResolvedFormat::Json) {
         return crate::output::print_json(&VerifyOutput {
             schema_version: VERIFY_SCHEMA_VERSION,
             archives: reports.iter().map(ArchiveJson::new).collect(),
+            notices,
         });
     }
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
     out.write_all(render_table(reports).as_bytes())?;
+    crate::output::write_notices(&mut out, notices, "")?;
     out.flush()
 }
 

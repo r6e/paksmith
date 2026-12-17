@@ -299,7 +299,9 @@ is reported in one document, one whose footer can't be read or whose key
 can't be found included, and the run exits with the highest code any archive produced, 1
 only for a hash that didn't match or was zeroed in an archive whose index is
 hashed, and 2 for an archive that couldn't be opened or verified, which a
-closed stdout masks as 0 like the 1 (`SPEC.md`).
+closed stdout masks as 0 like the 1 (`SPEC.md`). Under #1084 a directory
+argument stands for the archives below it, and an entry it couldn't read
+(reason `unreadable`), such as a subdirectory, raises the code to at least 1.
 
 Addendum (#1084): `paksmith extract` over a profile's archives, or over
 several archive paths, leaves out each archive that won't open, lists it

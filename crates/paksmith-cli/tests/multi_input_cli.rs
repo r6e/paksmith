@@ -1,7 +1,6 @@
-//! `list`, `search`, `extract` and `verify` over several archive paths,
-//! one archive path, a missing path, a directory, and an archive whose
-//! mount point isn't `../../../`. A test named `_today` pins what a later
-//! change alters.
+//! `list`, `search` and `extract` over several archive paths, a missing
+//! path, and an archive whose mount point isn't `../../../`, and every
+//! command, `verify` too, over one archive path.
 #![allow(missing_docs)]
 
 use std::path::{Path, PathBuf};
@@ -14,13 +13,6 @@ use common::{
     FIXTURE_AES_KEY_HEX, column, doc, file_names, fixture_path, json_run, paksmith_unpinned,
     v5_pak_file, write_file,
 };
-
-/// A directory holding a copy of `real_v8b_multi.pak`.
-fn dir_with_a_pak() -> tempfile::TempDir {
-    let dir = tempdir().unwrap();
-    let _ = std::fs::copy(fixture_path("real_v8b_multi.pak"), dir.path().join("a.pak")).unwrap();
-    dir
-}
 
 /// The run exited 2 with an error line and nothing on stdout.
 fn assert_run_error(assert: assert_cmd::assert::Assert) -> String {
@@ -111,16 +103,6 @@ fn several_archive_paths_take_profile_keys_as_one_does() {
             .assert()
             .success();
     }
-}
-
-#[test]
-fn verify_cannot_verify_a_directory_today() {
-    let dir = dir_with_a_pak();
-    let doc = doc(json_run(&["verify".as_ref(), dir.path().as_os_str()]), 2);
-    let archives = doc["archives"].as_array().unwrap();
-    assert_eq!(archives.len(), 1, "{doc}");
-    assert_eq!(archives[0]["code"], 2, "{doc}");
-    assert_eq!(archives[0]["archive"], dir.path().display().to_string());
 }
 
 /// A missing path fails with one error line, and no archive is reported
