@@ -8,6 +8,8 @@
 //! the same trust level as `--filter` — see `path_util`'s note on the
 //! backtracking matcher; never feed it registry-supplied input).
 
+use std::collections::HashSet;
+use std::hash::Hash;
 use std::path::{Component, Path, PathBuf};
 
 use paksmith_core::PaksmithError;
@@ -55,10 +57,22 @@ pub(crate) fn resolve_sources(
         crate::output::note(quiet, &msg);
     }
     let archives = resolve_pak_sources(&archives, game, detect)?;
+    // Overlapping directory arguments search one entry more than once.
+    let discovery_skipped = first_by(discovery_skipped, |n| {
+        (n.path().to_path_buf(), n.reason().as_str())
+    });
     Ok(Sources {
         archives,
         discovery_skipped,
     })
+}
+
+/// `items` with each one whose `key` an earlier one has dropped, in
+/// their order.
+fn first_by<T, K: Eq + Hash>(mut items: Vec<T>, key: impl Fn(&T) -> K) -> Vec<T> {
+    let mut seen = HashSet::new();
+    items.retain(|item| seen.insert(key(item)));
+    items
 }
 
 /// Entries [`no_archives_below`] names for each reason; the rest are
@@ -339,6 +353,15 @@ mod tests {
             matches!(passed, PaksmithError::Discovery { .. }),
             "{passed}"
         );
+    }
+
+    /// Only a later item with an earlier one's key is dropped, and the
+    /// rest keep their order.
+    #[test]
+    fn first_by_keeps_the_first_of_each_key_in_order() {
+        let items = vec![("b", 1), ("a", 2), ("b", 3), ("c", 4), ("a", 5)];
+        let kept = first_by(items, |&(k, _)| k);
+        assert_eq!(kept, [("b", 1), ("a", 2), ("c", 4)]);
     }
 
     /// A path past 1,024 characters keeps its first 1,024, cut between
