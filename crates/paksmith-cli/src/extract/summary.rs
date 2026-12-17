@@ -62,8 +62,9 @@ pub(crate) struct ExtractSummary {
     /// archive whose mount point is refused) leaves every other key and
     /// path as it was.
     pub(crate) schema_version: u32,
-    /// Source archive label. Explicit-path runs: the one path,
-    /// unchanged from pre-#655. Profile-paks runs: every mounted
+    /// Source archive label. One-archive runs
+    /// ([`Mode::Single`](crate::archive_set::Mode::Single)): the one path,
+    /// unchanged from pre-#655. Set runs: every mounted
     /// archive, comma-joined — HUMAN display only (", " is a legal
     /// path substring); machine consumers use `sources`. Archives left
     /// out are under `skipped`.

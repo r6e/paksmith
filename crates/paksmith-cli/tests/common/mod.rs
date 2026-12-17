@@ -137,6 +137,26 @@ pub fn aliased_v5_pak(names: &[&str], payload: &[u8]) -> Vec<u8> {
     aliased_v5_pak_at(ENGINE_ROOT_MOUNT, names, payload)
 }
 
+/// `dir/name`, holding an [`aliased_v5_pak`] that names `Content/x.bin`
+/// over `payload`.
+pub fn v5_pak_file(dir: &std::path::Path, name: &str, payload: &[u8]) -> std::path::PathBuf {
+    v5_pak_file_at(dir, name, ENGINE_ROOT_MOUNT, payload)
+}
+
+/// [`v5_pak_file`] with its index's mount point set to `mount`.
+pub fn v5_pak_file_at(
+    dir: &std::path::Path,
+    name: &str,
+    mount: &str,
+    payload: &[u8],
+) -> std::path::PathBuf {
+    write_file(
+        dir,
+        name,
+        &aliased_v5_pak_at(mount, &["Content/x.bin"], payload),
+    )
+}
+
 /// `dir/name` holding `bytes`, its parent directories created.
 pub fn write_file(dir: &std::path::Path, name: &str, bytes: &[u8]) -> std::path::PathBuf {
     let path = dir.join(name);

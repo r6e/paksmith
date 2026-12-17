@@ -1,4 +1,4 @@
-//! `paksmith extract [pak] -o <dir>` — batch export pak contents.
+//! `paksmith extract [<path>...] -o <dir>` — batch export pak contents.
 
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
@@ -31,11 +31,14 @@ pub(crate) const MAX_JOBS: i64 = 1024;
     reason = "each bool is an independent clap flag"
 )]
 pub(crate) struct ExtractArgs {
-    /// Path to the .pak file. Optional when `--game`/`--detect` selects
+    /// Paths to .pak files. Optional when `--game`/`--detect` selects
     /// a profile with `pak_paths` patterns — then every matching
-    /// archive is extracted. Archives mount in UE patch order (`_P`
+    /// archive is extracted. Several paths make a set, read as a
+    /// profile's archives are; a profile then supplies only keys, mappings
+    /// and the engine version. Archives mount in UE patch order (`_P`
     /// patches after base archives, a higher `_N_P` after a lower one,
-    /// otherwise path order). Each archive's entries sit under the
+    /// otherwise path order); a path given twice, spelled the same, is
+    /// read once. Each archive's entries sit under the
     /// virtual root its mount point names, or, when that mount point is
     /// refused, at their raw paths with a `mount_fallbacks` record. A
     /// virtual path present in several archives extracts from the LAST
@@ -55,7 +58,7 @@ pub(crate) struct ExtractArgs {
     /// would take the total past the archive's size, or a read of an entry
     /// after its second, fails the entry being extracted with a
     /// `payload_extent_total` or `entry_reads` error.
-    pub(crate) pak: Option<PathBuf>,
+    pub(crate) paks: Vec<PathBuf>,
 
     /// Output directory (refused if too deep or too long for the containment
     /// check, or on Windows if its last component ends in a space or in a run
@@ -110,10 +113,11 @@ pub(crate) struct ExtractArgs {
     #[arg(long, value_name = "PATH")]
     pub(crate) mappings: Option<PathBuf>,
 
-    /// With a profile's archives, fail the run on the first one that won't
-    /// open, before anything is written, instead of leaving it out. As
-    /// before, an archive the profile has no key for fails the run even when
-    /// its index isn't encrypted. An explicit pak path always fails this way.
+    /// With a set of archives (a profile's or several paths), fail the run
+    /// on the first one that won't open, before anything is written,
+    /// instead of leaving it out, and on one the profile has no key for
+    /// even when its index isn't encrypted. One archive path given alone
+    /// always fails this way.
     #[arg(long)]
     pub(crate) fail_fast: bool,
 }
@@ -125,11 +129,11 @@ pub(crate) fn run(
     quiet: bool,
 ) -> paksmith_core::Result<u8> {
     let Selectors { game, detect, .. } = selectors;
-    let sources = crate::profile_paks::resolve_pak_sources(args.pak.as_deref(), game, detect)?;
+    let sources = crate::profile_paks::resolve_pak_sources(&args.paks, game, detect)?;
     let pattern = crate::path_util::compile_opt_glob_arg("--filter", args.filter.as_deref())?;
 
     let registry = HandlerRegistry::all_default_handlers();
-    let mode = Mode::of(args.pak.as_slice());
+    let mode = Mode::of(&args.paks);
     let opened = open_set(
         &sources,
         Policy::of(mode, args.fail_fast),
@@ -207,8 +211,8 @@ pub(crate) fn run(
         all_outcomes.extend(outcomes);
     }
 
-    // Explicit-path invocations keep the pre-#655 label (the one path);
-    // profile-paks runs label the summary with every archive that mounted
+    // One explicit archive path keeps the pre-#655 label (the one path);
+    // a set of archives labels the summary with every archive that mounted
     // and carry the machine-readable `sources` array.
     let mounted: Vec<PathBuf> = opened
         .set
