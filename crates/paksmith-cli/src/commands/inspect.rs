@@ -20,7 +20,7 @@
 //! unversioned assets that would otherwise reject with
 //! `UnversionedWithoutMappings` — or select a mappings-bearing profile
 //! with `--game`/`--detect` (an explicit `--mappings` wins; see
-//! `commands::mappings_resolve`).
+//! `mappings_resolve`).
 
 use std::path::PathBuf;
 
@@ -69,7 +69,7 @@ pub(crate) struct InspectArgs {
 /// Resolves the pak-open context (key + the profile's parse inputs:
 /// mappings source and engine version), loads the effective usmap
 /// (explicit `--mappings` wins — see
-/// [`crate::commands::mappings_resolve`]), parses the package, then
+/// [`crate::mappings_resolve`]), parses the package, then
 /// delegates all output assembly — format resolution, `--export`
 /// selection, `--path` drilling, and the `--format table` human tree
 /// view — to [`crate::inspect::emit`].
@@ -101,11 +101,11 @@ pub(crate) fn run(
     }
     let sources = crate::profile_paks::resolve_pak_sources(explicit_pak.as_deref(), game, detect)?;
     let pak = select_containing_pak(sources, asset, aes_key, game, detect)?;
-    let ctx = crate::commands::key_resolve::resolve_pak_context(&pak, aes_key, game, detect)?;
-    let usmap = crate::commands::mappings_resolve::resolve_usmap(
+    let ctx = crate::key_resolve::resolve_pak_context(&pak, aes_key, game, detect)?;
+    let usmap = crate::mappings_resolve::resolve_usmap(
         args.mappings.as_deref(),
         ctx.mappings.as_ref(),
-        crate::commands::mappings_resolve::mappings_selector(game),
+        crate::mappings_resolve::mappings_selector(game),
     )?;
     let reader = paksmith_core::container::open(&pak, ctx.key.as_ref())?;
     // #656: the profile's declared engine version rides along, so gates
@@ -133,7 +133,7 @@ fn select_containing_pak(
     }
     let mut containing = Vec::new();
     for pak in sources {
-        let key = crate::commands::key_resolve::resolve_pak_key(&pak, aes_key, game, detect)?;
+        let key = crate::key_resolve::resolve_pak_key(&pak, aes_key, game, detect)?;
         let reader = paksmith_core::container::open(&pak, key.as_ref())?;
         if reader.entry_metadata(asset)?.is_some() {
             containing.push(pak);
