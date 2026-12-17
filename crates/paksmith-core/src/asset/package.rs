@@ -373,24 +373,27 @@ impl Serialize for ObjectExportView<'_> {
 
 /// Derive a companion file path from an asset path by swapping the extension.
 ///
-/// `"Game/Weapon/Sword.uasset"` + `".uexp"` → `"Game/Weapon/Sword.uexp"`.
+/// `"Game/Weapon/Sword.uasset"` + `".uexp"` → `"Game/Weapon/Sword.uexp"`,
+/// and a map's `"Game/Maps/Arena.umap"` → `"Game/Maps/Arena.uexp"`.
 /// Suffix match is case-insensitive (CLI users may type `.UASSET`)
 /// but the stem's casing is preserved — pak entry lookup is
 /// exact-match, so lowercasing the whole path would break entries
-/// that aren't all-lowercase. If `base` does not end in `.uasset`
-/// (any casing), appends `new_ext` directly.
+/// that aren't all-lowercase. If `base` ends in neither `.uasset` nor
+/// `.umap` (any casing), appends `new_ext` directly.
 pub(super) fn derive_companion_path(base: &str, new_ext: &str) -> String {
-    const UASSET_EXT: &str = ".uasset";
+    const PACKAGE_EXTS: [&str; 2] = [".uasset", ".umap"];
     // `str::get(split_at..)` returns `None` if `split_at` falls
     // inside a multibyte UTF-8 sequence (a real possibility for
     // attacker-crafted pak entry paths); the byte-index slice
     // `base[split_at..]` would panic on the same input and violate
     // CLAUDE.md's "No panics in core" invariant.
-    if let Some(split_at) = base.len().checked_sub(UASSET_EXT.len())
-        && let Some(tail) = base.get(split_at..)
-        && tail.eq_ignore_ascii_case(UASSET_EXT)
-    {
-        return format!("{}{}", &base[..split_at], new_ext);
+    for ext in PACKAGE_EXTS {
+        if let Some(split_at) = base.len().checked_sub(ext.len())
+            && let Some(tail) = base.get(split_at..)
+            && tail.eq_ignore_ascii_case(ext)
+        {
+            return format!("{}{}", &base[..split_at], new_ext);
+        }
     }
     format!("{base}{new_ext}")
 }
@@ -2871,7 +2874,7 @@ mod tests {
     }
 
     #[test]
-    fn derive_companion_path_non_uasset_appends() {
+    fn derive_companion_path_non_package_appends() {
         assert_eq!(derive_companion_path("Game/raw", ".uexp"), "Game/raw.uexp");
     }
 
@@ -2890,6 +2893,47 @@ mod tests {
     }
 
     #[test]
+    fn derive_companion_path_strips_umap_in_any_case() {
+        assert_eq!(
+            derive_companion_path("Game/Maps/Arena.umap", ".uexp"),
+            "Game/Maps/Arena.uexp"
+        );
+        assert_eq!(
+            derive_companion_path("Game/Maps/Arena.UMap", ".ubulk"),
+            "Game/Maps/Arena.ubulk"
+        );
+    }
+
+    #[test]
+    fn derive_companion_path_strips_only_the_last_extension() {
+        assert_eq!(
+            derive_companion_path("Game/a.umap.uasset", ".uexp"),
+            "Game/a.umap.uexp"
+        );
+        assert_eq!(
+            derive_companion_path("Game/a.uasset.umap", ".uexp"),
+            "Game/a.uasset.uexp"
+        );
+    }
+
+    #[test]
+    fn a_split_map_reads_the_uexp_named_after_it() {
+        let (uasset, uexp) = build_minimal_ue4_27_split();
+        let pair = [("m.umap", &uasset[..]), ("m.uexp", &uexp[..])];
+        let (mount, reader) = game_mount("base.pak", files(&pair));
+        let set = Arc::new(MountedSet::new(vec![mount]));
+        let pkg = Package::read_from_mounted_with(
+            &set,
+            &set.mounts()[0],
+            "Game/m.umap",
+            &ReadOptions::new(),
+        )
+        .unwrap();
+        assert_eq!(pkg.payloads.len(), 1);
+        assert_eq!(reader.read_paths(), ["m.umap", "m.uexp"]);
+    }
+
+    #[test]
     fn derive_companion_path_handles_multibyte_at_suffix_boundary() {
         // An attacker-crafted pak entry path can be any valid UTF-8
         // (`FString` decode does not enforce ASCII). The byte index
@@ -2899,10 +2943,11 @@ mod tests {
         // `None` instead, falling through to the no-suffix branch.
         //
         // `"ab😀abcd"` is 10 bytes (`a`, `b`, 4-byte emoji, `a`, `b`,
-        // `c`, `d`); `split_at = 3` lands inside the emoji.
+        // `c`, `d`); `split_at` is 3 for `.uasset` and 5 for `.umap`,
+        // both inside the emoji.
         let result = derive_companion_path("ab😀abcd", ".uexp");
         // Either treats as no-match (append) or strip; the function
-        // contract is "append" because no `.uasset` suffix is present
+        // contract is "append" because no package suffix is present
         // at the byte level.
         assert_eq!(result, "ab😀abcd.uexp");
     }

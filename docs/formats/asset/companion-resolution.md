@@ -1,20 +1,20 @@
 # Companion file resolution
 
 > How paksmith locates the `.uexp` and `.ubulk` siblings of a `.uasset`
-> across pak entries, loose files, and IoStore chunks (planned).
+> or `.umap` across pak entries, loose files, and IoStore chunks (planned).
 
 ## Overview
 
 A UE package on disk is one or more files:
 
-- `.uasset` — header + tables, always present.
+- `.uasset` — header + tables, always present (`.umap` for a map).
 - `.uexp` — export bodies, present for split assets (UE 4.16+ default).
 - `.ubulk` — bulk-data payloads, present when the asset has bulk records.
 - `.uptnl` — optional bulk-data payloads (see [`bulk-data.md`](bulk-data.md)).
 
 The siblings share a path prefix and differ only in extension.
-Resolution comes down to: take the `.uasset` path, swap the extension,
-look up the result in the container the `.uasset` came from and, across
+Resolution comes down to: take the package path, swap the extension,
+look up the result in the container the package came from and, across
 mounted archives, in the archive that serves the path when that
 container lacks it (see §*Across mounted archives*).
 
@@ -44,7 +44,8 @@ loose filesystem, mounted set), the split-vs-monolithic discriminator (`needs_ue
 predicate on per-export `serial_offset + serial_size` extending past
 `uasset.len()`), the four-state `(needs_uexp, uexp_provided)` lookup
 table, the `derive_companion_path` path-derivation rules (case-insensitive
-`.uasset` suffix strip with stem-casing preservation), the pak-archive
+`.uasset` or `.umap` suffix strip of the last extension only, with
+stem-casing preservation), the pak-archive
 resolution flow with `.ubulk` probe-only behavior, the mounted-set
 flow with loose directories in it, and the IoStore flow declared
 planned (see §*Variants*).
@@ -80,20 +81,23 @@ procedure that operates on filesystem paths and pak virtual paths.
 fn derive_companion_path(base: &str, new_ext: &str) -> String
 ```
 
-Implementation (`crates/paksmith-core/src/asset/package.rs::derive_companion_path`):
-strip the trailing `.uasset` from `base` (case-insensitive, per #374)
-and append `new_ext`; the stem's casing is preserved because pak
-entry lookup is exact-match. If `base` does not end in `.uasset` (any
-casing — e.g., a `.umap`), `new_ext` is appended directly to the
-full string — this is the fallback for edge inputs, not the normal
-case. UE writer tool chains always produce siblings from `.uasset`
-base paths. Examples:
+A package is a `.uasset` or, for a map, a `.umap`; its companions
+share its path without that extension, so a map's `.uexp` sits beside
+it as `Game/Maps/Arena.uexp`.[^7] Implementation
+(`crates/paksmith-core/src/asset/package.rs::derive_companion_path`):
+strip a trailing `.uasset` or `.umap` from `base` (case-insensitive,
+per #374) and append `new_ext`; the stem's casing is preserved because
+pak entry lookup is exact-match. Only the last extension is stripped.
+If `base` ends in neither (any casing), `new_ext` is appended directly
+to the full string — this is the fallback for edge inputs, not the
+normal case. Examples:
 
-| Input `.uasset` path | Companion ext | Derived path |
+| Input package path | Companion ext | Derived path |
 |----------------------|---------------|---------------|
 | `Game/Weapons/Sword.uasset` | `.uexp` | `Game/Weapons/Sword.uexp` |
 | `Game/Weapons/Sword.UASSET` | `.uexp` | `Game/Weapons/Sword.uexp` |
 | `Game/Weapons/Sword.uasset` | `.ubulk` | `Game/Weapons/Sword.ubulk` |
+| `Game/Maps/Arena.umap` | `.uexp` | `Game/Maps/Arena.uexp` |
 
 UE writers always emit siblings with this exact prefix relationship.
 No casing variance, no directory traversal — the derived path is the
@@ -321,3 +325,4 @@ inventory and the doc-level status block.
 [^4]: `trumank/retoc/retoc/src/lib.rs@885a8dae740cb1ce1e41ff2e74f67f9f0c118237` L145-L152 — `PakFileReader::read_opt` maps `repak::Error::MissingEntry` to `Ok(None)` and returns every other error.
 [^5]: `FabianFG/CUE4Parse/CUE4Parse/UE4/Assets/Package.cs@1f1b7ae6dc1f6e9675bccaaad05f3df12293c3a6` L180-L188 — the export archive is built from the `.uexp` whenever one is passed, and from the `.uasset` only when none is.
 [^6]: `FabianFG/CUE4Parse/CUE4Parse/FileProvider/AbstractFileProvider.cs@1f1b7ae6dc1f6e9675bccaaad05f3df12293c3a6` L600-L606 — `GetPayloadReaders` opens each payload through `SafeCreateReader`; `CUE4Parse/FileProvider/Objects/GameFile.cs@1f1b7ae6dc1f6e9675bccaaad05f3df12293c3a6` L113-L125 — `TryCreateReader`, behind it, logs the exception and returns no reader; `CUE4Parse/UE4/Assets/Readers/FAssetArchive.cs@1f1b7ae6dc1f6e9675bccaaad05f3df12293c3a6` L163-L167 — `GetPayload` throws the same "was not found" `ParserException` for a null reader as for a payload never attached.
+[^7]: `FabianFG/CUE4Parse/CUE4Parse/FileProvider/Objects/GameFile.cs@1f1b7ae6dc1f6e9675bccaaad05f3df12293c3a6` L15 lists `uasset` and `umap` first among `UePackageExtensions`; L85 `IsUePackage` tests `Extension`, the name after its last `.` (L83), against a set built with `StringComparer.OrdinalIgnoreCase` (L26); L68 defines `PathWithoutExtension` as the path before its last `.`. `CUE4Parse/FileProvider/Vfs/FileProviderDictionary.cs` at the same revision: `FindPayloads` returns early for a file that is not a package (L80), takes `path` from `PathWithoutExtension` (L85), and looks up `path + ".uexp"`, `path + ".ubulk"` and `path + ".uptnl"` (L113-L115, L118-L122) unless `cookedIndexLookup` already matched IoStore payloads by chunk ID (L86-L106; see [^2]).
