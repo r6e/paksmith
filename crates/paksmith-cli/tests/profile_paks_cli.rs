@@ -857,10 +857,86 @@ fn a_wrong_key_skip_shows_no_key_material() {
     assert!(!stdout.contains(&key) && !stderr.contains(&key));
 }
 
-/// `list` and `search` over a profile's archives stop at the first archive
-/// that won't open.
+/// With `--fail-fast`, `list` and `search` over a profile's archives stop at
+/// the first archive that won't open.
 #[test]
-fn profile_set_list_and_search_stop_at_the_first_archive_that_wont_open() {
-    assert_mixed_set_fails_fast(&["list".as_ref()]);
-    assert_mixed_set_fails_fast(&["search".as_ref(), "--type".as_ref(), "uasset".as_ref()]);
+fn profile_set_list_and_search_with_fail_fast_stop_at_the_first_archive_that_wont_open() {
+    assert_mixed_set_fails_fast(&["list".as_ref(), "--fail-fast".as_ref()]);
+    let search = ["search", "--fail-fast", "--type", "uasset"].map(std::ffi::OsStr::new);
+    assert_mixed_set_fails_fast(&search);
+}
+
+/// By default `list` and `search` over a profile's archives leave out the
+/// archives that won't open, list the rest, name each one left out, and
+/// exit 1.
+#[test]
+fn profile_set_list_and_search_skip_archives_that_wont_open() {
+    for args in [&["list"][..], &["search", "--type", "uasset"]] {
+        let cfg = tempdir().unwrap();
+        let _paks = mixed_profile_set(cfg.path());
+        let out = paksmith(cfg.path())
+            .args(["--game", "hero", "--format", "json"])
+            .args(args)
+            .assert()
+            .code(1);
+        let doc: serde_json::Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+        let mut sources = file_names(&doc, "entries", Some("source"));
+        sources.dedup();
+        assert_eq!(sources, ["a.pak", "b.pak"], "{doc}");
+        assert_eq!(
+            file_names(&doc, "skipped", Some("archive")),
+            ["c.pak", "d.pak"]
+        );
+        assert_eq!(doc["skipped"][1]["reason"], "no_key", "{doc}");
+    }
+}
+
+/// Stdout of a `--quiet` `list` in `format` over a profile set where `a.pak`
+/// mounts and `b.pak` is skipped, after checking the run exits 1 with
+/// nothing on stderr.
+fn quiet_list_with_one_skip(format: &str) -> String {
+    let paks = [("a.pak", shared(b"A")), ("b.pak", b"not a pak".to_vec())];
+    let args = ["--quiet", "--format", format, "list"].map(std::ffi::OsStr::new);
+    let run = run_profile(&paks, &["*.pak"], &args).code(1);
+    assert!(run.get_output().stderr.is_empty(), "{run:?}");
+    String::from_utf8(run.get_output().stdout.clone()).unwrap()
+}
+
+#[test]
+fn a_skipped_archive_stays_in_the_quiet_list_table() {
+    let stdout = quiet_list_with_one_skip("table");
+    assert!(stdout.contains("Content/x.bin"), "{stdout}");
+    assert!(stdout.contains("SKIPPED "), "{stdout}");
+    assert!(
+        stdout.contains("b.pak: unreadable: invalid pak footer"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn a_skipped_archive_stays_in_the_quiet_list_json() {
+    let doc: serde_json::Value = serde_json::from_str(&quiet_list_with_one_skip("json")).unwrap();
+    assert_eq!(doc["schema_version"], 1, "{doc}");
+    assert_eq!(doc["entries"].as_array().unwrap().len(), 1, "{doc}");
+    assert_eq!(file_names(&doc, "skipped", Some("archive")), ["b.pak"]);
+}
+
+/// When no archive opens, `list` and `search` fail with the first one's
+/// error and write no document.
+#[test]
+fn a_list_over_archives_that_all_fail_to_open_fails_the_run() {
+    let paks = [
+        ("a.pak", b"not a pak".to_vec()),
+        ("b.pak", b"nor this".to_vec()),
+    ];
+    for command in ["list", "search"] {
+        let run = run_profile(&paks, &["*.pak"], &[command.as_ref()]).code(2);
+        assert!(run.get_output().stdout.is_empty(), "{run:?}");
+        let stderr = String::from_utf8_lossy(&run.get_output().stderr);
+        let last = stderr.lines().last().unwrap();
+        assert!(
+            last.starts_with("paksmith: error: invalid pak footer"),
+            "{stderr}"
+        );
+    }
 }
