@@ -9,7 +9,7 @@ use indicatif::{ProgressBar, ProgressStyle};
 use paksmith_core::PaksmithError;
 use paksmith_core::export::HandlerRegistry;
 
-use crate::archive_set::{Inputs, Mode, Selectors, UsmapResult};
+use crate::archive_set::{Inputs, Mode, Selectors, SetArgs, UsmapResult};
 use crate::extract::summary::ExtractSummary;
 use crate::extract::{ExtractConfig, ExtractJob};
 use crate::output::OutputFormat;
@@ -19,6 +19,16 @@ use crate::output::OutputFormat;
 // `extract::select` (logic layer); the command layer is a thin re-exporter.
 pub(crate) use crate::extract::select::{AudioFormat, DataTableFormat, FormatPrefs};
 
+/// What `--fail-fast` does under extract beyond [`SetArgs`]' help.
+const FAIL_FAST_HELP: &str = "The run fails before anything is written";
+
+/// `arg` with the sentence `more` after its help, which clap holds without
+/// its final period.
+fn with_more_help(arg: clap::Arg, more: &str) -> clap::Arg {
+    let help = arg.get_help().map(ToString::to_string).unwrap_or_default();
+    arg.help(format!("{help}. {more}"))
+}
+
 /// Ceiling on `--jobs`, enforced at parse time. The pool spawns every worker
 /// up front, so a mistyped value in the thousands would otherwise spend
 /// seconds to minutes creating threads before the OS refused one, or run a
@@ -26,6 +36,7 @@ pub(crate) use crate::extract::select::{AudioFormat, DataTableFormat, FormatPref
 pub(crate) const MAX_JOBS: i64 = 1024;
 
 #[derive(Args)]
+#[command(mut_arg("fail_fast", |a| with_more_help(a, FAIL_FAST_HELP)))]
 #[allow(
     clippy::struct_excessive_bools,
     reason = "each bool is an independent clap flag"
@@ -114,13 +125,8 @@ pub(crate) struct ExtractArgs {
     #[arg(long, value_name = "PATH")]
     pub(crate) mappings: Option<PathBuf>,
 
-    /// With a set of archives (a profile's, several paths or a directory),
-    /// fail the run on the first one that won't open, before anything is
-    /// written, instead of leaving it out, and on one the profile has no
-    /// key for even when its index isn't encrypted. One archive path given
-    /// alone always fails this way.
-    #[arg(long)]
-    pub(crate) fail_fast: bool,
+    #[command(flatten)]
+    pub(crate) set: SetArgs,
 }
 
 pub(crate) fn run(
@@ -134,7 +140,7 @@ pub(crate) fn run(
     let registry = HandlerRegistry::all_default_handlers();
     let inputs = Inputs {
         positionals: &args.paths,
-        fail_fast: args.fail_fast,
+        set: &args.set,
         selectors,
     };
     let opened = inputs.open(&extract_open_options(), quiet, |profile| {
@@ -292,5 +298,29 @@ mod progress_tests {
         );
         assert!(!show_progress(false, true, true), "piped, both → hidden");
         assert!(!show_progress(true, true, true), "TTY, both → hidden");
+    }
+}
+
+#[cfg(test)]
+mod set_args_tests {
+    use super::*;
+
+    /// extract's shared flags' help is the shared text, then extract's own
+    /// sentence.
+    #[test]
+    fn extract_adds_its_own_sentence_to_the_shared_flags() {
+        let help = |args: clap::Command, id: &str| {
+            let arg = args.get_arguments().find(|a| a.get_id() == id).cloned();
+            arg.and_then(|a| a.get_help().map(ToString::to_string))
+                .unwrap()
+        };
+        let extract = ExtractArgs::augment_args(clap::Command::new("extract"));
+        let shared = SetArgs::augment_args(clap::Command::new("set"));
+        let own = [("fail_fast", FAIL_FAST_HELP, "before anything is written")];
+        for (id, more, says) in own {
+            assert!(more.contains(says), "{more}");
+            let want = format!("{}. {more}", help(shared.clone(), id));
+            assert_eq!(help(extract.clone(), id), want);
+        }
     }
 }

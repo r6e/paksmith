@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use clap::Args;
 
-use crate::archive_set::{Inputs, Selectors};
+use crate::archive_set::{Inputs, Selectors, SetArgs};
 use crate::commands::print_entries_of;
 use crate::output::OutputFormat;
 
@@ -38,12 +38,8 @@ pub(crate) struct ListArgs {
     #[arg(long)]
     pub(crate) filter: Option<String>,
 
-    /// With a set of archives (a profile's, several paths or a directory),
-    /// fail the run on the first one that won't open instead of leaving it
-    /// out, and on one the profile has no key for even when its index isn't
-    /// encrypted. One archive path given alone always fails this way.
-    #[arg(long)]
-    pub(crate) fail_fast: bool,
+    #[command(flatten)]
+    pub(crate) set: SetArgs,
 }
 
 pub(crate) fn run(
@@ -55,7 +51,7 @@ pub(crate) fn run(
     let pattern = crate::path_util::compile_opt_glob_arg("--filter", args.filter.as_deref())?;
     let inputs = Inputs {
         positionals: &args.paths,
-        fail_fast: args.fail_fast,
+        set: &args.set,
         selectors,
     };
     print_entries_of(&inputs, format, quiet, |e| {
