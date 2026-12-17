@@ -6,13 +6,13 @@ pub(crate) mod profile;
 pub(crate) mod search;
 pub(crate) mod verify;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use clap::Subcommand;
 use paksmith_core::AesKey;
 use paksmith_core::container::OpenOptions;
 
-use crate::archive_set::{Mode, Policy, Selectors, open_set};
+use crate::archive_set::{Inputs, Selectors};
 use crate::output::{EntryRowData, OutputFormat, entry_groups, print_entry_groups};
 
 #[derive(Subcommand)]
@@ -71,31 +71,17 @@ impl Command {
     }
 }
 
-/// A `list` or `search` run over its archive arguments.
-pub(crate) struct EntryRun<'a> {
-    pub(crate) positionals: &'a [PathBuf],
-    pub(crate) fail_fast: bool,
-    pub(crate) selectors: Selectors<'a>,
-}
-
-impl EntryRun<'_> {
-    /// Open the archives, print the rows `keep` accepts, and return the
-    /// exit code: 1 when an archive was left out, else 0.
-    pub(crate) fn print(
-        &self,
-        format: OutputFormat,
-        quiet: bool,
-        keep: impl Fn(&EntryRowData) -> bool,
-    ) -> paksmith_core::Result<u8> {
-        let Selectors { game, detect, .. } = self.selectors;
-        let sources = crate::profile_paks::resolve_pak_sources(self.positionals, game, detect)?;
-        let mode = Mode::of(self.positionals);
-        let policy = Policy::of(mode, self.fail_fast);
-        let options = OpenOptions::new();
-        let opened = open_set(&sources, policy, self.selectors, &options, |_| Ok(None))?;
-        let groups = entry_groups(&opened.set, keep);
-        let resolved = format.resolve_with_notice(quiet);
-        print_entry_groups(&groups, mode, &opened.notices, resolved)?;
-        Ok(u8::from(!opened.notices.skipped.is_empty()))
-    }
+/// Open `inputs`' archives, print the rows `keep` accepts, and return the
+/// exit code: 1 when an archive was left out, else 0.
+pub(crate) fn print_entries_of(
+    inputs: &Inputs<'_>,
+    format: OutputFormat,
+    quiet: bool,
+    keep: impl Fn(&EntryRowData) -> bool,
+) -> paksmith_core::Result<u8> {
+    let opened = inputs.open(&OpenOptions::new(), |_| Ok(None))?;
+    let groups = entry_groups(&opened.set, keep);
+    let resolved = format.resolve_with_notice(quiet);
+    print_entry_groups(&groups, opened.mode, &opened.notices, resolved)?;
+    Ok(u8::from(!opened.notices.skipped.is_empty()))
 }

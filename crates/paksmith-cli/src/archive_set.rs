@@ -11,6 +11,7 @@ use paksmith_core::profile::resolve::resolve_set_context;
 use paksmith_core::{AesKey, KeyGuid, MappingsSource, PaksmithError};
 
 use crate::key_resolve::resolve_pak_context;
+use crate::profile_paks::resolve_pak_sources;
 
 /// How the archive arguments name the archives a run reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,9 +65,40 @@ pub(crate) struct Selectors<'a> {
     pub(crate) detect: Option<&'a Path>,
 }
 
+/// A `list`, `search` or `extract` run's archive arguments and the flags
+/// that open them.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Inputs<'a> {
+    pub(crate) positionals: &'a [PathBuf],
+    pub(crate) fail_fast: bool,
+    pub(crate) selectors: Selectors<'a>,
+}
+
+impl Inputs<'_> {
+    /// Resolve the arguments to archives and open them with `options` as
+    /// [`open_set`] does, in the mode the arguments select.
+    ///
+    /// # Errors
+    ///
+    /// [`resolve_pak_sources`]' and [`open_set`]'s.
+    pub(crate) fn open(
+        &self,
+        options: &OpenOptions,
+        usmap: impl FnOnce(Option<&MappingsSource>) -> UsmapResult,
+    ) -> paksmith_core::Result<OpenedSet> {
+        let Selectors { game, detect, .. } = self.selectors;
+        let sources = resolve_pak_sources(self.positionals, game, detect)?;
+        let mode = Mode::of(self.positionals);
+        let policy = Policy::of(mode, self.fail_fast);
+        open_set(&sources, mode, policy, self.selectors, options, usmap)
+    }
+}
+
 /// The archives that opened, in mount order (a later one overrides), what
 /// the run reports about them, and the once-resolved parse inputs.
 pub(crate) struct OpenedSet {
+    /// The mode the arguments selected, found once per run.
+    pub(crate) mode: Mode,
     pub(crate) inputs: ParseInputs,
     pub(crate) set: Arc<MountedSet>,
     pub(crate) notices: RunNotices,
@@ -128,7 +160,8 @@ fn at_mount_points(mounts: Vec<Mount>) -> paksmith_core::Result<(Vec<Mount>, Vec
     Ok((placed, fallbacks))
 }
 
-/// Open every one of `sources` with `options` before anything is written.
+/// Open every one of `sources` with `options` before anything is written,
+/// carrying `mode`.
 ///
 /// [`Policy::FailFast`] resolves each archive's key on its own, as an
 /// explicit path always has, and the first that won't open fails the run.
@@ -136,8 +169,9 @@ fn at_mount_points(mounts: Vec<Mount>) -> paksmith_core::Result<(Vec<Mount>, Vec
 /// that won't open (`open_archives` logs each); when none opens, the run
 /// fails with the first one's error. `usmap` turns the selected profile's
 /// mappings source into the run's usmap, once.
-pub(crate) fn open_set(
+fn open_set(
     sources: &[PathBuf],
+    mode: Mode,
     policy: Policy,
     selectors: Selectors<'_>,
     options: &OpenOptions,
@@ -149,6 +183,7 @@ pub(crate) fn open_set(
     };
     let (mounts, mount_fallbacks) = at_mount_points(mounts)?;
     Ok(OpenedSet {
+        mode,
         inputs,
         set: Arc::new(MountedSet::new(mounts)),
         notices: RunNotices {

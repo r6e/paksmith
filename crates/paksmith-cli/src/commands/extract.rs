@@ -9,7 +9,7 @@ use indicatif::{ProgressBar, ProgressStyle};
 use paksmith_core::PaksmithError;
 use paksmith_core::export::HandlerRegistry;
 
-use crate::archive_set::{Mode, Policy, Selectors, UsmapResult, open_set};
+use crate::archive_set::{Inputs, Mode, Selectors, UsmapResult};
 use crate::extract::summary::ExtractSummary;
 use crate::extract::{ExtractConfig, ExtractJob};
 use crate::output::OutputFormat;
@@ -58,7 +58,8 @@ pub(crate) struct ExtractArgs {
     /// would take the total past the archive's size, or a read of an entry
     /// after its second, fails the entry being extracted with a
     /// `payload_extent_total` or `entry_reads` error.
-    pub(crate) paks: Vec<PathBuf>,
+    #[arg(value_name = "PATH")]
+    pub(crate) paths: Vec<PathBuf>,
 
     /// Output directory (refused if too deep or too long for the containment
     /// check, or on Windows if its last component ends in a space or in a run
@@ -128,19 +129,17 @@ pub(crate) fn run(
     selectors: Selectors<'_>,
     quiet: bool,
 ) -> paksmith_core::Result<u8> {
-    let Selectors { game, detect, .. } = selectors;
-    let sources = crate::profile_paks::resolve_pak_sources(&args.paks, game, detect)?;
     let pattern = crate::path_util::compile_opt_glob_arg("--filter", args.filter.as_deref())?;
 
     let registry = HandlerRegistry::all_default_handlers();
-    let mode = Mode::of(&args.paks);
-    let opened = open_set(
-        &sources,
-        Policy::of(mode, args.fail_fast),
+    let inputs = Inputs {
+        positionals: &args.paths,
+        fail_fast: args.fail_fast,
         selectors,
-        &extract_open_options(),
-        |profile| extract_usmap(args.mappings.as_deref(), profile, game),
-    )?;
+    };
+    let opened = inputs.open(&extract_open_options(), |profile| {
+        extract_usmap(args.mappings.as_deref(), profile, selectors.game)
+    })?;
     let winning = opened
         .set
         .winning_paths(|p| pattern.as_ref().is_none_or(|pat| pat.matches(p)))?;
@@ -226,7 +225,7 @@ pub(crate) fn run(
         args.dry_run,
         all_outcomes,
     );
-    if mode == Mode::Set {
+    if opened.mode == Mode::Set {
         summary.sources = crate::profile_paks::display_all(&mounted);
     }
     summary.notices = opened.notices;

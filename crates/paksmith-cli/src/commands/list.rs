@@ -2,8 +2,8 @@ use std::path::PathBuf;
 
 use clap::Args;
 
-use crate::archive_set::Selectors;
-use crate::commands::EntryRun;
+use crate::archive_set::{Inputs, Selectors};
+use crate::commands::print_entries_of;
 use crate::output::OutputFormat;
 
 #[derive(Args)]
@@ -22,6 +22,7 @@ pub(crate) struct ListArgs {
     /// archive's mount point names; an archive whose mount point is
     /// refused keeps its raw paths and is recorded under
     /// `mount_fallbacks`.
+    #[arg(value_name = "PATH")]
     pub(crate) paths: Vec<PathBuf>,
 
     /// Filter entries by glob pattern
@@ -43,12 +44,12 @@ pub(crate) fn run(
     quiet: bool,
 ) -> paksmith_core::Result<u8> {
     let pattern = crate::path_util::compile_opt_glob_arg("--filter", args.filter.as_deref())?;
-    let run = EntryRun {
+    let inputs = Inputs {
         positionals: &args.paths,
         fail_fast: args.fail_fast,
         selectors,
     };
-    run.print(format, quiet, |e| {
+    print_entries_of(&inputs, format, quiet, |e| {
         pattern.as_ref().is_none_or(|pat| pat.matches(&e.path))
     })
 }

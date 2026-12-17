@@ -225,7 +225,7 @@ mod predicate_tests {
         // and an empty path would read as an explicit — if meaningless —
         // pak selection rather than the neutral case.
         crate::commands::search::SearchArgs {
-            paks: Vec::new(),
+            paths: Vec::new(),
             r#type: vec![],
             filter: None,
             name: None,
