@@ -227,6 +227,8 @@ fn a_dangling_archive_link_beside_an_archive_exits_1() {
     let doc = doc(json_run(&args), 1);
     assert_eq!(doc["counts"]["failed"], 0, "{doc}");
     assert_eq!(doc["discovery_skipped"][0]["reason"], "unreadable");
+    let verify = common::doc(json_run(&["verify".as_ref(), dir.path().as_os_str()]), 1);
+    assert_eq!(verify["discovery_skipped"][0]["reason"], "unreadable");
 }
 
 /// A dangling link whose name holds terminal and bidi controls is shown

@@ -201,7 +201,7 @@ pub(crate) struct RunNotices {
 
 impl RunNotices {
     /// Record `notices`, the entries a search or a listing left out.
-    fn record_discovery(&mut self, notices: &[DiscoverNotice]) {
+    pub(crate) fn record_discovery(&mut self, notices: &[DiscoverNotice]) {
         let records = notices.iter().map(DiscoverySkip::from);
         self.discovery_skipped.extend(records);
     }

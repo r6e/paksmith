@@ -322,6 +322,12 @@ either shell recipe — rely on `ok`.
 
 Check the SHA-1 hashes in each archive's index and report what was checked.
 Like `list`, it takes archives from `--game`/`--detect` when no path is given.
+A directory stands, where it is given, for the `.pak` archives below it in
+patch order, found as `list` finds them, and each is verified on its own. A
+path given twice, spelled the same, is verified once. An entry the search
+couldn't read (reason `unreadable`), such as a subdirectory or a link named
+like an archive that it can't follow, is listed under `discovery_skipped`
+and raises the exit code to at least 1.
 
 ```sh
 cargo run -p paksmith-cli -- verify path/to/a.pak path/to/b.pak
@@ -339,7 +345,7 @@ When `mixes_hash_presence` (below) is true, a `listing:` line follows the
 archive's line, such as `  listing: records a non-zero hash for 2 of this
 archive's 3 entries`. It is part of the table on stdout, so `--quiet` doesn't
 drop it. The JSON document is
-`{schema_version, archives: [{archive, ok, code, index?, counts?, integrity?, fully_verified?, error?}]}`:
+`{schema_version, archives: [{archive, ok, code, index?, counts?, integrity?, fully_verified?, error?}], discovery_skipped?}`:
 
 - `archive` is the archive's path, and `code` its own exit code, as below.
 - `index` (`main`, `fdi` and `phi`, each `verified`, `skipped_no_hash` or
@@ -349,6 +355,10 @@ drop it. The JSON document is
 - `integrity` (`claim`, `not_in_index`, `no_claim`, `stripped`,
   `mixes_hash_presence`) is present whenever the archive opened.
 - `error` is present whenever `ok` is false.
+- `discovery_skipped` (`{path, reason, error?}`) lists what a directory
+  argument's search left out, as for `list`; one it couldn't read (reason
+  `unreadable`) raises the exit code to at least 1. A directory argument
+  with no archive below it fails the run with exit 2 and no document.
 
 A v10+ pak's encoded index records carry no entry hash, so those entries count
 in `skipped_no_hash` rather than being checked, and core also logs a warning
