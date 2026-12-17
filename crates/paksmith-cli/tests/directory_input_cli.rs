@@ -121,6 +121,27 @@ fn an_unreadable_subdirectory_exits_1() {
     assert!(stdout.contains(&line), "{stdout}");
 }
 
+/// A directory searched twice, named twice or through its parent, reports
+/// each entry it left out once, as it reads each archive once.
+#[cfg(unix)]
+#[test]
+fn an_entry_left_out_by_overlapping_directories_is_reported_once() {
+    let dir = tempdir().unwrap();
+    let sub = dir.path().join("sub");
+    let _ = v5_pak_file(&sub, "a.pak", b"A");
+    std::os::unix::fs::symlink(sub.join("nowhere"), sub.join("x.pak")).unwrap();
+    for args in [[&sub, &sub], [&dir.path().to_path_buf(), &sub]] {
+        let run = ["list".as_ref(), args[0].as_os_str(), args[1].as_os_str()];
+        let doc = doc(json_run(&run), 1);
+        assert_eq!(file_names(&doc, "entries", Some("source")), ["a.pak"]);
+        assert_eq!(
+            file_names(&doc, "discovery_skipped", Some("path")),
+            ["x.pak"],
+            "{doc}"
+        );
+    }
+}
+
 /// A link named like an archive that can't be followed may hide one too:
 /// it is reported as `unreadable`, and the run exits 1.
 #[cfg(unix)]
