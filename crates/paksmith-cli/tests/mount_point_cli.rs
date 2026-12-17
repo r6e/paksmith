@@ -2,26 +2,39 @@
 //! one explicit archive included.
 #![allow(missing_docs)]
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use tempfile::tempdir;
 
 mod common;
 use common::{column, doc, json_run};
 
-/// A pak at `dir/name` mounting at `mount`, naming `Content/x.bin` and
-/// `Other/y.bin` over one payload.
-fn pak_at(dir: &Path, name: &str, mount: &str) -> std::path::PathBuf {
-    let path = dir.join(name);
-    let names = ["Content/x.bin", "Other/y.bin"];
-    std::fs::write(&path, common::aliased_v5_pak_at(mount, &names, b"X")).unwrap();
-    path
+/// `dir/a.pak`, mounting at `mount` and naming each of `names` over one
+/// payload, `X`.
+fn pak_at(dir: &Path, mount: &str, names: &[&str]) -> PathBuf {
+    common::write_file(dir, "a.pak", &common::aliased_v5_pak_at(mount, names, b"X"))
+}
+
+/// The names [`pak_at`]'s archive holds unless a test needs others.
+const NAMES: [&str; 2] = ["Content/x.bin", "Other/y.bin"];
+
+/// The summary of extracting `pak` into `out`, with `extra` arguments; the
+/// run must exit `code`.
+fn extract(pak: &Path, out: &Path, extra: &[&str], code: i32) -> serde_json::Value {
+    let mut args = vec![
+        "extract".as_ref(),
+        pak.as_os_str(),
+        "-o".as_ref(),
+        out.as_os_str(),
+    ];
+    args.extend(extra.iter().map(std::ffi::OsStr::new));
+    doc(json_run(&args), code)
 }
 
 #[test]
 fn one_archive_lists_and_filters_under_its_mount_point() {
     let dir = tempdir().unwrap();
-    let pak = pak_at(dir.path(), "a.pak", "../../../Game/");
+    let pak = pak_at(dir.path(), "../../../Game/", &NAMES);
     let list = doc(json_run(&["list".as_ref(), pak.as_os_str()]), 0);
     let paths = column(&list, "entries", "path");
     assert_eq!(paths, ["Game/Content/x.bin", "Game/Other/y.bin"], "{list}");
@@ -36,20 +49,9 @@ fn one_archive_lists_and_filters_under_its_mount_point() {
 #[test]
 fn one_archive_extracts_under_its_mount_point() {
     let dir = tempdir().unwrap();
-    let pak = pak_at(dir.path(), "a.pak", "../../../Game/");
+    let pak = pak_at(dir.path(), "../../../Game/", &NAMES);
     let out = dir.path().join("out");
-    let args = [
-        "extract".as_ref(),
-        pak.as_os_str(),
-        "-o".as_ref(),
-        out.as_os_str(),
-    ];
-    let filtered = [
-        &args[..],
-        &["--filter".as_ref(), "Game/Content/**".as_ref()],
-    ]
-    .concat();
-    let doc = doc(json_run(&filtered), 0);
+    let doc = extract(&pak, &out, &["--filter", "Game/Content/**"], 0);
     assert_eq!(column(&doc, "outputs", "entry"), ["Game/Content/x.bin"]);
     assert_eq!(std::fs::read(out.join("Game/Content/x.bin")).unwrap(), b"X");
     assert!(!out.join("Content").exists());
@@ -60,15 +62,9 @@ fn one_archive_extracts_under_its_mount_point() {
 #[test]
 fn a_hazard_in_the_mount_point_is_refused_by_the_output_tree() {
     let dir = tempdir().unwrap();
-    let pak = pak_at(dir.path(), "a.pak", "../../../NUL/");
+    let pak = pak_at(dir.path(), "../../../NUL/", &NAMES);
     let out = dir.path().join("out");
-    let args = [
-        "extract".as_ref(),
-        pak.as_os_str(),
-        "-o".as_ref(),
-        out.as_os_str(),
-    ];
-    let doc = doc(json_run(&args), 1);
+    let doc = extract(&pak, &out, &[], 1);
     assert_eq!(doc["counts"]["failed"], 2, "{doc}");
     assert!(doc.get("mount_fallbacks").is_none(), "{doc}");
     let error = doc["failures"][0]["error"].as_str().unwrap();
@@ -87,7 +83,7 @@ fn a_hazard_in_the_mount_point_is_refused_by_the_output_tree() {
 fn a_mount_segment_windows_would_trim_falls_back_to_the_root() {
     for mount in ["../../../Game./", "../../../Game /"] {
         let dir = tempdir().unwrap();
-        let pak = pak_at(dir.path(), "a.pak", mount);
+        let pak = pak_at(dir.path(), mount, &NAMES);
         let list = doc(json_run(&["list".as_ref(), pak.as_os_str()]), 0);
         let paths = column(&list, "entries", "path");
         assert_eq!(paths, ["Content/x.bin", "Other/y.bin"], "{list}");
@@ -107,17 +103,10 @@ fn an_entry_naming_no_file_is_refused_under_any_root() {
             ("./", "escapes"),
         ] {
             let dir = tempdir().unwrap();
-            let pak = dir.path().join("a.pak");
             let entries = [entry, "Content/x.bin"];
-            std::fs::write(&pak, common::aliased_v5_pak_at(mount, &entries, b"X")).unwrap();
+            let pak = pak_at(dir.path(), mount, &entries);
             let out = dir.path().join("out");
-            let args = [
-                "extract".as_ref(),
-                pak.as_os_str(),
-                "-o".as_ref(),
-                out.as_os_str(),
-            ];
-            let doc = doc(json_run(&args), 1);
+            let doc = extract(&pak, &out, &[], 1);
             assert_eq!(doc["counts"]["failed"], 1, "{mount} {entry:?}: {doc}");
             let failure = doc["failures"][0]["error"].as_str().unwrap();
             assert!(failure.contains(error), "{mount} {entry:?}: {failure}");
@@ -140,16 +129,9 @@ fn an_entry_with_a_leading_separator_or_drive_is_refused_under_any_root() {
         ("../../../Game/", "C:/x.bin"),
     ] {
         let dir = tempdir().unwrap();
-        let pak = dir.path().join("a.pak");
-        std::fs::write(&pak, common::aliased_v5_pak_at(mount, &[entry], b"X")).unwrap();
+        let pak = pak_at(dir.path(), mount, &[entry]);
         let out = dir.path().join("out");
-        let args = [
-            "extract".as_ref(),
-            pak.as_os_str(),
-            "-o".as_ref(),
-            out.as_os_str(),
-        ];
-        let doc = doc(json_run(&args), 1);
+        let doc = extract(&pak, &out, &[], 1);
         assert_eq!(doc["counts"]["failed"], 1, "{doc}");
         let error = doc["failures"][0]["error"].as_str().unwrap();
         assert!(error.contains("escapes"), "{error}");
@@ -165,16 +147,9 @@ fn an_entry_with_a_leading_separator_or_drive_is_refused_under_any_root() {
 fn a_companion_with_a_leading_separator_is_skipped_under_any_root() {
     for mount in ["../../../", "../../../Game/"] {
         let dir = tempdir().unwrap();
-        let pak = dir.path().join("a.pak");
-        std::fs::write(&pak, common::aliased_v5_pak_at(mount, &["/x.uexp"], b"X")).unwrap();
+        let pak = pak_at(dir.path(), mount, &["/x.uexp"]);
         let out = dir.path().join("out");
-        let args = [
-            "extract".as_ref(),
-            pak.as_os_str(),
-            "-o".as_ref(),
-            out.as_os_str(),
-        ];
-        let doc = doc(json_run(&args), 0);
+        let doc = extract(&pak, &out, &[], 0);
         assert_eq!(doc["counts"]["skipped_companion"], 1, "{mount} {doc}");
         assert_eq!(doc["counts"]["failed"], 0, "{mount} {doc}");
     }
@@ -186,7 +161,7 @@ fn a_companion_with_a_leading_separator_is_skipped_under_any_root() {
 fn a_hostile_refused_mount_point_is_neutralised() {
     let mount = "../../../a\u{1b}[2J\u{202E}/";
     let dir = tempdir().unwrap();
-    let pak = pak_at(dir.path(), "a.pak", mount);
+    let pak = pak_at(dir.path(), mount, &NAMES);
     let cfg = tempdir().unwrap();
     let out = common::paksmith_table(cfg.path())
         .args(["--quiet".as_ref(), "list".as_ref(), pak.as_os_str()])

@@ -9,7 +9,7 @@ mod common;
 use common::{
     HOSTILE_ENTRY, add_pak_path_profile, assert_closed_stdout_exits_clean, assert_envelope_first,
     assert_neutralized, assert_no_raw_json_hazards, finish_v5_pak, fixture_path, paksmith_table,
-    paksmith_unpinned, v5_record_with, v8b_with_guid,
+    paksmith_unpinned, v5_record_with, v8b_with_guid, write_file,
 };
 
 /// Run `verify` on `paths` with `--format format`, expecting `code`.
@@ -36,19 +36,12 @@ fn only_archive(path: PathBuf, code: i32) -> Value {
     archive
 }
 
-/// `bytes` written to `name` in `dir`.
-fn write(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
-    let path = dir.join(name);
-    std::fs::write(&path, bytes).unwrap();
-    path
-}
-
 /// `real_v8b_multi.pak` with its first payload byte flipped. Its first
 /// record sits at offset 0 and is 53 bytes long.
 fn flipped_v8b(dir: &Path) -> PathBuf {
     let mut pak = std::fs::read(fixture_path("real_v8b_multi.pak")).unwrap();
     pak[53] ^= 0xFF;
-    write(dir, "flipped.pak", &pak)
+    write_file(dir, "flipped.pak", &pak)
 }
 
 /// `real_v11_multi.pak` with no index hash and its PHI's hash slot zeroed,
@@ -67,7 +60,7 @@ fn unhashed_phi_v11(dir: &Path) -> PathBuf {
     let flag = index + 4 + usize::try_from(mount).unwrap() + 4 + 8;
     assert_eq!(pak[flag..flag + 4], 1u32.to_le_bytes());
     pak[flag + 20..flag + 40].fill(0);
-    write(dir, "phi.pak", &pak)
+    write_file(dir, "phi.pak", &pak)
 }
 
 /// The payload of [`plaintext_pak`]'s entry.
@@ -161,7 +154,7 @@ fn an_archive_mixing_hash_presence_verifies_with_a_listing_line() {
     use paksmith_core::testing::v10::hash_presence_v11_pak;
 
     let dir = tempfile::tempdir().unwrap();
-    let pak = write(dir.path(), "a.pak", &hash_presence_v11_pak(true));
+    let pak = write_file(dir.path(), "a.pak", &hash_presence_v11_pak(true));
     let archive = only_archive(pak.clone(), 0);
     assert_eq!(archive["ok"], true);
     assert_eq!(
@@ -183,7 +176,7 @@ fn an_archive_mixing_hash_presence_verifies_with_a_listing_line() {
             pak.display()
         )
     );
-    let uniform = write(dir.path(), "b.pak", &hash_presence_v11_pak(false));
+    let uniform = write_file(dir.path(), "b.pak", &hash_presence_v11_pak(false));
     assert!(!verify(&[uniform], "table", 0).contains("listing:"));
 }
 
@@ -199,7 +192,7 @@ fn a_failed_archive_mixing_hash_presence_keeps_its_listing_line() {
     assert_eq!(at.len(), 1, "entry a's payload");
     pak[at[0]] ^= 0xFF;
     let dir = tempfile::tempdir().unwrap();
-    let path = write(dir.path(), "a.pak", &pak);
+    let path = write_file(dir.path(), "a.pak", &pak);
     let table = verify(std::slice::from_ref(&path), "table", 1);
     let [failed, listing]: [&str; 2] = table.lines().collect::<Vec<_>>().try_into().unwrap();
     let failure = format!("{}: failed: SHA1 mismatch: entry `a`", path.display());
@@ -218,7 +211,7 @@ fn the_table_says_what_each_archive_verified() {
     let paths = [
         fixture_path("real_v8b_multi.pak"),
         fixture_path("real_v11_multi.pak"),
-        write(dir.path(), "not.pak", b"not a pak"),
+        write_file(dir.path(), "not.pak", b"not a pak"),
     ];
     let [hashed, unhashed, not_pak] = paths.each_ref().map(|p| p.display());
     assert_eq!(
@@ -253,7 +246,7 @@ fn zeroed_entry_v5(dir: &Path) -> PathBuf {
     // A v5 footer ends with the index hash.
     let end = pak.len();
     pak[end - 20..].fill(0);
-    write(dir, "zeroed.pak", &pak)
+    write_file(dir, "zeroed.pak", &pak)
 }
 
 /// The table tells the FDI's state from the PHI's, and an entry with no
@@ -297,7 +290,7 @@ fn a_flipped_payload_byte_exits_1_and_keeps_the_survey() {
 #[test]
 fn a_plaintext_entry_verify_cannot_hash_exits_2() {
     let dir = tempfile::tempdir().unwrap();
-    let pak = write(
+    let pak = write_file(
         dir.path(),
         "unknown.pak",
         &hashed_unknown_method_pak("Content/a.bin"),
@@ -325,7 +318,7 @@ fn a_plaintext_gzip_or_oodle_entry_is_hashed() {
     let dir = tempfile::tempdir().unwrap();
     for method in [GZIP, OODLE] {
         let matching = plaintext_pak("Content/a.bin", method, &PAYLOAD_SHA1);
-        let archive = only_archive(write(dir.path(), "matching.pak", &matching), 0);
+        let archive = only_archive(write_file(dir.path(), "matching.pak", &matching), 0);
         assert_eq!(
             (&archive["ok"], &archive["code"]),
             (&json!(true), &json!(0)),
@@ -336,7 +329,7 @@ fn a_plaintext_gzip_or_oodle_entry_is_hashed() {
             json!({"verified": 1, "skipped_no_hash": 0})
         );
         let wrong = plaintext_pak("Content/a.bin", method, &[0xAB; 20]);
-        let archive = only_archive(write(dir.path(), "wrong.pak", &wrong), 1);
+        let archive = only_archive(write_file(dir.path(), "wrong.pak", &wrong), 1);
         let error = archive["error"].as_str().unwrap();
         assert!(error.starts_with("SHA1 mismatch: entry"), "{archive}");
     }
@@ -349,7 +342,7 @@ fn several_archives_exit_with_the_highest_code() {
     let dir = tempfile::tempdir().unwrap();
     let good = fixture_path("real_v8b_multi.pak");
     let flipped = flipped_v8b(dir.path());
-    let not_pak = write(dir.path(), "not.pak", b"not a pak");
+    let not_pak = write_file(dir.path(), "not.pak", b"not a pak");
     let codes =
         |archives: &[Value]| -> Vec<Value> { archives.iter().map(|a| a["code"].clone()).collect() };
     assert_eq!(
@@ -404,9 +397,9 @@ fn a_profile_archive_whose_key_or_footer_fails_fails_alone() {
     let paks = tempfile::tempdir().unwrap();
     let pak = std::fs::read(fixture_path("real_v8b_multi.pak")).unwrap();
     let keyed = v8b_with_guid("real_v8b_multi.pak", 0x11);
-    let _ = write(paks.path(), "a.pak", &keyed);
-    let _ = write(paks.path(), "b.pak", &pak);
-    let _ = write(paks.path(), "c.pak", b"not a pak");
+    let _ = write_file(paks.path(), "a.pak", &keyed);
+    let _ = write_file(paks.path(), "b.pak", &pak);
+    let _ = write_file(paks.path(), "c.pak", b"not a pak");
     let pattern = paks.path().join("*.pak").display().to_string();
     add_pak_path_profile(cfg.path(), "hero", &pattern);
     let _ = paksmith_table(cfg.path())
@@ -467,7 +460,7 @@ fn an_unknown_game_fails_the_run_as_it_does_for_list() {
     assert!(stderr.starts_with("paksmith: error:"), "{stderr}");
     assert_eq!(stderr, run("list", std::slice::from_ref(&good)));
     let dir = tempfile::tempdir().unwrap();
-    let not_pak = write(dir.path(), "not.pak", b"not a pak");
+    let not_pak = write_file(dir.path(), "not.pak", b"not a pak");
     assert_eq!(run("verify", &[not_pak, good]), stderr);
 }
 
@@ -478,7 +471,7 @@ fn an_unknown_game_fails_the_run_as_it_does_for_list() {
 fn hostile_paths_are_escaped() {
     let name = std::str::from_utf8(HOSTILE_ENTRY).unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let pak = write(
+    let pak = write_file(
         dir.path(),
         "hostile\u{202e}.pak",
         &hashed_unknown_method_pak(name),
@@ -504,7 +497,7 @@ fn a_closed_stdout_masks_an_archives_code() {
     let cfg = tempfile::tempdir().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let flipped = flipped_v8b(dir.path());
-    let not_pak = write(dir.path(), "not.pak", b"not a pak");
+    let not_pak = write_file(dir.path(), "not.pak", b"not a pak");
     for (pak, code) in [(&flipped, 1), (&not_pak, 2)] {
         for format in ["json", "table"] {
             let args = ["--format", format, "verify", pak.to_str().unwrap()];

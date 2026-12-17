@@ -137,6 +137,14 @@ pub fn aliased_v5_pak(names: &[&str], payload: &[u8]) -> Vec<u8> {
     aliased_v5_pak_at(ENGINE_ROOT_MOUNT, names, payload)
 }
 
+/// `dir/name` holding `bytes`, its parent directories created.
+pub fn write_file(dir: &std::path::Path, name: &str, bytes: &[u8]) -> std::path::PathBuf {
+    let path = dir.join(name);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, bytes).unwrap();
+    path
+}
+
 /// [`aliased_v5_pak`] with its index's mount point set to `mount`.
 pub fn aliased_v5_pak_at(mount: &str, names: &[&str], payload: &[u8]) -> Vec<u8> {
     let record = v5_record(0, u64::try_from(payload.len()).unwrap(), &[]);
@@ -351,6 +359,16 @@ pub fn doc(assert: assert_cmd::assert::Assert, code: i32) -> serde_json::Value {
 pub fn column<'a>(doc: &'a serde_json::Value, key: &str, field: &str) -> Vec<&'a str> {
     let rows = doc[key].as_array().unwrap().iter();
     rows.map(|r| r[field].as_str().unwrap()).collect()
+}
+
+/// The file names in `doc[key]`, an array of paths, or in each element's
+/// `field`.
+pub fn file_names<'a>(doc: &'a serde_json::Value, key: &str, field: Option<&str>) -> Vec<&'a str> {
+    let values = doc[key].as_array().unwrap().iter();
+    let paths = values.map(|v| field.map_or(v, |f| &v[f]).as_str().unwrap());
+    paths
+        .map(|p| p.rsplit(['/', '\\']).next().unwrap())
+        .collect()
 }
 
 /// A `paksmith` invocation pinned to JSON output (#658).
