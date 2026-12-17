@@ -89,7 +89,7 @@ pub(crate) fn expand_directories(
 
 /// `items` with each one whose `key` an earlier one has dropped, in
 /// their order.
-fn first_by<T, K: Eq + Hash>(mut items: Vec<T>, key: impl Fn(&T) -> K) -> Vec<T> {
+pub(crate) fn first_by<T, K: Eq + Hash>(mut items: Vec<T>, key: impl Fn(&T) -> K) -> Vec<T> {
     let mut seen = HashSet::new();
     items.retain(|item| seen.insert(key(item)));
     items

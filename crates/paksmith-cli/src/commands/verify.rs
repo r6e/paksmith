@@ -1,7 +1,6 @@
 //! `paksmith verify [<path>...]` — hash-check archives and report, per
 //! archive, what was checked.
 
-use std::collections::HashSet;
 use std::io::{self, Write};
 use std::path::PathBuf;
 
@@ -18,14 +17,6 @@ use crate::output::{OutputFormat, ResolvedFormat, sanitize_for_display};
 /// `verify` JSON schema version. Bump on a breaking change to the
 /// document.
 const VERIFY_SCHEMA_VERSION: u32 = 1;
-
-/// `paths` with each path after its first spelling dropped, as `list`
-/// drops it, in their order.
-fn first_of_each(mut paths: Vec<PathBuf>) -> Vec<PathBuf> {
-    let mut seen = HashSet::new();
-    paths.retain(|p| seen.insert(p.clone()));
-    paths
-}
 
 /// The `error` of an archive whose reader has no verify.
 const NO_VERIFY: &str = "this archive's reader can't verify it";
@@ -64,7 +55,9 @@ pub(crate) fn run(
         let expanded = crate::profile_paks::expand_directories(&args.paths, quiet)?;
         let mut notices = RunNotices::default();
         notices.record_discovery(&expanded.discovery_skipped);
-        (first_of_each(expanded.archives), notices)
+        // A path given twice, spelled the same, is verified once.
+        let archives = crate::profile_paks::first_by(expanded.archives, PathBuf::clone);
+        (archives, notices)
     };
     // Every key is looked up before any archive is verified, so a fault
     // that fails the run does so with nothing verified.
