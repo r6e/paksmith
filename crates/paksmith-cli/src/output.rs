@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::io::{self, IsTerminal, Write};
 
 use comfy_table::presets::UTF8_FULL_CONDENSED;
@@ -206,10 +207,10 @@ pub(crate) fn error_line(message: &str) -> String {
 /// `print_entries` writer, so the schema IS shared — versioning it
 /// twice would let the numbers drift apart while describing identical
 /// bytes. Bump on a BREAKING change to `EntryRow` or the envelope.
-/// Additive optional keys don't bump it: each row's `source` (#655), and
-/// the envelope's `skipped`, `mount_fallbacks` and `discovery_skipped`
-/// (#1084), each absent when empty. 2 since #1084: an archive's `path`
-/// values sit under its mount point.
+/// Additive optional keys don't bump it: each row's `source` (#655) and
+/// `shadowed` (#1084), and the envelope's `skipped`, `mount_fallbacks` and
+/// `discovery_skipped` (#1084), each absent when empty or false. 2 since
+/// #1084: an archive's `path` values sit under its mount point.
 const ENTRIES_SCHEMA_VERSION: u32 = 2;
 
 /// The `{"schema_version": 2, "entries": [...]}` envelope for
@@ -238,9 +239,13 @@ struct EntryRow<'a> {
     /// none, so ENTRIES_SCHEMA_VERSION doesn't bump for it.
     #[serde(skip_serializing_if = "Option::is_none")]
     source: Option<&'a str>,
+    /// A later archive in the set serves this path. Present, as `true`,
+    /// only in grouped output.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    shadowed: bool,
 }
 
-/// The five fields the entry writers actually render, owned.
+/// The fields the entry writers actually render, owned.
 ///
 /// `list`/`search` retain one of these per entry for the whole run, so
 /// what the CLI carries is bounded by what it prints (#662).
@@ -257,6 +262,7 @@ pub(crate) struct EntryRowData {
     pub(crate) compressed_size: u64,
     pub(crate) is_compressed: bool,
     pub(crate) is_encrypted: bool,
+    pub(crate) shadowed: bool,
 }
 
 impl EntryRowData {
@@ -269,30 +275,47 @@ impl EntryRowData {
             compressed_size: e.compressed_size(),
             is_compressed: e.is_compressed(),
             is_encrypted: e.is_encrypted(),
+            shadowed: false,
             path: e.into_path(),
         }
     }
 }
 
 /// Each mount's rows, in mount order, that `keep` accepts: every copy of a
-/// path, each at its mount's virtual root.
+/// path, each at its mount's virtual root, marked shadowed when a later
+/// mount also serves it.
+///
+/// A set of several mounts first collects every winning path of every
+/// mount, so it holds each path twice over while the rows are built,
+/// whatever `keep` accepts; one mount shadows nothing and skips that.
+///
+/// # Errors
+///
+/// [`MountedSet::winning_paths`]'.
 pub(crate) fn entry_groups(
     set: &MountedSet,
     keep: impl Fn(&EntryRowData) -> bool,
-) -> Vec<(std::path::PathBuf, Vec<EntryRowData>)> {
-    let rows = |mount: &Mount| {
+) -> paksmith_core::Result<Vec<(std::path::PathBuf, Vec<EntryRowData>)>> {
+    let winning = if set.mounts().len() > 1 {
+        set.winning_paths(|_| true)?
+    } else {
+        Vec::new()
+    };
+    let rows = |mount: &Mount, winners: Option<&Vec<String>>| {
+        let won: Option<HashSet<&str>> = winners.map(|w| w.iter().map(String::as_str).collect());
         let root = mount.virtual_root();
-        let rows = mount.reader().entries().map(|e| {
+        let all_rows = mount.reader().entries().map(|e| {
             let mut row = EntryRowData::from_metadata(e);
             row.path.insert_str(0, root);
+            row.shadowed = won.as_ref().is_some_and(|w| !w.contains(row.path.as_str()));
             row
         });
-        rows.filter(|row| keep(row)).collect()
+        all_rows.filter(|row| keep(row)).collect()
     };
-    let groups = set.mounts().iter();
-    groups
-        .map(|m| (m.source().to_path_buf(), rows(m)))
-        .collect()
+    let groups = set.mounts().iter().enumerate();
+    Ok(groups
+        .map(|(i, m)| (m.source().to_path_buf(), rows(m, winning.get(i))))
+        .collect())
 }
 
 impl<'a> EntryRow<'a> {
@@ -303,6 +326,7 @@ impl<'a> EntryRow<'a> {
             compressed_size: e.compressed_size,
             compressed: e.is_compressed,
             encrypted: e.is_encrypted,
+            shadowed: e.shadowed,
             source,
         }
     }
@@ -1163,5 +1187,30 @@ mod json_terminal_safe_tests {
         w.flush().unwrap();
 
         assert_eq!(w.0.get_ref(), b"{}\n");
+    }
+}
+
+#[cfg(test)]
+mod shadow_tests {
+    use std::path::Path;
+
+    use paksmith_core::testing::oom::{PakSeam, SeamSite, arm_at};
+
+    use super::*;
+
+    /// Only a set of several mounts collects its winning paths: with that
+    /// collection made to fail, one mount still lists and two don't.
+    #[test]
+    fn only_several_mounts_pay_for_the_shadow_check() {
+        let pak =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/real_v8b_multi.pak");
+        let mount = Mount::new(&pak, paksmith_core::container::open(&pak, None).unwrap());
+        let one = MountedSet::new(vec![mount.clone()]);
+        let two = MountedSet::new(vec![mount.clone(), mount]);
+        let seam = SeamSite::Pak(PakSeam::MountedSetWinners);
+        let _one = arm_at(seam, 0);
+        assert!(entry_groups(&one, |_| true).is_ok());
+        let _two = arm_at(seam, 0);
+        assert!(entry_groups(&two, |_| true).is_err());
     }
 }

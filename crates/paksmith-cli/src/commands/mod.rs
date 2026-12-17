@@ -86,7 +86,7 @@ pub(crate) fn print_entries_of(
     let opened = inputs.open(&OpenOptions::new(), &LooseOptions::new(), quiet, |_| {
         Ok(None)
     })?;
-    let groups = entry_groups(&opened.set, keep);
+    let groups = entry_groups(&opened.set, keep)?;
     let resolved = format.resolve_with_notice(quiet);
     print_entry_groups(&groups, opened.mode, &opened.notices, resolved)?;
     Ok(u8::from(opened.notices.incomplete()))

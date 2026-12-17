@@ -172,6 +172,10 @@ and for `extract` mappings and the engine version too:
 cargo run -p paksmith-cli -- list Paks/pakchunk0.pak Paks/pakchunk0_P.pak
 ```
 
+Every copy of a path is listed. In the JSON, a row whose path a later archive
+also serves carries `shadowed: true`, even when a filter leaves the winning
+row out; the table doesn't mark it.
+
 A directory stands for every `.pak` archive below it, so point it at the
 game's `Content/Paks` rather than its install root; a directory with no
 archive below it fails the run, whatever the other arguments hold. IoStore
