@@ -59,8 +59,8 @@ pub(crate) fn resolve_sources(
     })
 }
 
-/// `items` with each one whose `key` an earlier one has dropped, in
-/// their order.
+/// `items` with each one dropped whose `key` an earlier one shares, the
+/// rest in their order.
 fn first_by<T, K: Eq + Hash>(mut items: Vec<T>, key: impl Fn(&T) -> K) -> Vec<T> {
     let mut seen = HashSet::new();
     items.retain(|item| seen.insert(key(item)));
