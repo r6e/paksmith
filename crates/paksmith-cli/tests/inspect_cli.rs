@@ -478,3 +478,24 @@ fn inspect_with_closed_stdout_exits_cleanly() {
         );
     }
 }
+
+/// Archive paths before the asset are searched for it, a flag may stand
+/// between them, and one positional with no selector names both forms.
+#[test]
+fn inspect_searches_several_archive_paths() {
+    let multi = fixture_path("real_v8b_multi.pak");
+    let uasset = fixture_path("real_v8b_uasset.pak");
+    let paths = [multi.as_os_str(), uasset.as_os_str()];
+    let args = [
+        &["inspect".as_ref()],
+        &paths[..],
+        &["-q".as_ref(), "Game/Maps/Demo.uasset".as_ref()],
+    ];
+    let out = common::json_run(&args.concat()).success();
+    let doc: serde_json::Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    assert!(doc.get("summary").is_some(), "{doc}");
+    let out = common::json_run(&["inspect".as_ref(), uasset.as_os_str()]).code(2);
+    let stderr = String::from_utf8_lossy(&out.get_output().stderr);
+    let both_forms = "expected `inspect <PATH>... <ASSET>`, or `--game";
+    assert!(stderr.contains(both_forms), "{stderr}");
+}
