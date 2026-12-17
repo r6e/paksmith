@@ -7,6 +7,7 @@ use clap::Args;
 use indicatif::{ProgressBar, ProgressStyle};
 
 use paksmith_core::PaksmithError;
+use paksmith_core::container::LooseOptions;
 use paksmith_core::export::HandlerRegistry;
 
 use crate::archive_set::{Inputs, Mode, Selectors, SetArgs, UsmapResult};
@@ -18,6 +19,10 @@ use crate::output::OutputFormat;
 // `commands::extract::{AudioFormat, DataTableFormat}`. Definitions live in
 // `extract::select` (logic layer); the command layer is a thin re-exporter.
 pub(crate) use crate::extract::select::{AudioFormat, DataTableFormat, FormatPrefs};
+
+/// What `--loose` does under extract beyond [`SetArgs`]' help.
+const LOOSE_HELP: &str = "Each file is read under a read budget, and the summary's \
+                          `sources` and `pak` name each DIR beside the archives";
 
 /// What `--fail-fast` does under extract beyond [`SetArgs`]' help.
 const FAIL_FAST_HELP: &str = "The run fails before anything is written";
@@ -36,6 +41,7 @@ fn with_more_help(arg: clap::Arg, more: &str) -> clap::Arg {
 pub(crate) const MAX_JOBS: i64 = 1024;
 
 #[derive(Args)]
+#[command(mut_arg("loose", |a| with_more_help(a, LOOSE_HELP)))]
 #[command(mut_arg("fail_fast", |a| with_more_help(a, FAIL_FAST_HELP)))]
 #[allow(
     clippy::struct_excessive_bools,
@@ -143,9 +149,12 @@ pub(crate) fn run(
         set: &args.set,
         selectors,
     };
-    let opened = inputs.open(&extract_open_options(), quiet, |profile| {
-        extract_usmap(args.mappings.as_deref(), profile, selectors.game)
-    })?;
+    let opened = inputs.open(
+        &extract_open_options(),
+        &extract_loose_options(),
+        quiet,
+        |profile| extract_usmap(args.mappings.as_deref(), profile, selectors.game),
+    )?;
     let winning = opened
         .set
         .winning_paths(|p| pattern.as_ref().is_none_or(|pat| pat.matches(p)))?;
@@ -216,9 +225,10 @@ pub(crate) fn run(
         all_outcomes.extend(outcomes);
     }
 
-    // One explicit archive path keeps the pre-#655 label (the one path);
-    // a set of archives labels the summary with every archive that mounted
-    // and carry the machine-readable `sources` array.
+    // One explicit archive path keeps its label, the path; a set, which a
+    // `--loose` root always makes, labels the summary with every archive
+    // and loose root that mounted and carries the machine-readable
+    // `sources` array.
     let mounted: Vec<PathBuf> = opened
         .set
         .mounts()
@@ -245,6 +255,12 @@ pub(crate) fn run(
     Ok(u8::from(
         summary.had_failures() || summary.notices.incomplete(),
     ))
+}
+
+/// How extract lists a `--loose` root: each file is read under a read
+/// budget, as [`extract_open_options`]' archives are.
+fn extract_loose_options() -> LooseOptions {
+    LooseOptions::new().with_read_budget()
 }
 
 /// How extract opens an archive. Index entries can alias one payload, so
@@ -305,6 +321,11 @@ mod progress_tests {
 mod set_args_tests {
     use super::*;
 
+    #[test]
+    fn extract_loose_options_carry_a_read_budget() {
+        assert_ne!(extract_loose_options(), LooseOptions::new());
+    }
+
     /// extract's shared flags' help is the shared text, then extract's own
     /// sentence.
     #[test]
@@ -316,7 +337,10 @@ mod set_args_tests {
         };
         let extract = ExtractArgs::augment_args(clap::Command::new("extract"));
         let shared = SetArgs::augment_args(clap::Command::new("set"));
-        let own = [("fail_fast", FAIL_FAST_HELP, "before anything is written")];
+        let own = [
+            ("loose", LOOSE_HELP, "read under a read budget"),
+            ("fail_fast", FAIL_FAST_HELP, "before anything is written"),
+        ];
         for (id, more, says) in own {
             assert!(more.contains(says), "{more}");
             let want = format!("{}. {more}", help(shared.clone(), id));

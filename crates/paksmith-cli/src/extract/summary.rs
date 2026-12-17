@@ -64,14 +64,14 @@ pub(crate) struct ExtractSummary {
     pub(crate) schema_version: u32,
     /// Source archive label. One-archive runs
     /// ([`Mode::Single`](crate::archive_set::Mode::Single)): the one path,
-    /// unchanged from pre-#655. Set runs: every mounted
-    /// archive, comma-joined — HUMAN display only (", " is a legal
+    /// unchanged from pre-#655. Set runs: every mounted archive and
+    /// `--loose` root, comma-joined — HUMAN display only (", " is a legal
     /// path substring); machine consumers use `sources`. Archives left
     /// out are under `skipped`.
     pub(crate) pak: String,
-    /// The mounted archives, one element per path — present only in
-    /// profile-paks mode (#655); the machine-readable counterpart of
-    /// the joined `pak` label. Archives left out are under `skipped`.
+    /// The mounted archives and `--loose` roots, one element per path —
+    /// present only in set runs (#655); the machine-readable counterpart
+    /// of the joined `pak` label. Archives left out are under `skipped`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) sources: Vec<String>,
     pub(crate) output_dir: String,
@@ -80,7 +80,7 @@ pub(crate) struct ExtractSummary {
     pub(crate) failures: Vec<FailureRecord>,
     pub(crate) outputs: Vec<OutputRecord>,
     /// The archives left out, those mounted at the root, and the entries
-    /// a directory argument's search left out.
+    /// a directory argument's search or a `--loose` listing left out.
     #[serde(flatten)]
     pub(crate) notices: RunNotices,
 }

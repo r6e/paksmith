@@ -185,21 +185,36 @@ below the directory is read at the link's path, so a link and its target
 there are both read; on Windows no link is followed, and a file link named
 like an archive is left out as `symlinked_file`.
 
+`--loose DIR` (repeatable) mounts the loose files below `DIR` beneath every
+archive, at the virtual root, so an archive's copy of a path always wins,
+and of two `DIR`s holding a path the later one's copy wins; paks and IoStore
+files there are passed over. `DIR` stands for the engine root:
+`DIR/Game/Content/A.uasset` lines up with an archive mounting at
+`../../../Game/`. Entries the listing leaves out are listed under
+`discovery_skipped`, and an entry it couldn't read (reason `unreadable`)
+makes the run exit 1, but a `DIR` holding no file still runs. `--loose`
+needs an archive path, a directory or a profile, and a run whose archives
+all fail to open fails whatever the `DIR`s hold. A loose file's row names
+its `DIR` where an archive's names the archive: in `source`, and on the
+grouped table's `pak:` line. `extract` names each `DIR` beside the archives
+in `sources` and `pak`. A directory argument's search
+and a loose listing have separate caps: the search stops past 262,144
+directory entries and the listing past 1,048,576.
+
 `list`, `search` and `extract` over a set of archives, a profile's, several
-paths or a directory's, leave out any archive that won't open rather than
-failing the run: each is logged as a
-warning, listed under `skipped` in the document (`{archive, reason, guid?,
-error}`, with `reason` one of `no_key`, `wrong_key`, `unsupported` or
-`unreadable`) and on a `SKIPPED` line of the table, which `--quiet` keeps,
-and the run exits 1. An archive the profile has no key for is opened without
-one and left out only if its index is encrypted; if it mounts, `extract`
-fails its encrypted entries as entries (under `failures`) and doesn't fall
-back to another archive's copy. A skipped archive's paths are served by the
-other archives, so a skipped patch can mean older data: pass `--fail-fast`
-to fail the run on the first archive that won't open instead, as one archive
-path given alone always does, and to fail on an archive the profile has no
-key for even when its index isn't encrypted. `inspect` still fails on
-such an archive.
+paths, a directory's or any with `--loose`, leave out any archive that won't
+open rather than failing the run: each is logged as a warning, listed under
+`skipped` in the document (`{archive, reason, guid?, error}`, with `reason`
+one of `no_key`, `wrong_key`, `unsupported` or `unreadable`) and on a
+`SKIPPED` line of the table, which `--quiet` keeps, and the run exits 1. An
+archive the profile has no key for is opened without one and left out only if
+its index is encrypted; if it mounts, `extract` fails its encrypted entries as
+entries (under `failures`) and doesn't fall back to another archive's copy. A
+skipped archive's paths are served by the other archives, so a skipped patch
+can mean older data: pass `--fail-fast` to fail the run on the first archive
+that won't open instead, as one archive path given alone, without `--loose`,
+always does, and to fail on an archive the profile has no key for even when
+its index isn't encrypted. `inspect` still fails on such an archive.
 
 Each archive's entries sit under the virtual root its mount point names, in
 `list` and `search` rows, `--filter`, `--regex`, and `extract`'s summary and

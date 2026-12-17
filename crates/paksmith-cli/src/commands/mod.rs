@@ -10,7 +10,7 @@ use std::path::Path;
 
 use clap::Subcommand;
 use paksmith_core::AesKey;
-use paksmith_core::container::OpenOptions;
+use paksmith_core::container::{LooseOptions, OpenOptions};
 
 use crate::archive_set::{Inputs, Selectors};
 use crate::output::{EntryRowData, OutputFormat, entry_groups, print_entry_groups};
@@ -79,7 +79,9 @@ pub(crate) fn print_entries_of(
     quiet: bool,
     keep: impl Fn(&EntryRowData) -> bool,
 ) -> paksmith_core::Result<u8> {
-    let opened = inputs.open(&OpenOptions::new(), quiet, |_| Ok(None))?;
+    let opened = inputs.open(&OpenOptions::new(), &LooseOptions::new(), quiet, |_| {
+        Ok(None)
+    })?;
     let groups = entry_groups(&opened.set, keep);
     let resolved = format.resolve_with_notice(quiet);
     print_entry_groups(&groups, opened.mode, &opened.notices, resolved)?;
