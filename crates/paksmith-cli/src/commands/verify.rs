@@ -55,9 +55,7 @@ pub(crate) fn run(
         let expanded = crate::profile_paks::expand_directories(&args.paths, quiet)?;
         let mut notices = RunNotices::default();
         notices.record_discovery(&expanded.discovery_skipped);
-        // A path given twice, spelled the same, is verified once.
-        let archives = crate::profile_paks::first_by(expanded.archives, PathBuf::clone);
-        (archives, notices)
+        (expanded.archives, notices)
     };
     // Every key is looked up before any archive is verified, so a fault
     // that fails the run does so with nothing verified.

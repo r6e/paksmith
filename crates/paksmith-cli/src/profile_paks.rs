@@ -29,7 +29,7 @@ pub(crate) struct Sources {
 ///
 /// # Errors
 ///
-/// [`resolve_pak_sources`]'s and [`expand_directories`]'.
+/// The errors of [`resolve_pak_sources`] and [`expand_directories`].
 pub(crate) fn resolve_sources(
     explicit: &[PathBuf],
     game: Option<&str>,
@@ -44,8 +44,9 @@ pub(crate) fn resolve_sources(
 }
 
 /// `explicit` with each directory replaced, where it stands, by the
-/// archives [`discover_archives`] finds below it, in mount order, and a
-/// note `quiet` drops for the IoStore containers found.
+/// archives [`discover_archives`] finds below it, in mount order, each
+/// archive kept only where it first stands, and a note `quiet` drops for
+/// the IoStore containers found.
 ///
 /// # Errors
 ///
@@ -57,7 +58,7 @@ pub(crate) fn expand_directories(
 ) -> paksmith_core::Result<Sources> {
     let mut archives = Vec::new();
     let mut discovery_skipped = Vec::new();
-    let mut iostore = Vec::new();
+    let mut iostore = HashSet::new();
     for path in explicit {
         if !path.is_dir() {
             archives.push(path.clone());
@@ -72,12 +73,16 @@ pub(crate) fn expand_directories(
         iostore.extend(found.unsupported);
         discovery_skipped.extend(found.skipped);
     }
-    let iostore = first_by(iostore, PathBuf::clone).len();
-    if iostore > 0 {
-        let msg = format!("{iostore} IoStore container(s) (.utoc) left unread (#1079)");
+    if !iostore.is_empty() {
+        let msg = format!(
+            "{} IoStore container(s) (.utoc) left unread (#1079)",
+            iostore.len()
+        );
         crate::output::note(quiet, &msg);
     }
-    // Overlapping directory arguments search one entry more than once.
+    // Overlapping or repeated arguments find one archive, or search one
+    // entry, more than once.
+    let archives = first_by(archives, PathBuf::clone);
     let discovery_skipped = first_by(discovery_skipped, |n| {
         (n.path().to_path_buf(), n.reason().as_str())
     });
@@ -87,9 +92,9 @@ pub(crate) fn expand_directories(
     })
 }
 
-/// `items` with each one whose `key` an earlier one has dropped, in
-/// their order.
-pub(crate) fn first_by<T, K: Eq + Hash>(mut items: Vec<T>, key: impl Fn(&T) -> K) -> Vec<T> {
+/// `items` with each one dropped whose `key` an earlier one shares, the
+/// rest in their order.
+fn first_by<T, K: Eq + Hash>(mut items: Vec<T>, key: impl Fn(&T) -> K) -> Vec<T> {
     let mut seen = HashSet::new();
     items.retain(|item| seen.insert(key(item)));
     items
