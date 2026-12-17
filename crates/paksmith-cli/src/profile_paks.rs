@@ -29,7 +29,7 @@ pub(crate) struct Sources {
 ///
 /// # Errors
 ///
-/// [`resolve_pak_sources`]'s and [`expand_directories`]'.
+/// The errors of [`resolve_pak_sources`] and [`expand_directories`].
 pub(crate) fn resolve_sources(
     explicit: &[PathBuf],
     game: Option<&str>,
