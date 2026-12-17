@@ -307,7 +307,9 @@ under the summary's `skipped`, and exits 1. With `--fail-fast`, or with one
 explicit archive path, such an archive fails the run with exit 2 before
 anything is written (`SPEC.md`). `list` and `search` over such a set leave
 an archive out the same way, under their document's `skipped`, and exit 1,
-so 4c's 0/2 codes gain a 1.
+so 4c's 0/2 codes gain a 1. A directory argument stands for the archives
+below it, and `--loose DIR` mounts a tree of loose files below every
+archive; a subdirectory either search couldn't read also exits 1.
 
 **Goal:** Complete the CLI command surface — add `extract` and `search` — making paksmith a fully scriptable tool for batch operations. (`list` and `inspect` already ship; `inspect` dumps the full property tree + typed export data as JSON.)
 

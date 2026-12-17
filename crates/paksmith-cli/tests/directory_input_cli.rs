@@ -5,6 +5,8 @@
 use tempfile::tempdir;
 
 mod common;
+#[cfg(unix)]
+use common::RestoreMode;
 use common::{doc, file_names, help_text, json_run, paksmith_unpinned, thousands, v5_pak_file};
 
 #[test]
@@ -112,19 +114,6 @@ fn a_symlinked_subdirectory_is_reported_without_failing_the_run() {
         ["linked"]
     );
     assert_eq!(doc["discovery_skipped"][0]["reason"], "symlinked_directory");
-}
-
-/// Restores a directory's mode when dropped, so a failed assertion can't
-/// leave a tempdir its cleanup can't remove.
-#[cfg(unix)]
-struct RestoreMode<'a>(&'a std::path::Path);
-
-#[cfg(unix)]
-impl Drop for RestoreMode<'_> {
-    fn drop(&mut self) {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(self.0, std::fs::Permissions::from_mode(0o755));
-    }
 }
 
 /// A subdirectory that can't be read may hide an archive: it is reported

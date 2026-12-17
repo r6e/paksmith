@@ -160,7 +160,7 @@ pub(crate) fn print_line(line: &str) -> io::Result<()> {
 /// for each archive left out, then ``MOUNT FALLBACK <archive>: invalid
 /// mount point `<mount point>`: <error>`` for each refused mount point, and
 /// `DISCOVERY SKIPPED <path>: <reason>[: <error>]` for each entry a
-/// directory argument's search left out.
+/// directory argument's search or a `--loose` listing left out.
 pub(crate) fn write_notices(
     out: &mut dyn Write,
     notices: &RunNotices,

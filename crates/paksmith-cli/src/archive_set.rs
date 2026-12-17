@@ -7,7 +7,8 @@ use serde::Serialize;
 
 use paksmith_core::asset::{ParseInputs, Usmap};
 use paksmith_core::container::{
-    DiscoverNotice, DiscoverReason, Mount, MountedSet, OpenOptions, SkipNotice, open_archives,
+    DiscoverNotice, DiscoverReason, LooseOptions, Mount, MountedSet, OpenOptions, SkipNotice,
+    open_archives, open_loose,
 };
 use paksmith_core::profile::resolve::resolve_set_context;
 use paksmith_core::{AesKey, KeyGuid, MappingsSource, PaksmithError};
@@ -21,16 +22,17 @@ pub(crate) enum Mode {
     /// One archive path that isn't a directory: the output keeps its
     /// single-archive shape.
     Single,
-    /// Anything else, a profile's archives, several paths or a directory:
-    /// the output names each row's archive.
+    /// Anything else, a profile's archives, several paths, a directory or
+    /// any `--loose` root: the output names each row's archive.
     Set,
 }
 
 impl Mode {
-    /// The mode `positionals`, the archive arguments, select.
-    pub(crate) fn of(positionals: &[PathBuf]) -> Self {
-        match positionals {
-            [path] if !path.is_dir() => Self::Single,
+    /// The mode `positionals`, the archive arguments, and `loose`, the
+    /// `--loose` roots, select.
+    pub(crate) fn of(positionals: &[PathBuf], loose: &[PathBuf]) -> Self {
+        match (positionals, loose) {
+            ([path], []) if !path.is_dir() => Self::Single,
             _ => Self::Set,
         }
     }
@@ -72,10 +74,24 @@ pub(crate) struct Selectors<'a> {
 /// of archives.
 #[derive(Debug, Default, clap::Args)]
 pub(crate) struct SetArgs {
-    /// With a set of archives (a profile's, several paths or a directory),
-    /// fail the run on the first one that won't open instead of leaving it
-    /// out, and on one the profile has no key for even when its index isn't
-    /// encrypted. One archive path given alone always fails this way.
+    /// Mount the loose files below DIR (repeatable) beneath every archive,
+    /// at the virtual root, so an archive's copy of a path wins, and of
+    /// two DIRs holding a path the later one's copy wins. DIR stands
+    /// for the engine root: DIR/Game/Content/A.uasset lines up with an
+    /// archive mounting at ../../../Game/. Paks and IoStore files there are
+    /// passed over. Entries the listing leaves out are listed under
+    /// `discovery_skipped`, and one it couldn't read makes the run exit 1;
+    /// a DIR holding no file still runs. It needs an archive input or a
+    /// profile, and a run whose archives all fail to open fails whatever
+    /// it holds. A loose listing stops past 1,048,576 entries.
+    #[arg(long, value_name = "DIR")]
+    pub(crate) loose: Vec<PathBuf>,
+
+    /// With a set of archives (a profile's, several paths, a directory or
+    /// a path with `--loose`), fail the run on the first one that won't
+    /// open instead of leaving it out, and on one the profile has no key
+    /// for even when its index isn't encrypted. One archive path given
+    /// alone, without `--loose`, always fails this way.
     #[arg(long)]
     pub(crate) fail_fast: bool,
 }
@@ -91,35 +107,79 @@ pub(crate) struct Inputs<'a> {
 
 impl Inputs<'_> {
     /// Resolve the arguments to archives, each directory searched (with a
-    /// note `quiet` drops for IoStore containers found), and open them
-    /// with `options` as [`open_set`] does, in the mode the arguments
-    /// select.
+    /// note `quiet` drops for IoStore containers found), open them with
+    /// `options` as [`open_set`] does, in the mode the arguments select,
+    /// and mount the `--loose` roots below them with `loose_options`.
     ///
     /// # Errors
     ///
-    /// [`resolve_sources`]' and [`open_set`]'s.
+    /// `InvalidArgument` for `--loose` with no archive input and no
+    /// selector, and [`resolve_sources`]', [`open_set`]'s and
+    /// [`open_loose`]'s, so a run whose archives all fail to open fails
+    /// whatever `--loose` adds.
     pub(crate) fn open(
         &self,
         options: &OpenOptions,
+        loose_options: &LooseOptions,
         quiet: bool,
         usmap: impl FnOnce(Option<&MappingsSource>) -> UsmapResult,
     ) -> paksmith_core::Result<OpenedSet> {
         let Selectors { game, detect, .. } = self.selectors;
+        if self.positionals.is_empty()
+            && !self.set.loose.is_empty()
+            && game.is_none()
+            && detect.is_none()
+        {
+            return Err(PaksmithError::InvalidArgument {
+                arg: "--loose",
+                reason: "mounts below archives, so it needs an archive path, a directory or \
+                         --game/--detect"
+                    .to_owned(),
+            });
+        }
         let sources = resolve_sources(self.positionals, game, detect, quiet)?;
-        let mode = Mode::of(self.positionals);
+        let mode = Mode::of(self.positionals, &self.set.loose);
         let policy = Policy::of(mode, self.set.fail_fast);
-        open_set(&sources, mode, policy, self.selectors, options, usmap)
+        let mut opened = open_set(&sources, mode, policy, self.selectors, options, usmap)?;
+        opened.add_loose(&self.set.loose, loose_options)?;
+        Ok(opened)
     }
 }
 
-/// The archives that opened, in mount order (a later one overrides), what
-/// the run reports about them, and the once-resolved parse inputs.
+/// The archives that opened, in mount order (a later one overrides) with
+/// any `--loose` mounts below them, what the run reports about them, and
+/// the once-resolved parse inputs.
 pub(crate) struct OpenedSet {
     /// The mode the arguments selected, found once per run.
     pub(crate) mode: Mode,
     pub(crate) inputs: ParseInputs,
     pub(crate) set: Arc<MountedSet>,
     pub(crate) notices: RunNotices,
+}
+
+impl OpenedSet {
+    /// Mount the loose files below each of `roots` beneath every archive,
+    /// the first root lowest, with `options`. Each listing's notices join
+    /// [`RunNotices::discovery_skipped`].
+    ///
+    /// # Errors
+    ///
+    /// [`open_loose`]'s, for the first root that won't list.
+    fn add_loose(
+        &mut self,
+        roots: &[PathBuf],
+        options: &LooseOptions,
+    ) -> paksmith_core::Result<()> {
+        let mut mounts = Vec::new();
+        for root in roots {
+            let opened = open_loose(root, options)?;
+            mounts.push(opened.mount);
+            self.notices.record_discovery(&opened.skipped);
+        }
+        mounts.extend(self.set.mounts().iter().cloned());
+        self.set = Arc::new(MountedSet::new(mounts));
+        Ok(())
+    }
 }
 
 /// What a run over archives reports beside its own output. Each list is
@@ -133,23 +193,32 @@ pub(crate) struct RunNotices {
     /// refused, in mount order.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) mount_fallbacks: Vec<MountFallback>,
-    /// The entries a directory argument's search left out, by path.
+    /// The entries a directory argument's search or a `--loose` listing
+    /// left out, by path.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) discovery_skipped: Vec<DiscoverySkip>,
 }
 
 impl RunNotices {
+    /// Record `notices`, the entries a search or a listing left out.
+    fn record_discovery(&mut self, notices: &[DiscoverNotice]) {
+        let records = notices.iter().map(DiscoverySkip::from);
+        self.discovery_skipped.extend(records);
+    }
+
     /// Whether an archive may be missing from the run: one was left out,
-    /// or an entry below an argument couldn't be read (a `discovery_skipped`
-    /// record with reason `unreadable`, such as a subdirectory or a link
-    /// named like an archive that can't be followed). Such a run exits 1.
+    /// or an entry below an argument or a `--loose` root couldn't be read
+    /// (a `discovery_skipped` record with reason `unreadable`, such as a
+    /// subdirectory or a link named like an archive that can't be
+    /// followed). Such a run exits 1.
     pub(crate) fn incomplete(&self) -> bool {
         let unreadable = |d: &DiscoverySkip| d.reason == DiscoverReason::Unreadable;
         !self.skipped.is_empty() || self.discovery_skipped.iter().any(unreadable)
     }
 }
 
-/// An entry a directory argument's search left out, and why.
+/// An entry a directory argument's search or a `--loose` listing left
+/// out, and why.
 #[derive(Debug, Serialize)]
 pub(crate) struct DiscoverySkip {
     pub(crate) path: String,
@@ -244,19 +313,17 @@ fn open_set(
         Policy::Skip => open_skipping(&sources.archives, selectors, options, usmap)?,
     };
     let (mounts, mount_fallbacks) = at_mount_points(mounts)?;
+    let mut notices = RunNotices {
+        skipped: skipped.iter().map(SkippedRecord::from).collect(),
+        mount_fallbacks,
+        discovery_skipped: Vec::new(),
+    };
+    notices.record_discovery(&sources.discovery_skipped);
     Ok(OpenedSet {
         mode,
         inputs,
         set: Arc::new(MountedSet::new(mounts)),
-        notices: RunNotices {
-            skipped: skipped.iter().map(SkippedRecord::from).collect(),
-            mount_fallbacks,
-            discovery_skipped: sources
-                .discovery_skipped
-                .iter()
-                .map(DiscoverySkip::from)
-                .collect(),
-        },
+        notices,
     })
 }
 
@@ -345,10 +412,13 @@ mod tests {
 
     #[test]
     fn one_archive_path_is_single_and_anything_else_a_set() {
-        assert_eq!(Mode::of(&[PathBuf::from("a.pak")]), Mode::Single);
-        assert_eq!(Mode::of(&[]), Mode::Set);
+        let pak = [PathBuf::from("a.pak")];
+        assert_eq!(Mode::of(&pak, &[]), Mode::Single);
+        assert_eq!(Mode::of(&[], &[]), Mode::Set);
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(Mode::of(&[dir.path().to_path_buf()]), Mode::Set);
+        let dir = [dir.path().to_path_buf()];
+        assert_eq!(Mode::of(&dir, &[]), Mode::Set);
+        assert_eq!(Mode::of(&pak, &dir), Mode::Set);
     }
 
     fn discovery_skip(reason: DiscoverReason) -> DiscoverySkip {

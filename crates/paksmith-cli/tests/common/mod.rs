@@ -391,6 +391,19 @@ pub fn file_names<'a>(doc: &'a serde_json::Value, key: &str, field: Option<&str>
         .collect()
 }
 
+/// Restores a directory's mode to 0o755 when dropped, so a failed
+/// assertion can't leave a tempdir its cleanup can't remove.
+#[cfg(unix)]
+pub struct RestoreMode<'a>(pub &'a std::path::Path);
+
+#[cfg(unix)]
+impl Drop for RestoreMode<'_> {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(self.0, std::fs::Permissions::from_mode(0o755));
+    }
+}
+
 /// A `paksmith` invocation pinned to JSON output (#658).
 pub fn paksmith_json(config_dir: &std::path::Path) -> assert_cmd::Command {
     let mut c = assert_cmd::Command::cargo_bin("paksmith").unwrap();
