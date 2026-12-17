@@ -174,8 +174,9 @@ cargo run -p paksmith-cli -- list Paks/pakchunk0.pak Paks/pakchunk0_P.pak
 
 A directory stands for every `.pak` archive below it, so point it at the
 game's `Content/Paks` rather than its install root; a directory with no
-archive below it fails the run, whatever the other arguments hold. Entries
-the search leaves out, such as a linked subdirectory, are listed under
+archive below it fails the run, whatever the other arguments hold. IoStore
+containers (`.utoc`) found there are counted in a note and not read yet.
+Entries the search leaves out, such as a linked subdirectory, are listed under
 `discovery_skipped` (`{path, reason, error?}`) and on `DISCOVERY SKIPPED`
 table lines; an entry it couldn't read (reason `unreadable`), such as a
 subdirectory or a link named like an archive that it can't follow, may hide

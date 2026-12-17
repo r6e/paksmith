@@ -2,6 +2,9 @@
 //! archives found below it.
 #![allow(missing_docs)]
 
+use std::path::Path;
+
+use assert_cmd::assert::Assert;
 use tempfile::tempdir;
 
 mod common;
@@ -13,7 +16,10 @@ fn list_and_search_read_the_archives_under_a_directory() {
     let _ = v5_pak_file(dir.path(), "Paks/b.pak", b"B");
     let _ = v5_pak_file(dir.path(), "Paks/sub/a_P.pak", b"A");
     for command in ["list", "search"] {
-        let doc = doc(json_run(&[command.as_ref(), dir.path().as_os_str()]), 0);
+        let assert = json_run(&[command.as_ref(), dir.path().as_os_str()]).success();
+        let stderr = String::from_utf8_lossy(&assert.get_output().stderr);
+        assert!(!stderr.contains("IoStore"), "{stderr}");
+        let doc = doc(assert, 0);
         assert_eq!(
             file_names(&doc, "entries", Some("source")),
             ["b.pak", "a_P.pak"]
@@ -51,6 +57,71 @@ fn directory_and_file_arguments_merge_in_patch_order() {
         file_names(&doc, "entries", Some("source")),
         ["b.pak", "a_P.pak"]
     );
+}
+
+/// A directory with no archive below it counts the IoStore containers it
+/// found instead.
+#[test]
+fn a_directory_without_archives_counts_its_iostore_containers() {
+    let dir = tempdir().unwrap();
+    std::fs::write(dir.path().join("global.utoc"), b"x").unwrap();
+    let assert = json_run(&["list".as_ref(), dir.path().as_os_str()]).code(2);
+    let stderr = String::from_utf8_lossy(&assert.get_output().stderr);
+    assert!(stderr.contains("only 1 IoStore container"), "{stderr}");
+}
+
+/// An IoStore container beside an archive is noted, without changing the
+/// exit code; `--quiet` drops the note.
+#[test]
+fn an_iostore_container_beside_an_archive_is_noted() {
+    let dir = tempdir().unwrap();
+    let _ = v5_pak_file(dir.path(), "a.pak", b"A");
+    std::fs::write(dir.path().join("global.utoc"), b"x").unwrap();
+    let loud = json_run(&["list".as_ref(), dir.path().as_os_str()]).success();
+    let stderr = String::from_utf8_lossy(&loud.get_output().stderr);
+    assert!(stderr.contains("note: 1 IoStore container"), "{stderr}");
+    let quiet = ["--quiet".as_ref(), "list".as_ref(), dir.path().as_os_str()];
+    let quiet = json_run(&quiet).success();
+    assert!(quiet.get_output().stderr.is_empty(), "{quiet:?}");
+}
+
+/// An IoStore container that overlapping directory arguments both find,
+/// one directory named twice or beside its parent, is counted once.
+#[test]
+fn an_iostore_container_overlapping_directories_find_is_counted_once() {
+    let plant = |sub: &Path| std::fs::write(sub.join("global.utoc"), b"x").unwrap();
+    list_overlapping_directories(plant, |run| {
+        let out = run.success();
+        let stderr = String::from_utf8_lossy(&out.get_output().stderr);
+        assert!(stderr.contains("note: 1 IoStore container"), "{stderr}");
+    });
+}
+
+/// `list` run twice over a pak in `sub`, beside what `plant` puts there:
+/// once with `sub` named twice and once with it beside its parent. Each
+/// run goes to `check`.
+fn list_overlapping_directories(plant: impl FnOnce(&Path), check: impl Fn(Assert)) {
+    let dir = tempdir().unwrap();
+    let sub = dir.path().join("sub");
+    let _ = v5_pak_file(&sub, "a.pak", b"A");
+    plant(&sub);
+    for args in [[&sub, &sub], [&dir.path().to_path_buf(), &sub]] {
+        let run = ["list".as_ref(), args[0].as_os_str(), args[1].as_os_str()];
+        check(json_run(&run));
+    }
+}
+
+/// A tree nested past discovery's depth cap fails the run, saying where to
+/// point the argument instead.
+#[test]
+fn a_directory_past_the_depth_cap_says_where_to_point() {
+    let dir = tempdir().unwrap();
+    let deep = (0..40).fold(dir.path().to_path_buf(), |p, i| p.join(i.to_string()));
+    std::fs::create_dir_all(&deep).unwrap();
+    let assert = json_run(&["list".as_ref(), dir.path().as_os_str()]).code(2);
+    let stderr = String::from_utf8_lossy(&assert.get_output().stderr);
+    assert!(stderr.contains("nested deeper than"), "{stderr}");
+    assert!(stderr.contains("Content/Paks"), "{stderr}");
 }
 
 /// A subdirectory symbolically linked in isn't descended: it is reported
@@ -126,20 +197,18 @@ fn an_unreadable_subdirectory_exits_1() {
 #[cfg(unix)]
 #[test]
 fn an_entry_left_out_by_overlapping_directories_is_reported_once() {
-    let dir = tempdir().unwrap();
-    let sub = dir.path().join("sub");
-    let _ = v5_pak_file(&sub, "a.pak", b"A");
-    std::os::unix::fs::symlink(sub.join("nowhere"), sub.join("x.pak")).unwrap();
-    for args in [[&sub, &sub], [&dir.path().to_path_buf(), &sub]] {
-        let run = ["list".as_ref(), args[0].as_os_str(), args[1].as_os_str()];
-        let doc = doc(json_run(&run), 1);
+    let plant = |sub: &Path| {
+        std::os::unix::fs::symlink(sub.join("nowhere"), sub.join("x.pak")).unwrap();
+    };
+    list_overlapping_directories(plant, |run| {
+        let doc = doc(run, 1);
         assert_eq!(file_names(&doc, "entries", Some("source")), ["a.pak"]);
         assert_eq!(
             file_names(&doc, "discovery_skipped", Some("path")),
             ["x.pak"],
             "{doc}"
         );
-    }
+    });
 }
 
 /// A link named like an archive that can't be followed may hide one too:
@@ -260,6 +329,7 @@ fn a_directory_without_archives_fails_the_run() {
             "{stderr}"
         );
         assert!(!stderr.contains("left out"), "{stderr}");
+        assert!(!stderr.contains("IoStore"), "{stderr}");
     }
     assert!(!out.exists());
 }

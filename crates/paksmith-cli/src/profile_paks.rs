@@ -13,7 +13,8 @@ use std::hash::Hash;
 use std::path::{Component, Path, PathBuf};
 
 use paksmith_core::PaksmithError;
-use paksmith_core::container::{DiscoverNotice, discover_archives};
+use paksmith_core::container::{DiscoverNotice, DiscoveredArchives, discover_archives};
+use paksmith_core::error::DiscoveryFault;
 
 /// The archives a run reads, and the entries the search of its directory
 /// arguments left out.
@@ -33,20 +34,30 @@ pub(crate) fn resolve_sources(
     explicit: &[PathBuf],
     game: Option<&str>,
     detect: Option<&Path>,
+    quiet: bool,
 ) -> paksmith_core::Result<Sources> {
     let mut archives = Vec::new();
     let mut discovery_skipped = Vec::new();
+    let mut iostore = HashSet::new();
     for path in explicit {
         if !path.is_dir() {
             archives.push(path.clone());
             continue;
         }
-        let found = discover_archives(path)?;
+        let found = discover(path)?;
         if found.archives.is_empty() {
-            return Err(no_archives_below(path, &found.skipped));
+            return Err(no_archives_below(path, &found));
         }
         archives.extend(found.archives);
+        iostore.extend(found.unsupported);
         discovery_skipped.extend(found.skipped);
+    }
+    if !iostore.is_empty() {
+        let msg = format!(
+            "{} IoStore container(s) (.utoc) left unread (#1079)",
+            iostore.len()
+        );
+        crate::output::note(quiet, &msg);
     }
     let archives = resolve_pak_sources(&archives, game, detect)?;
     // Overlapping directory arguments search one entry more than once.
@@ -72,14 +83,44 @@ fn first_by<T, K: Eq + Hash>(mut items: Vec<T>, key: impl Fn(&T) -> K) -> Vec<T>
 const MAX_NAMED_PER_REASON: usize = 3;
 
 /// Characters of a path [`no_archives_below`] keeps before eliding the
-/// rest.
+/// rest. It mirrors core's crate-private `MAX_UNTRUSTED_PATH_CHARS`, the
+/// cap core's own faults clamp a path to.
 const MAX_SHOWN_PATH_CHARS: usize = 1024;
 
-/// The fault for directory argument `dir`, whose search found no archive
-/// and left out `skipped`: it counts what was left out by reason, naming
-/// a few of each, since an unreadable subdirectory, a link or an
-/// unportable name may stand where the archives are.
-fn no_archives_below(dir: &Path, skipped: &[DiscoverNotice]) -> PaksmithError {
+/// [`discover_archives`] on `dir`, a cap it trips saying where to point it.
+fn discover(dir: &Path) -> paksmith_core::Result<DiscoveredArchives> {
+    discover_archives(dir).map_err(say_where_to_point)
+}
+
+/// `error`, or for a search that tripped one of its caps, `InvalidArgument`
+/// saying to point the directory argument at the game's Content/Paks.
+fn say_where_to_point(error: PaksmithError) -> PaksmithError {
+    match &error {
+        PaksmithError::Discovery {
+            fault:
+                DiscoveryFault::TooManyEntries { .. }
+                | DiscoveryFault::TooDeep { .. }
+                | DiscoveryFault::TooManyPathBytes { .. },
+            ..
+        } => PaksmithError::InvalidArgument {
+            arg: "PATH",
+            reason: format!("{error}; point it at the game's Content/Paks directory"),
+        },
+        _ => error,
+    }
+}
+
+/// The fault for directory argument `dir`, whose search, `found`, holds no
+/// archive: it counts the IoStore containers found instead, and what the
+/// search left out by reason, naming a few of each, since an unreadable
+/// subdirectory, a link or an unportable name may stand where the
+/// archives are.
+fn no_archives_below(dir: &Path, found: &DiscoveredArchives) -> PaksmithError {
+    let iostore = match found.unsupported.len() {
+        0 => String::new(),
+        n => format!(", only {n} IoStore container(s) (.utoc), which paksmith can't read yet"),
+    };
+    let skipped = &found.skipped;
     let mut reasons: Vec<&str> = skipped.iter().map(|n| n.reason().as_str()).collect();
     reasons.sort_unstable();
     reasons.dedup();
@@ -91,10 +132,8 @@ fn no_archives_below(dir: &Path, skipped: &[DiscoverNotice]) -> PaksmithError {
         [] => String::new(),
         groups => format!("; its search left out {}", groups.join(", ")),
     };
-    let reason = format!(
-        "no .pak archives found below {}{left_out}",
-        clamp_display(dir)
-    );
+    let dir = clamp_display(dir);
+    let reason = format!("no .pak archives found below {dir}{iostore}{left_out}");
     PaksmithError::InvalidArgument {
         arg: "PATH",
         reason,
@@ -283,6 +322,41 @@ pub(crate) fn join_display(paths: &[PathBuf]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn discovery(fault: DiscoveryFault) -> PaksmithError {
+        PaksmithError::Discovery {
+            root: PathBuf::from("Game"),
+            fault,
+        }
+    }
+
+    /// Each of the search's caps says where to point the argument; any
+    /// other search fault is passed on as it is.
+    #[test]
+    fn every_search_cap_says_where_to_point() {
+        let caps = [
+            DiscoveryFault::TooManyEntries { cap: 7 },
+            DiscoveryFault::TooDeep { cap: 7 },
+            DiscoveryFault::TooManyPathBytes { cap: 7 },
+        ];
+        for fault in caps {
+            let error = discovery(fault);
+            let shown = error.to_string();
+            let PaksmithError::InvalidArgument { arg, reason } = say_where_to_point(error) else {
+                panic!("{shown}");
+            };
+            assert_eq!(arg, "PATH");
+            let want = format!("{shown}; point it at the game's Content/Paks directory");
+            assert_eq!(reason, want);
+        }
+        let io = std::io::Error::other("gone");
+        let unreadable = discovery(DiscoveryFault::Unreadable { source: io });
+        let passed = say_where_to_point(unreadable);
+        assert!(
+            matches!(passed, PaksmithError::Discovery { .. }),
+            "{passed}"
+        );
+    }
 
     /// Only a later item with an earlier one's key is dropped, and the
     /// rest keep their order.
