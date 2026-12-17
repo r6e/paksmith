@@ -72,7 +72,7 @@ impl Command {
 }
 
 /// Open `inputs`' archives, print the rows `keep` accepts, and return the
-/// exit code: 1 when an archive was left out, else 0.
+/// exit code: 1 when an archive may be missing from the run, else 0.
 pub(crate) fn print_entries_of(
     inputs: &Inputs<'_>,
     format: OutputFormat,
@@ -83,5 +83,5 @@ pub(crate) fn print_entries_of(
     let groups = entry_groups(&opened.set, keep);
     let resolved = format.resolve_with_notice(quiet);
     print_entry_groups(&groups, opened.mode, &opened.notices, resolved)?;
-    Ok(u8::from(!opened.notices.skipped.is_empty()))
+    Ok(u8::from(opened.notices.incomplete()))
 }

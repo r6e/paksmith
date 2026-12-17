@@ -33,12 +33,12 @@ pub(crate) const MAX_JOBS: i64 = 1024;
 pub(crate) struct ExtractArgs {
     /// Paths to .pak files. Optional when `--game`/`--detect` selects
     /// a profile with `pak_paths` patterns — then every matching
-    /// archive is extracted. Several paths make a set, read as a
-    /// profile's archives are; a profile then supplies only keys, mappings
-    /// and the engine version. Archives mount in UE patch order (`_P`
-    /// patches after base archives, a higher `_N_P` after a lower one,
-    /// otherwise path order); a path given twice, spelled the same, is
-    /// read once. Each archive's entries sit under the
+    /// archive is extracted. Several paths or a directory of archives, as
+    /// for `list`, make a set, read as a profile's archives are; a profile
+    /// then supplies only keys, mappings and the engine version. Archives
+    /// mount in UE patch order (`_P` patches after base archives, a higher
+    /// `_N_P` after a lower one, otherwise path order); a path given twice,
+    /// spelled the same, is read once. Each archive's entries sit under the
     /// virtual root its mount point names, or, when that mount point is
     /// refused, at their raw paths with a `mount_fallbacks` record. A
     /// virtual path present in several archives extracts from the LAST
@@ -114,11 +114,11 @@ pub(crate) struct ExtractArgs {
     #[arg(long, value_name = "PATH")]
     pub(crate) mappings: Option<PathBuf>,
 
-    /// With a set of archives (a profile's or several paths), fail the run
-    /// on the first one that won't open, before anything is written,
-    /// instead of leaving it out, and on one the profile has no key for
-    /// even when its index isn't encrypted. One archive path given alone
-    /// always fails this way.
+    /// With a set of archives (a profile's, several paths or a directory),
+    /// fail the run on the first one that won't open, before anything is
+    /// written, instead of leaving it out, and on one the profile has no
+    /// key for even when its index isn't encrypted. One archive path given
+    /// alone always fails this way.
     #[arg(long)]
     pub(crate) fail_fast: bool,
 }
@@ -237,7 +237,7 @@ pub(crate) fn run(
     out.flush()?;
 
     Ok(u8::from(
-        summary.had_failures() || !summary.notices.skipped.is_empty(),
+        summary.had_failures() || summary.notices.incomplete(),
     ))
 }
 

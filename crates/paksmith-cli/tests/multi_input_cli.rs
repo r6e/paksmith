@@ -32,23 +32,6 @@ fn assert_run_error(assert: assert_cmd::assert::Assert) -> String {
     stderr
 }
 
-#[test]
-fn list_and_search_on_a_directory_fail_today() {
-    let dir = dir_with_a_pak();
-    let _ = assert_run_error(json_run(&["list".as_ref(), dir.path().as_os_str()]));
-    let _ = assert_run_error(json_run(&["search".as_ref(), dir.path().as_os_str()]));
-}
-
-#[test]
-fn extract_on_a_directory_fails_before_the_output_root_today() {
-    let dir = dir_with_a_pak();
-    let root = tempdir().unwrap();
-    let out = root.path().join("out");
-    let args = ["extract".as_ref(), dir.path().as_os_str(), "-o".as_ref()];
-    let _ = assert_run_error(json_run(&[&args[..], &[out.as_os_str()]].concat()));
-    assert!(!out.exists());
-}
-
 /// Several archive paths run as a set: rows grouped by archive, in mount
 /// order rather than argument order, a path given twice listed once.
 #[test]

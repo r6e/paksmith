@@ -413,6 +413,28 @@ pub fn paksmith_unpinned(config_dir: &std::path::Path) -> assert_cmd::Command {
     c
 }
 
+/// What `paksmith <args>` prints, which must succeed, with every run of
+/// whitespace, line breaks included, made one space.
+pub fn help_text(args: &[&str]) -> String {
+    let cfg = tempfile::tempdir().unwrap();
+    let run = paksmith_unpinned(cfg.path()).args(args).assert().success();
+    let text = String::from_utf8_lossy(&run.get_output().stdout).into_owned();
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// `n` with a comma between each group of three digits.
+pub fn thousands(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
+}
+
 /// Write a raw registry-cache document under `config_dir`, with `profiles`
 /// spliced in verbatim as the JSON array body.
 ///
