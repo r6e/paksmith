@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use clap::Args;
 use paksmith_core::PaksmithError;
 
-use crate::archive_set::{Inputs, Selectors};
+use crate::archive_set::{Inputs, Selectors, SetArgs};
 use crate::commands::print_entries_of;
 use crate::output::OutputFormat;
 use crate::search::Predicates;
@@ -53,10 +53,8 @@ pub(crate) struct SearchArgs {
     #[arg(long, value_name = "SIZE")]
     pub(crate) max_size: Option<String>,
 
-    /// With a set of archives, fail the run on the first one that won't
-    /// open, as `list --fail-fast` does.
-    #[arg(long)]
-    pub(crate) fail_fast: bool,
+    #[command(flatten)]
+    pub(crate) set: SetArgs,
 }
 
 pub(crate) fn run(
@@ -70,7 +68,7 @@ pub(crate) fn run(
 
     let inputs = Inputs {
         positionals: &args.paths,
-        fail_fast: args.fail_fast,
+        set: &args.set,
         selectors,
     };
     print_entries_of(&inputs, format, quiet, |e| predicates.matches(e))
