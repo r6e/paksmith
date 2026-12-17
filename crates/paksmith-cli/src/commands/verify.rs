@@ -11,6 +11,7 @@ use paksmith_core::container::{IntegritySurvey, RegionVerifyState, VerifyStats};
 use paksmith_core::error::ProfileFault;
 use paksmith_core::{AesKey, PaksmithError};
 
+use crate::archive_set::Selectors;
 use crate::output::{OutputFormat, ResolvedFormat, sanitize_for_display};
 
 /// `verify` JSON schema version. Bump on a breaking change to the
@@ -31,11 +32,14 @@ pub(crate) struct VerifyArgs {
 pub(crate) fn run(
     args: &VerifyArgs,
     format: OutputFormat,
-    aes_key: Option<&AesKey>,
-    game: Option<&str>,
-    detect: Option<&std::path::Path>,
+    selectors: Selectors<'_>,
     quiet: bool,
 ) -> paksmith_core::Result<u8> {
+    let Selectors {
+        aes_key,
+        game,
+        detect,
+    } = selectors;
     let sources = if args.paths.is_empty() {
         crate::profile_paks::resolve_pak_sources(None, game, detect)?
     } else {

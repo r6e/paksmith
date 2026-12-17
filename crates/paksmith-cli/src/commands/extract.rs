@@ -2,18 +2,14 @@
 
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use clap::Args;
 use indicatif::{ProgressBar, ProgressStyle};
 
-use paksmith_core::AesKey;
 use paksmith_core::PaksmithError;
-use paksmith_core::container::{Mount, MountedSet, SkipNotice, open_archives};
 use paksmith_core::export::HandlerRegistry;
-use paksmith_core::profile::resolve::resolve_set_context;
 
-use crate::archive_set::SkippedRecord;
+use crate::archive_set::{Mode, Policy, Selectors, SkippedRecord, UsmapResult, open_set};
 use crate::extract::summary::ExtractSummary;
 use crate::extract::{ExtractConfig, ExtractJob};
 use crate::output::OutputFormat;
@@ -123,20 +119,22 @@ pub(crate) struct ExtractArgs {
 pub(crate) fn run(
     args: &ExtractArgs,
     format: OutputFormat,
-    aes_key: Option<&AesKey>,
-    game: Option<&str>,
-    detect: Option<&std::path::Path>,
+    selectors: Selectors<'_>,
     quiet: bool,
 ) -> paksmith_core::Result<u8> {
+    let Selectors { game, detect, .. } = selectors;
     let sources = crate::profile_paks::resolve_pak_sources(args.pak.as_deref(), game, detect)?;
     let pattern = crate::path_util::compile_opt_glob_arg("--filter", args.filter.as_deref())?;
 
     let registry = HandlerRegistry::all_default_handlers();
-    let opened = if args.pak.is_some() || args.fail_fast {
-        open_sources(&sources, args.mappings.as_deref(), aes_key, game, detect)?
-    } else {
-        open_profile_set(&sources, args.mappings.as_deref(), aes_key, game, detect)?
-    };
+    let mode = Mode::of(args.pak.as_slice());
+    let opened = open_set(
+        &sources,
+        Policy::of(mode, args.fail_fast),
+        selectors,
+        &extract_open_options(),
+        |profile| extract_usmap(args.mappings.as_deref(), profile, game),
+    )?;
     let winning = opened
         .set
         .winning_paths(|p| pattern.as_ref().is_none_or(|pat| pat.matches(p)))?;
@@ -222,7 +220,7 @@ pub(crate) fn run(
         args.dry_run,
         all_outcomes,
     );
-    if args.pak.is_none() {
+    if mode == Mode::Set {
         summary.sources = crate::profile_paks::display_all(&mounted);
     }
     summary.skipped = opened.skipped.iter().map(SkippedRecord::from).collect();
@@ -238,78 +236,6 @@ pub(crate) fn run(
     ))
 }
 
-/// Phase 1's yield: the archives that opened, mounted in `sources` order
-/// (`mount_order` for a profile's archives; a later one overrides), the
-/// ones left out, and the once-resolved parse inputs — the usmap and the
-/// engine-version hint (#656).
-struct OpenedSources {
-    inputs: paksmith_core::asset::ParseInputs,
-    set: Arc<MountedSet>,
-    skipped: Vec<SkipNotice>,
-}
-
-/// Phase 1 of an explicit-path or `--fail-fast` extract: resolve and open
-/// EVERY source before any writes.
-/// A bad archive (missing key, corrupt index) fails the whole run
-/// cleanly at exit 2 with nothing partial on disk, instead of
-/// discarding a half-finished run's summary. Every reader (open file
-/// handle + parsed index) is held simultaneously — the memory price of
-/// the all-open-before-write guarantee. Per-source context resolution
-/// repeats the store load / detection sweep; the usmap and the
-/// engine-version hint are profile-derived and pak-independent, so both
-/// are resolved — and the usmap parsed — exactly once.
-fn open_sources(
-    sources: &[std::path::PathBuf],
-    mappings_arg: Option<&std::path::Path>,
-    aes_key: Option<&AesKey>,
-    game: Option<&str>,
-    detect: Option<&std::path::Path>,
-) -> paksmith_core::Result<OpenedSources> {
-    let mut inputs = paksmith_core::asset::ParseInputs::default();
-    let mut mounts = Vec::with_capacity(sources.len());
-    let options = extract_open_options();
-    for (i, pak) in sources.iter().enumerate() {
-        let ctx = crate::key_resolve::resolve_pak_context(pak, aes_key, game, detect)?;
-        if i == 0 {
-            inputs = ctx.parse_inputs(extract_usmap(mappings_arg, ctx.mappings.as_ref(), game)?);
-        }
-        let reader = paksmith_core::container::open_with(pak, ctx.key.as_ref(), &options)?;
-        mounts.push(Mount::new(pak.clone(), reader));
-    }
-    Ok(OpenedSources {
-        inputs,
-        set: Arc::new(MountedSet::new(mounts)),
-        skipped: Vec::new(),
-    })
-}
-
-/// Phase 1 of a profile-paks extract: resolve the keys and parse inputs
-/// once, then open every source before any writes, leaving out the ones
-/// that won't open (`open_archives` logs each). When none opens, the run
-/// fails with the first one's error before the output root exists.
-fn open_profile_set(
-    sources: &[PathBuf],
-    mappings_arg: Option<&std::path::Path>,
-    aes_key: Option<&AesKey>,
-    game: Option<&str>,
-    detect: Option<&std::path::Path>,
-) -> paksmith_core::Result<OpenedSources> {
-    let ctx = crate::block_on(resolve_set_context(aes_key, game, detect))?;
-    let inputs = ctx.parse_inputs(extract_usmap(mappings_arg, ctx.mappings.as_ref(), game)?);
-    let opened = open_archives(sources, &extract_open_options(), |_, guid| {
-        ctx.key_for(guid)
-    })?;
-    let mut skipped = opened.skipped;
-    if opened.mounts.is_empty() && !skipped.is_empty() {
-        return Err(skipped.swap_remove(0).into_error());
-    }
-    Ok(OpenedSources {
-        inputs,
-        set: Arc::new(MountedSet::new(opened.mounts)),
-        skipped,
-    })
-}
-
 /// How extract opens an archive. Index entries can alias one payload, so
 /// an archive is read under its read budget (#848).
 fn extract_open_options() -> paksmith_core::container::OpenOptions {
@@ -322,7 +248,7 @@ fn extract_usmap(
     mappings_arg: Option<&std::path::Path>,
     profile: Option<&paksmith_core::MappingsSource>,
     game: Option<&str>,
-) -> paksmith_core::Result<Option<Arc<paksmith_core::asset::Usmap>>> {
+) -> UsmapResult {
     crate::mappings_resolve::resolve_usmap(
         mappings_arg,
         profile,
