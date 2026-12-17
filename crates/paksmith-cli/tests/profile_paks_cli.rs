@@ -7,7 +7,7 @@ use assert_cmd::Command;
 use tempfile::tempdir;
 
 mod common;
-use common::{add_pak_path_profile, fixture_path, v8b_with_guid};
+use common::{add_pak_path_profile, file_names, fixture_path, v8b_with_guid};
 
 fn paksmith(config_dir: &std::path::Path) -> Command {
     let mut c = Command::cargo_bin("paksmith").unwrap();
@@ -681,17 +681,6 @@ fn profile_set_extract_with_fail_fast_stops_at_the_first_archive_that_wont_open(
     let args = ["extract", "--fail-fast", "-o"].map(std::ffi::OsStr::new);
     assert_mixed_set_fails_fast(&[&args[..], &[output.as_os_str()]].concat());
     assert!(!output.exists());
-}
-
-/// The file names in a summary's `key` array, or in each element's `field`.
-fn file_names<'a>(doc: &'a serde_json::Value, key: &str, field: Option<&str>) -> Vec<&'a str> {
-    doc[key]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| field.map_or(v, |f| &v[f]).as_str().unwrap())
-        .map(|p| p.rsplit(['/', '\\']).next().unwrap())
-        .collect()
 }
 
 /// By default a profile-paks extract leaves out the archives that won't
