@@ -13,7 +13,8 @@ use paksmith_core::container::{Mount, MountedSet, SkipNotice, open_archives};
 use paksmith_core::export::HandlerRegistry;
 use paksmith_core::profile::resolve::resolve_set_context;
 
-use crate::extract::summary::{ExtractSummary, SkippedRecord};
+use crate::archive_set::SkippedRecord;
+use crate::extract::summary::ExtractSummary;
 use crate::extract::{ExtractConfig, ExtractJob};
 use crate::output::OutputFormat;
 
