@@ -282,21 +282,25 @@ impl EntryRowData {
 }
 
 /// Each mount's rows, in mount order, that `keep` accepts: every copy of a
-/// path, each at its mount's virtual root, marked shadowed when a later
-/// mount also serves it.
+/// path, each at its mount's virtual root. For `format` JSON, the only
+/// output that shows it, a row is marked shadowed when a later mount
+/// also serves its path.
 ///
-/// A set of several mounts first collects every winning path of every
-/// mount, so it holds each path twice over while the rows are built,
-/// whatever `keep` accepts; one mount shadows nothing and skips that.
+/// JSON over a set of several mounts first collects every winning path of
+/// every mount, so it holds each path twice over while the rows are
+/// built, whatever `keep` accepts. A table, or one mount, which shadows
+/// nothing, skips that.
 ///
 /// # Errors
 ///
 /// The errors of [`MountedSet::winning_paths`].
 pub(crate) fn entry_groups(
     set: &MountedSet,
+    format: ResolvedFormat,
     keep: impl Fn(&EntryRowData) -> bool,
 ) -> paksmith_core::Result<Vec<(std::path::PathBuf, Vec<EntryRowData>)>> {
-    let winning = if set.mounts().len() > 1 {
+    let shadow = matches!(format, ResolvedFormat::Json) && set.mounts().len() > 1;
+    let winning = if shadow {
         set.winning_paths(|_| true)?
     } else {
         Vec::new()
@@ -1198,19 +1202,23 @@ mod shadow_tests {
 
     use super::*;
 
-    /// Only a set of several mounts collects its winning paths: with that
-    /// collection made to fail, one mount still lists and two don't.
+    /// Only JSON over a set of several mounts collects its winning paths:
+    /// with that collection made to fail, one mount still lists, two
+    /// don't, and two in a table do.
     #[test]
-    fn only_several_mounts_pay_for_the_shadow_check() {
+    fn only_json_over_several_mounts_pays_for_the_shadow_check() {
         let pak =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/real_v8b_multi.pak");
         let mount = Mount::new(&pak, paksmith_core::container::open(&pak, None).unwrap());
         let one = MountedSet::new(vec![mount.clone()]);
         let two = MountedSet::new(vec![mount.clone(), mount]);
         let seam = SeamSite::Pak(PakSeam::MountedSetWinners);
+        let json = ResolvedFormat::Json;
         let _one = arm_at(seam, 0);
-        assert!(entry_groups(&one, |_| true).is_ok());
+        assert!(entry_groups(&one, json, |_| true).is_ok());
         let _two = arm_at(seam, 0);
-        assert!(entry_groups(&two, |_| true).is_err());
+        assert!(entry_groups(&two, json, |_| true).is_err());
+        let _table = arm_at(seam, 0);
+        assert!(entry_groups(&two, ResolvedFormat::Table, |_| true).is_ok());
     }
 }
