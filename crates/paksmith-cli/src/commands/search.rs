@@ -5,9 +5,10 @@
 use std::path::PathBuf;
 
 use clap::Args;
-use paksmith_core::AesKey;
 use paksmith_core::PaksmithError;
 
+use crate::archive_set::Selectors;
+use crate::commands::EntryRun;
 use crate::output::OutputFormat;
 use crate::search::Predicates;
 
@@ -48,20 +49,15 @@ pub(crate) struct SearchArgs {
 pub(crate) fn run(
     args: &SearchArgs,
     format: OutputFormat,
-    aes_key: Option<&AesKey>,
-    game: Option<&str>,
-    detect: Option<&std::path::Path>,
+    selectors: Selectors<'_>,
     quiet: bool,
-) -> paksmith_core::Result<()> {
+) -> paksmith_core::Result<u8> {
     let predicates = Predicates::from_args(args)
         .map_err(|(arg, reason)| PaksmithError::InvalidArgument { arg, reason })?;
 
-    let sources = crate::profile_paks::resolve_pak_sources(args.pak.as_deref(), game, detect)?;
-    let groups = crate::profile_paks::collect_entry_groups(sources, aes_key, game, detect, |e| {
-        predicates.matches(e)
-    })?;
-
-    let resolved = format.resolve_with_notice(quiet);
-    crate::output::print_entry_groups(&groups, args.pak.is_some(), resolved)?;
-    Ok(())
+    let run = EntryRun {
+        positionals: args.pak.as_slice(),
+        selectors,
+    };
+    run.print(format, quiet, |e| predicates.matches(e))
 }

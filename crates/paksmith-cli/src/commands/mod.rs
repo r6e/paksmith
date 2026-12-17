@@ -6,12 +6,14 @@ pub(crate) mod profile;
 pub(crate) mod search;
 pub(crate) mod verify;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use clap::Subcommand;
 use paksmith_core::AesKey;
+use paksmith_core::container::OpenOptions;
 
-use crate::output::OutputFormat;
+use crate::archive_set::{Mode, Policy, Selectors, open_set};
+use crate::output::{EntryRowData, OutputFormat, entry_groups, print_entry_groups};
 
 #[derive(Subcommand)]
 pub(crate) enum Command {
@@ -53,20 +55,51 @@ impl Command {
         detect: Option<&Path>,
         quiet: bool,
     ) -> paksmith_core::Result<u8> {
-        let selectors = crate::archive_set::Selectors {
+        let selectors = Selectors {
             aes_key,
             game,
             detect,
         };
         match self {
-            Self::List(args) => list::run(args, format, aes_key, game, detect, quiet).map(|()| 0),
+            Self::List(args) => list::run(args, format, selectors, quiet),
             Self::Inspect(args) => inspect::run(args, format, selectors, quiet).map(|()| 0),
             Self::Extract(args) => extract::run(args, format, selectors, quiet),
-            Self::Search(args) => {
-                search::run(args, format, aes_key, game, detect, quiet).map(|()| 0)
-            }
+            Self::Search(args) => search::run(args, format, selectors, quiet),
             Self::Verify(args) => verify::run(args, format, selectors, quiet),
             Self::Profile { cmd } => profile::run(cmd, format, quiet),
         }
+    }
+}
+
+/// A `list` or `search` run over its archive arguments.
+pub(crate) struct EntryRun<'a> {
+    pub(crate) positionals: &'a [PathBuf],
+    pub(crate) selectors: Selectors<'a>,
+}
+
+impl EntryRun<'_> {
+    /// Open the archives, print the rows `keep` accepts, and return the
+    /// exit code.
+    pub(crate) fn print(
+        &self,
+        format: OutputFormat,
+        quiet: bool,
+        keep: impl Fn(&EntryRowData) -> bool,
+    ) -> paksmith_core::Result<u8> {
+        let Selectors { game, detect, .. } = self.selectors;
+        let sources = crate::profile_paks::resolve_pak_sources(
+            self.positionals.first().map(PathBuf::as_path),
+            game,
+            detect,
+        )?;
+        let mode = Mode::of(self.positionals);
+        let options = OpenOptions::new();
+        let opened = open_set(&sources, Policy::FailFast, self.selectors, &options, |_| {
+            Ok(None)
+        })?;
+        let groups = entry_groups(&opened.set, keep);
+        let resolved = format.resolve_with_notice(quiet);
+        print_entry_groups(&groups, mode, resolved)?;
+        Ok(0)
     }
 }

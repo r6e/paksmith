@@ -4,7 +4,9 @@ use comfy_table::presets::UTF8_FULL_CONDENSED;
 use comfy_table::{Attribute, Cell, Color, Table};
 use serde::Serialize;
 
-use paksmith_core::container::EntryMetadata;
+use paksmith_core::container::{EntryMetadata, Mount, MountedSet};
+
+use crate::archive_set::Mode;
 
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
 pub(crate) enum OutputFormat {
@@ -209,7 +211,7 @@ struct EntryRow<'a> {
 /// detail fields — offset, compression-method name, stored SHA-1 —
 /// which no CLI writer reads; on a multi-archive `list` that is tens of
 /// megabytes of never-read payload per million entries. Built during
-/// `collect_entry_groups`, so the core value is dropped as the iterator
+/// [`entry_groups`], so the core value is dropped as the iterator
 /// advances.
 #[derive(Debug, Clone)]
 pub(crate) struct EntryRowData {
@@ -233,6 +235,27 @@ impl EntryRowData {
             path: e.into_path(),
         }
     }
+}
+
+/// Each mount's rows, in mount order, that `keep` accepts: every copy of a
+/// path, each at its mount's virtual root.
+pub(crate) fn entry_groups(
+    set: &MountedSet,
+    keep: impl Fn(&EntryRowData) -> bool,
+) -> Vec<(std::path::PathBuf, Vec<EntryRowData>)> {
+    let rows = |mount: &Mount| {
+        let root = mount.virtual_root();
+        let rows = mount.reader().entries().map(|e| {
+            let mut row = EntryRowData::from_metadata(e);
+            row.path.insert_str(0, root);
+            row
+        });
+        rows.filter(|row| keep(row)).collect()
+    };
+    let groups = set.mounts().iter();
+    groups
+        .map(|m| (m.source().to_path_buf(), rows(m)))
+        .collect()
 }
 
 impl<'a> EntryRow<'a> {
@@ -288,18 +311,16 @@ fn styling_enabled(no_color: Option<std::ffi::OsString>) -> bool {
     no_color.is_none_or(|v| v.is_empty())
 }
 
-/// Route entry output for a command that may span archives (#655):
-/// a single explicit-path source keeps the pre-#655 writer (and its
-/// byte-identical output); anything else renders grouped. The slice
-/// pattern also removes the `groups[0]` index the commands carried.
+/// Route entry output for a command that may span archives (#655): one
+/// explicit archive path ([`Mode::Single`]) keeps the pre-#655 writer and
+/// its byte-identical output; a set renders grouped.
 pub(crate) fn print_entry_groups(
     groups: &[(std::path::PathBuf, Vec<EntryRowData>)],
-    explicit_path: bool,
+    mode: Mode,
     format: ResolvedFormat,
 ) -> io::Result<()> {
-    match groups {
-        // Explicit-path invocation: byte-identical output to pre-#655.
-        [(_, entries)] if explicit_path => print_entries(entries, format),
+    match (mode, groups) {
+        (Mode::Single, [(_, entries)]) => print_entries(entries, format),
         _ => print_entries_grouped(groups, format),
     }
 }
