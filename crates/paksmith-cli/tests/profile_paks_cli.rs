@@ -383,10 +383,9 @@ fn inspect_asset_absent_from_every_profile_archive_is_not_found() {
 
 #[test]
 fn single_archive_profile_mode_still_carries_source() {
-    // Kills `replace match guard explicit_path with true` in
-    // print_entry_groups: source presence is decided by MODE, not by
-    // archive count — a profile whose patterns match exactly one
-    // archive still emits per-row provenance.
+    // Source presence is decided by the run's Mode, not by archive
+    // count: a profile whose patterns match exactly one archive still
+    // emits per-row provenance.
     let cfg = tempdir().unwrap();
     let install = tempdir().unwrap();
     let paks = install.path().join("Paks");

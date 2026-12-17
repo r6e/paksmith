@@ -1,8 +1,7 @@
 //! Search predicate compilation + matching (pure; no I/O).
 
-use paksmith_core::container::EntryMetadata;
-
 use crate::commands::search::SearchArgs;
+use crate::output::EntryRowData;
 
 /// Compiled, AND-combined search predicates. Construct via [`Self::from_args`].
 #[derive(Debug)]
@@ -76,8 +75,8 @@ impl Predicates {
     }
 
     /// True iff `e` satisfies every supplied predicate (AND). Pure; no I/O.
-    pub(crate) fn matches(&self, e: &EntryMetadata) -> bool {
-        let path = e.path();
+    pub(crate) fn matches(&self, e: &EntryRowData) -> bool {
+        let path = e.path.as_str();
         let basename = crate::path_util::basename(path);
 
         if !self.types.is_empty() {
@@ -103,7 +102,7 @@ impl Predicates {
         {
             return false;
         }
-        let size = e.uncompressed_size();
+        let size = e.uncompressed_size;
         if self.min_size.is_some_and(|min| size < min) {
             return false;
         }
@@ -209,10 +208,15 @@ mod predicate_tests {
     use super::*;
     use paksmith_core::container::{EntryFlags, EntryMetadata};
 
-    fn entry(path: &str, uncompressed: u64) -> EntryMetadata {
+    fn entry(path: &str, uncompressed: u64) -> EntryRowData {
         // compressed=1 so compressed_size != uncompressed_size; the size
         // predicate must read uncompressed_size, and tests below assert that.
-        EntryMetadata::new(path.to_string(), 1, uncompressed, EntryFlags::NONE)
+        EntryRowData::from_metadata(EntryMetadata::new(
+            path.to_string(),
+            1,
+            uncompressed,
+            EntryFlags::NONE,
+        ))
     }
 
     fn args() -> crate::commands::search::SearchArgs {

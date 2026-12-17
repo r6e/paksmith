@@ -159,6 +159,10 @@ per-entry `source` provenance:
 cargo run -p paksmith-cli -- --game hero list
 ```
 
+`list` and `search` open every archive before printing a row, as `extract`
+does, so each archive's file handle and parsed index stay open for the whole
+run.
+
 `extract` over a profile's archives leaves out any archive that won't open
 rather than failing the run: each is logged as a warning, listed under
 `skipped` in the summary (`{archive, reason, guid?, error}`, with `reason`
