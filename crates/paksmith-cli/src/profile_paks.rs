@@ -8,9 +8,124 @@
 //! the same trust level as `--filter` — see `path_util`'s note on the
 //! backtracking matcher; never feed it registry-supplied input).
 
+use std::collections::HashSet;
+use std::hash::Hash;
 use std::path::{Component, Path, PathBuf};
 
 use paksmith_core::PaksmithError;
+use paksmith_core::container::{DiscoverNotice, discover_archives};
+
+/// The archives a run reads, and the entries the search of its directory
+/// arguments left out.
+pub(crate) struct Sources {
+    pub(crate) archives: Vec<PathBuf>,
+    pub(crate) discovery_skipped: Vec<DiscoverNotice>,
+}
+
+/// [`resolve_pak_sources`] with each directory argument replaced by the
+/// archives [`discover_archives`] finds below it.
+///
+/// # Errors
+///
+/// [`resolve_pak_sources`]'s, a search's, and `InvalidArgument` for a
+/// directory argument with no archive below it, whatever the others hold.
+pub(crate) fn resolve_sources(
+    explicit: &[PathBuf],
+    game: Option<&str>,
+    detect: Option<&Path>,
+) -> paksmith_core::Result<Sources> {
+    let mut archives = Vec::new();
+    let mut discovery_skipped = Vec::new();
+    for path in explicit {
+        if !path.is_dir() {
+            archives.push(path.clone());
+            continue;
+        }
+        let found = discover_archives(path)?;
+        if found.archives.is_empty() {
+            return Err(no_archives_below(path, &found.skipped));
+        }
+        archives.extend(found.archives);
+        discovery_skipped.extend(found.skipped);
+    }
+    let archives = resolve_pak_sources(&archives, game, detect)?;
+    // Overlapping directory arguments search one entry more than once.
+    let discovery_skipped = first_by(discovery_skipped, |n| {
+        (n.path().to_path_buf(), n.reason().as_str())
+    });
+    Ok(Sources {
+        archives,
+        discovery_skipped,
+    })
+}
+
+/// `items` with each one dropped whose `key` an earlier one shares, the
+/// rest in their order.
+fn first_by<T, K: Eq + Hash>(mut items: Vec<T>, key: impl Fn(&T) -> K) -> Vec<T> {
+    let mut seen = HashSet::new();
+    items.retain(|item| seen.insert(key(item)));
+    items
+}
+
+/// Entries [`no_archives_below`] names for each reason; the rest are
+/// counted.
+const MAX_NAMED_PER_REASON: usize = 3;
+
+/// Characters of a path [`no_archives_below`] keeps before eliding the
+/// rest.
+const MAX_SHOWN_PATH_CHARS: usize = 1024;
+
+/// The fault for directory argument `dir`, whose search found no archive
+/// and left out `skipped`: it counts what was left out by reason, naming
+/// a few of each, since an unreadable subdirectory, a link or an
+/// unportable name may stand where the archives are.
+fn no_archives_below(dir: &Path, skipped: &[DiscoverNotice]) -> PaksmithError {
+    let mut reasons: Vec<&str> = skipped.iter().map(|n| n.reason().as_str()).collect();
+    reasons.sort_unstable();
+    reasons.dedup();
+    let left_out: Vec<String> = reasons
+        .into_iter()
+        .map(|reason| left_out_for(reason, skipped))
+        .collect();
+    let left_out = match left_out.as_slice() {
+        [] => String::new(),
+        groups => format!("; its search left out {}", groups.join(", ")),
+    };
+    let reason = format!(
+        "no .pak archives found below {}{left_out}",
+        clamp_display(dir)
+    );
+    PaksmithError::InvalidArgument {
+        arg: "PATH",
+        reason,
+    }
+}
+
+/// `<count> <reason> (<path>, …)` for the notices in `skipped` with the
+/// token `reason`, naming up to [`MAX_NAMED_PER_REASON`] of them.
+fn left_out_for(reason: &str, skipped: &[DiscoverNotice]) -> String {
+    let mut paths: Vec<String> = skipped
+        .iter()
+        .filter(|n| n.reason().as_str() == reason)
+        .map(|n| clamp_display(n.path()))
+        .collect();
+    paths.sort_unstable();
+    let mut named = paths[..paths.len().min(MAX_NAMED_PER_REASON)].join(", ");
+    if paths.len() > MAX_NAMED_PER_REASON {
+        named.push_str(", …");
+    }
+    format!("{} {reason} ({named})", paths.len())
+}
+
+/// `path` as displayed, cut to [`MAX_SHOWN_PATH_CHARS`] characters plus
+/// `…`.
+fn clamp_display(path: &Path) -> String {
+    let shown = path.display().to_string();
+    match shown.char_indices().nth(MAX_SHOWN_PATH_CHARS) {
+        Some((cut, _)) => format!("{}…", &shown[..cut]),
+        None => shown,
+    }
+}
 
 /// Resolve the archives a command operates on: the explicit pak paths in
 /// [`paksmith_core::container::mount_order`], each once, or (when there are
@@ -168,6 +283,28 @@ pub(crate) fn join_display(paths: &[PathBuf]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only a later item with an earlier one's key is dropped, and the
+    /// rest keep their order.
+    #[test]
+    fn first_by_keeps_the_first_of_each_key_in_order() {
+        let items = vec![("b", 1), ("a", 2), ("b", 3), ("c", 4), ("a", 5)];
+        let kept = first_by(items, |&(k, _)| k);
+        assert_eq!(kept, [("b", 1), ("a", 2), ("c", 4)]);
+    }
+
+    /// A path past 1,024 characters keeps its first 1,024, cut between
+    /// characters even with multibyte ones on both sides of the cut, then
+    /// `…`; a path of exactly 1,024 comes back whole.
+    #[test]
+    fn clamp_display_keeps_1024_characters() {
+        let kept = format!("{}é", "a".repeat(1023));
+        let long = format!("{kept}üb");
+        let clamped = clamp_display(Path::new(&long));
+        assert_eq!(clamped, format!("{kept}…"));
+        assert_eq!(clamped.chars().count(), 1025);
+        assert_eq!(clamp_display(Path::new(&kept)), kept);
+    }
 
     fn touch(p: &Path) {
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();

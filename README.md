@@ -172,9 +172,21 @@ and for `extract` mappings and the engine version too:
 cargo run -p paksmith-cli -- list Paks/pakchunk0.pak Paks/pakchunk0_P.pak
 ```
 
-`list`, `search` and `extract` over a set of archives, a profile's or
-several paths, leave out any archive that won't open rather than failing
-the run: each is logged as a
+A directory stands for every `.pak` archive below it, so point it at the
+game's `Content/Paks` rather than its install root; a directory with no
+archive below it fails the run, whatever the other arguments hold. Entries
+the search leaves out, such as a linked subdirectory, are listed under
+`discovery_skipped` (`{path, reason, error?}`) and on `DISCOVERY SKIPPED`
+table lines; an entry it couldn't read (reason `unreadable`), such as a
+subdirectory or a link named like an archive that it can't follow, may hide
+an archive, so it makes the run exit 1. Off Windows a link to an archive
+below the directory is read at the link's path, so a link and its target
+there are both read; on Windows no link is followed, and a file link named
+like an archive is left out as `symlinked_file`.
+
+`list`, `search` and `extract` over a set of archives, a profile's, several
+paths or a directory's, leave out any archive that won't open rather than
+failing the run: each is logged as a
 warning, listed under `skipped` in the document (`{archive, reason, guid?,
 error}`, with `reason` one of `no_key`, `wrong_key`, `unsupported` or
 `unreadable`) and on a `SKIPPED` line of the table, which `--quiet` keeps,

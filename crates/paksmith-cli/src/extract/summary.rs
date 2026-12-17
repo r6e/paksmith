@@ -57,10 +57,10 @@ pub(crate) struct ExtractSummary {
     /// Schema version for forward-compatibility. Consumers may check this
     /// before parsing; 2 since #1084, when `entry` values and the output
     /// tree moved under each archive's mount point. Additive optional keys
-    /// don't bump it: `sources` (#655) and `skipped` (#1084) appear only in runs
-    /// that emitted no document before, and `mount_fallbacks` (#1084, an
-    /// archive whose mount point is refused) leaves every other key and
-    /// path as it was.
+    /// don't bump it: `sources` (#655) and `skipped` (#1084) appear only in
+    /// runs that emitted no document before, and `mount_fallbacks` and
+    /// `discovery_skipped` (#1084) leave every other key and path as it
+    /// was.
     pub(crate) schema_version: u32,
     /// Source archive label. One-archive runs
     /// ([`Mode::Single`](crate::archive_set::Mode::Single)): the one path,
@@ -79,7 +79,8 @@ pub(crate) struct ExtractSummary {
     pub(crate) counts: Counts,
     pub(crate) failures: Vec<FailureRecord>,
     pub(crate) outputs: Vec<OutputRecord>,
-    /// The archives left out, and those mounted at the root.
+    /// The archives left out, those mounted at the root, and the entries
+    /// a directory argument's search left out.
     #[serde(flatten)]
     pub(crate) notices: RunNotices,
 }

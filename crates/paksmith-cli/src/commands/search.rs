@@ -17,8 +17,8 @@ pub(crate) struct SearchArgs {
     /// Paths to .pak files. Optional when `--game`/`--detect` selects
     /// a profile with `pak_paths` patterns — then every matching
     /// archive is searched, and one that won't open is left out as
-    /// `list` leaves it out. Several archive paths are a set, as for
-    /// `list`.
+    /// `list` leaves it out. Several archive paths, or a directory of
+    /// them, are a set, as for `list`.
     ///
     /// Rows, --filter and --regex use each entry's path under the root its
     /// archive's mount point names; an archive whose mount point is

@@ -158,7 +158,9 @@ pub(crate) fn print_line(line: &str) -> io::Result<()> {
 /// Write `notices`' table lines to `out`, each after `indent`, their
 /// archive-derived text sanitized: `SKIPPED <archive>: <reason>: <error>`
 /// for each archive left out, then ``MOUNT FALLBACK <archive>: invalid
-/// mount point `<mount point>`: <error>`` for each refused mount point.
+/// mount point `<mount point>`: <error>`` for each refused mount point, and
+/// `DISCOVERY SKIPPED <path>: <reason>[: <error>]` for each entry a
+/// directory argument's search left out.
 pub(crate) fn write_notices(
     out: &mut dyn Write,
     notices: &RunNotices,
@@ -177,6 +179,13 @@ pub(crate) fn write_notices(
             out,
             "{indent}MOUNT FALLBACK {archive}: invalid mount point `{mount_point}`: {error}"
         )?;
+    }
+    for d in &notices.discovery_skipped {
+        let path = sanitize_for_display(&d.path);
+        let error = d.error.as_deref().map(sanitize_for_display);
+        let error = error.map(|e| format!(": {e}")).unwrap_or_default();
+        let reason = d.reason.as_str();
+        writeln!(out, "{indent}DISCOVERY SKIPPED {path}: {reason}{error}")?;
     }
     Ok(())
 }
@@ -197,9 +206,9 @@ pub(crate) fn error_line(message: &str) -> String {
 /// `print_entries` writer, so the schema IS shared — versioning it
 /// twice would let the numbers drift apart while describing identical
 /// bytes. Bump on a BREAKING change to `EntryRow` or the envelope.
-/// Additive optional keys that never appear in a pre-existing output
-/// mode do not bump — see `EntryRow::source` (#655), absent whenever one
-/// archive path is given alone. 2 since #1084: an archive's `path`
+/// Additive optional keys don't bump it: each row's `source` (#655), and
+/// the envelope's `skipped`, `mount_fallbacks` and `discovery_skipped`
+/// (#1084), each absent when empty. 2 since #1084: an archive's `path`
 /// values sit under its mount point.
 const ENTRIES_SCHEMA_VERSION: u32 = 2;
 

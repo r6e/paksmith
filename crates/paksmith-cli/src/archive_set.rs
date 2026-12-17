@@ -6,20 +6,23 @@ use std::sync::Arc;
 use serde::Serialize;
 
 use paksmith_core::asset::{ParseInputs, Usmap};
-use paksmith_core::container::{Mount, MountedSet, OpenOptions, SkipNotice, open_archives};
+use paksmith_core::container::{
+    DiscoverNotice, DiscoverReason, Mount, MountedSet, OpenOptions, SkipNotice, open_archives,
+};
 use paksmith_core::profile::resolve::resolve_set_context;
 use paksmith_core::{AesKey, KeyGuid, MappingsSource, PaksmithError};
 
 use crate::key_resolve::resolve_pak_context;
-use crate::profile_paks::resolve_pak_sources;
+use crate::profile_paks::{Sources, resolve_sources};
 
 /// How the archive arguments name the archives a run reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Mode {
-    /// One archive path: the output keeps its single-archive shape.
+    /// One archive path that isn't a directory: the output keeps its
+    /// single-archive shape.
     Single,
-    /// Anything else, a profile's archives or several paths: the output
-    /// names each row's archive.
+    /// Anything else, a profile's archives, several paths or a directory:
+    /// the output names each row's archive.
     Set,
 }
 
@@ -27,7 +30,7 @@ impl Mode {
     /// The mode `positionals`, the archive arguments, select.
     pub(crate) fn of(positionals: &[PathBuf]) -> Self {
         match positionals {
-            [_] => Self::Single,
+            [path] if !path.is_dir() => Self::Single,
             _ => Self::Set,
         }
     }
@@ -75,19 +78,20 @@ pub(crate) struct Inputs<'a> {
 }
 
 impl Inputs<'_> {
-    /// Resolve the arguments to archives and open them with `options` as
-    /// [`open_set`] does, in the mode the arguments select.
+    /// Resolve the arguments to archives, each directory searched, and
+    /// open them with `options` as [`open_set`] does, in the mode the
+    /// arguments select.
     ///
     /// # Errors
     ///
-    /// [`resolve_pak_sources`]' and [`open_set`]'s.
+    /// [`resolve_sources`]' and [`open_set`]'s.
     pub(crate) fn open(
         &self,
         options: &OpenOptions,
         usmap: impl FnOnce(Option<&MappingsSource>) -> UsmapResult,
     ) -> paksmith_core::Result<OpenedSet> {
         let Selectors { game, detect, .. } = self.selectors;
-        let sources = resolve_pak_sources(self.positionals, game, detect)?;
+        let sources = resolve_sources(self.positionals, game, detect)?;
         let mode = Mode::of(self.positionals);
         let policy = Policy::of(mode, self.fail_fast);
         open_set(&sources, mode, policy, self.selectors, options, usmap)
@@ -115,6 +119,50 @@ pub(crate) struct RunNotices {
     /// refused, in mount order.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) mount_fallbacks: Vec<MountFallback>,
+    /// The entries a directory argument's search left out, by path.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) discovery_skipped: Vec<DiscoverySkip>,
+}
+
+impl RunNotices {
+    /// Whether an archive may be missing from the run: one was left out,
+    /// or an entry below an argument couldn't be read (a `discovery_skipped`
+    /// record with reason `unreadable`, such as a subdirectory or a link
+    /// named like an archive that can't be followed). Such a run exits 1.
+    pub(crate) fn incomplete(&self) -> bool {
+        let unreadable = |d: &DiscoverySkip| d.reason == DiscoverReason::Unreadable;
+        !self.skipped.is_empty() || self.discovery_skipped.iter().any(unreadable)
+    }
+}
+
+/// An entry a directory argument's search left out, and why.
+#[derive(Debug, Serialize)]
+pub(crate) struct DiscoverySkip {
+    pub(crate) path: String,
+    /// Written as [`DiscoverReason::as_str`]'s token.
+    #[serde(serialize_with = "reason_token")]
+    pub(crate) reason: DiscoverReason,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) error: Option<String>,
+}
+
+/// Serializes `reason` as its wire token.
+#[allow(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's serialize_with passes a reference"
+)]
+fn reason_token<S: serde::Serializer>(reason: &DiscoverReason, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(reason.as_str())
+}
+
+impl From<&DiscoverNotice> for DiscoverySkip {
+    fn from(notice: &DiscoverNotice) -> Self {
+        Self {
+            path: notice.path().display().to_string(),
+            reason: notice.reason(),
+            error: notice.error().map(ToString::to_string),
+        }
+    }
 }
 
 /// An archive whose mount point was refused, so its entries sit at the
@@ -160,8 +208,8 @@ fn at_mount_points(mounts: Vec<Mount>) -> paksmith_core::Result<(Vec<Mount>, Vec
     Ok((placed, fallbacks))
 }
 
-/// Open every one of `sources` with `options` before anything is written,
-/// carrying `mode`.
+/// Open every one of `sources`' archives with `options` before anything
+/// is written, carrying its directory searches' notices and `mode`.
 ///
 /// [`Policy::FailFast`] resolves each archive's key on its own, as an
 /// explicit path always has, and the first that won't open fails the run.
@@ -170,7 +218,7 @@ fn at_mount_points(mounts: Vec<Mount>) -> paksmith_core::Result<(Vec<Mount>, Vec
 /// fails with the first one's error. `usmap` turns the selected profile's
 /// mappings source into the run's usmap, once.
 fn open_set(
-    sources: &[PathBuf],
+    sources: &Sources,
     mode: Mode,
     policy: Policy,
     selectors: Selectors<'_>,
@@ -178,8 +226,8 @@ fn open_set(
     usmap: impl FnOnce(Option<&MappingsSource>) -> UsmapResult,
 ) -> paksmith_core::Result<OpenedSet> {
     let (inputs, mounts, skipped) = match policy {
-        Policy::FailFast => open_each(sources, selectors, options, usmap)?,
-        Policy::Skip => open_skipping(sources, selectors, options, usmap)?,
+        Policy::FailFast => open_each(&sources.archives, selectors, options, usmap)?,
+        Policy::Skip => open_skipping(&sources.archives, selectors, options, usmap)?,
     };
     let (mounts, mount_fallbacks) = at_mount_points(mounts)?;
     Ok(OpenedSet {
@@ -189,6 +237,11 @@ fn open_set(
         notices: RunNotices {
             skipped: skipped.iter().map(SkippedRecord::from).collect(),
             mount_fallbacks,
+            discovery_skipped: sources
+                .discovery_skipped
+                .iter()
+                .map(DiscoverySkip::from)
+                .collect(),
         },
     })
 }
@@ -280,6 +333,38 @@ mod tests {
     fn one_archive_path_is_single_and_anything_else_a_set() {
         assert_eq!(Mode::of(&[PathBuf::from("a.pak")]), Mode::Single);
         assert_eq!(Mode::of(&[]), Mode::Set);
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(Mode::of(&[dir.path().to_path_buf()]), Mode::Set);
+    }
+
+    fn discovery_skip(reason: DiscoverReason) -> DiscoverySkip {
+        DiscoverySkip {
+            path: "Paks/x".into(),
+            reason,
+            error: None,
+        }
+    }
+
+    /// Only an archive left out or an unreadable entry makes a run
+    /// incomplete.
+    #[test]
+    fn only_a_skip_or_an_unreadable_entry_is_incomplete() {
+        let mut notices = RunNotices::default();
+        assert!(!notices.incomplete());
+        notices.discovery_skipped = vec![discovery_skip(DiscoverReason::SymlinkedDirectory)];
+        assert!(!notices.incomplete());
+        notices.discovery_skipped = vec![discovery_skip(DiscoverReason::Unreadable)];
+        assert!(notices.incomplete());
+        let notices = RunNotices {
+            skipped: vec![SkippedRecord {
+                archive: "a.pak".into(),
+                reason: "unreadable",
+                guid: None,
+                error: "e".into(),
+            }],
+            ..RunNotices::default()
+        };
+        assert!(notices.incomplete());
     }
 
     #[test]
