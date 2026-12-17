@@ -649,9 +649,10 @@ policy.
   - **Mount points.** Where paksmith applies a mount point, it takes
     the segments after three leading `..` as the root, each followed by
     `/`, and refuses a mount point over 256 bytes, one without the three
-    `..`, or one with a later `..`, a `.` segment, or a segment holding
-    `\`, `:` or a control character. CUE4Parse mounts those at the root
-    or keeps them.[^14] So under `../../../Game` a flat-index entry
+    `..`, or one with a later `..`, a `.` segment, a segment holding
+    `\`, `:` or a control character, or one ending in `.` or a space,
+    which Windows trims. CUE4Parse mounts those at the root or keeps
+    them.[^14] So under `../../../Game` a flat-index entry
     `A.uasset` is `Game/A.uasset` to paksmith and `GameA.uasset` to
     CUE4Parse, and `../../../.hidden/` is a root to paksmith but not to
     CUE4Parse. Paksmith skips empty segments, so a leading `/` or a
@@ -806,8 +807,9 @@ the full enum):
 - `PaksmithError::EntryNotFound { path }`.
 - `PaksmithError::MountPoint { archive, mount_point, fault }` —
   `Mount::at_mount_point` refuses the archive's mount point:
-  `MountPointFault::TooLong`, `NotEngineRelative`, `EscapesRoot` or
-  `InvalidSegment` (Known divergences → *Mount points*).
+  `MountPointFault::TooLong`, `NotEngineRelative`, `EscapesRoot`,
+  `InvalidSegment` or `UnportableSegment` (Known divergences → *Mount
+  points*).
 
 **Cap constants:** see Caps & limits.
 

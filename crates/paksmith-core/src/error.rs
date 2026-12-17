@@ -1402,6 +1402,10 @@ pub enum MountPointFault {
     /// A segment is `.`, or holds `\`, `:` or a control character.
     #[error("has a `.` segment, or one holding `\\`, `:` or a control character")]
     InvalidSegment,
+    /// A segment ends in `.` or a space, which Windows trims, so the root
+    /// would name another directory there.
+    #[error("has a segment ending in `.` or a space")]
+    UnportableSegment,
 }
 
 /// Why [`PaksmithError::Discovery`] or [`PaksmithError::LooseListing`]
@@ -7148,6 +7152,10 @@ mod tests {
             (
                 MountPointFault::InvalidSegment,
                 "has a `.` segment, or one holding `\\`, `:` or a control character",
+            ),
+            (
+                MountPointFault::UnportableSegment,
+                "has a segment ending in `.` or a space",
             ),
         ];
         for (fault, want) in cases {
