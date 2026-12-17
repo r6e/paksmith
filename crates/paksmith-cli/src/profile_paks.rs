@@ -57,7 +57,7 @@ pub(crate) fn expand_directories(
 ) -> paksmith_core::Result<Sources> {
     let mut archives = Vec::new();
     let mut discovery_skipped = Vec::new();
-    let mut iostore = Vec::new();
+    let mut iostore = HashSet::new();
     for path in explicit {
         if !path.is_dir() {
             archives.push(path.clone());
@@ -72,9 +72,11 @@ pub(crate) fn expand_directories(
         iostore.extend(found.unsupported);
         discovery_skipped.extend(found.skipped);
     }
-    let iostore = first_by(iostore, PathBuf::clone).len();
-    if iostore > 0 {
-        let msg = format!("{iostore} IoStore container(s) (.utoc) left unread (#1079)");
+    if !iostore.is_empty() {
+        let msg = format!(
+            "{} IoStore container(s) (.utoc) left unread (#1079)",
+            iostore.len()
+        );
         crate::output::note(quiet, &msg);
     }
     // Overlapping directory arguments search one entry more than once.
@@ -87,8 +89,8 @@ pub(crate) fn expand_directories(
     })
 }
 
-/// `items` with each one whose `key` an earlier one has dropped, in
-/// their order.
+/// `items` with each one dropped whose `key` an earlier one shares, the
+/// rest in their order.
 pub(crate) fn first_by<T, K: Eq + Hash>(mut items: Vec<T>, key: impl Fn(&T) -> K) -> Vec<T> {
     let mut seen = HashSet::new();
     items.retain(|item| seen.insert(key(item)));

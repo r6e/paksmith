@@ -2,6 +2,9 @@
 //! archives found below it.
 #![allow(missing_docs)]
 
+use std::path::Path;
+
+use assert_cmd::assert::Assert;
 use tempfile::tempdir;
 
 mod common;
@@ -88,15 +91,25 @@ fn an_iostore_container_beside_an_archive_is_noted() {
 /// one directory named twice or beside its parent, is counted once.
 #[test]
 fn an_iostore_container_overlapping_directories_find_is_counted_once() {
+    let plant = |sub: &Path| std::fs::write(sub.join("global.utoc"), b"x").unwrap();
+    list_overlapping_directories(plant, |run| {
+        let out = run.success();
+        let stderr = String::from_utf8_lossy(&out.get_output().stderr);
+        assert!(stderr.contains("note: 1 IoStore container"), "{stderr}");
+    });
+}
+
+/// `list` run twice over a pak in `sub`, beside what `plant` puts there:
+/// once with `sub` named twice and once with it beside its parent. Each
+/// run goes to `check`.
+fn list_overlapping_directories(plant: impl FnOnce(&Path), check: impl Fn(Assert)) {
     let dir = tempdir().unwrap();
     let sub = dir.path().join("sub");
     let _ = v5_pak_file(&sub, "a.pak", b"A");
-    std::fs::write(sub.join("global.utoc"), b"x").unwrap();
+    plant(&sub);
     for args in [[&sub, &sub], [&dir.path().to_path_buf(), &sub]] {
         let run = ["list".as_ref(), args[0].as_os_str(), args[1].as_os_str()];
-        let out = json_run(&run).success();
-        let stderr = String::from_utf8_lossy(&out.get_output().stderr);
-        assert!(stderr.contains("note: 1 IoStore container"), "{stderr}");
+        check(json_run(&run));
     }
 }
 
@@ -173,20 +186,18 @@ fn an_unreadable_subdirectory_exits_1() {
 #[cfg(unix)]
 #[test]
 fn an_entry_left_out_by_overlapping_directories_is_reported_once() {
-    let dir = tempdir().unwrap();
-    let sub = dir.path().join("sub");
-    let _ = v5_pak_file(&sub, "a.pak", b"A");
-    std::os::unix::fs::symlink(sub.join("nowhere"), sub.join("x.pak")).unwrap();
-    for args in [[&sub, &sub], [&dir.path().to_path_buf(), &sub]] {
-        let run = ["list".as_ref(), args[0].as_os_str(), args[1].as_os_str()];
-        let doc = doc(json_run(&run), 1);
+    let plant = |sub: &Path| {
+        std::os::unix::fs::symlink(sub.join("nowhere"), sub.join("x.pak")).unwrap();
+    };
+    list_overlapping_directories(plant, |run| {
+        let doc = doc(run, 1);
         assert_eq!(file_names(&doc, "entries", Some("source")), ["a.pak"]);
         assert_eq!(
             file_names(&doc, "discovery_skipped", Some("path")),
             ["x.pak"],
             "{doc}"
         );
-    }
+    });
 }
 
 /// A link named like an archive that can't be followed may hide one too:
