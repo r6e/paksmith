@@ -7,8 +7,8 @@ use std::path::PathBuf;
 use clap::Args;
 use paksmith_core::PaksmithError;
 
-use crate::archive_set::Selectors;
-use crate::commands::EntryRun;
+use crate::archive_set::{Inputs, Selectors};
+use crate::commands::print_entries_of;
 use crate::output::OutputFormat;
 use crate::search::Predicates;
 
@@ -24,7 +24,8 @@ pub(crate) struct SearchArgs {
     /// archive's mount point names; an archive whose mount point is
     /// refused keeps its raw paths and is recorded under
     /// `mount_fallbacks`.
-    pub(crate) paks: Vec<PathBuf>,
+    #[arg(value_name = "PATH")]
+    pub(crate) paths: Vec<PathBuf>,
 
     /// Match entries whose file extension is any of these (repeatable,
     /// case-insensitive, no leading dot). e.g. `--type uasset --type umap`.
@@ -67,10 +68,10 @@ pub(crate) fn run(
     let predicates = Predicates::from_args(args)
         .map_err(|(arg, reason)| PaksmithError::InvalidArgument { arg, reason })?;
 
-    let run = EntryRun {
-        positionals: &args.paks,
+    let inputs = Inputs {
+        positionals: &args.paths,
         fail_fast: args.fail_fast,
         selectors,
     };
-    run.print(format, quiet, |e| predicates.matches(e))
+    print_entries_of(&inputs, format, quiet, |e| predicates.matches(e))
 }
