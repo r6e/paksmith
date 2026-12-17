@@ -157,7 +157,8 @@ pub(crate) fn print_line(line: &str) -> io::Result<()> {
 
 /// Write `notices`' table lines to `out`, each after `indent`, their
 /// archive-derived text sanitized: `SKIPPED <archive>: <reason>: <error>`
-/// for each archive left out.
+/// for each archive left out, then ``MOUNT FALLBACK <archive>: invalid
+/// mount point `<mount point>`: <error>`` for each refused mount point.
 pub(crate) fn write_notices(
     out: &mut dyn Write,
     notices: &RunNotices,
@@ -167,6 +168,15 @@ pub(crate) fn write_notices(
         let archive = sanitize_for_display(&s.archive);
         let error = sanitize_for_display(&s.error);
         writeln!(out, "{indent}SKIPPED {archive}: {}: {error}", s.reason)?;
+    }
+    for f in &notices.mount_fallbacks {
+        let archive = sanitize_for_display(&f.archive);
+        let mount_point = sanitize_for_display(&f.mount_point);
+        let error = sanitize_for_display(&f.error);
+        writeln!(
+            out,
+            "{indent}MOUNT FALLBACK {archive}: invalid mount point `{mount_point}`: {error}"
+        )?;
     }
     Ok(())
 }
@@ -189,10 +199,11 @@ pub(crate) fn error_line(message: &str) -> String {
 /// bytes. Bump on a BREAKING change to `EntryRow` or the envelope.
 /// Additive optional keys that never appear in a pre-existing output
 /// mode do not bump — see `EntryRow::source` (#655), absent from every
-/// explicit-path invocation.
-const ENTRIES_SCHEMA_VERSION: u32 = 1;
+/// explicit-path invocation. 2 since #1084: an archive's `path` values
+/// sit under its mount point.
+const ENTRIES_SCHEMA_VERSION: u32 = 2;
 
-/// The `{"schema_version": 1, "entries": [...]}` envelope for
+/// The `{"schema_version": 2, "entries": [...]}` envelope for
 /// `list`/`search` JSON (SPEC: "JSON output is stable and structured").
 /// A NAMED `entries` key rather than inspect's `#[serde(flatten)]`
 /// trick — an array cannot flatten into an object. `schema_version` is
@@ -215,8 +226,8 @@ struct EntryRow<'a> {
     encrypted: bool,
     /// Which archive the entry came from — present ONLY in profile-paks
     /// mode (#655: no explicit pak path, entries may span archives).
-    /// Additive-optional: explicit-path invocations emit byte-identical
-    /// output to pre-#655, so ENTRIES_SCHEMA_VERSION stays 1.
+    /// Additive-optional and absent for explicit-path invocations, so
+    /// ENTRIES_SCHEMA_VERSION doesn't bump for it.
     #[serde(skip_serializing_if = "Option::is_none")]
     source: Option<&'a str>,
 }
@@ -336,8 +347,8 @@ fn styling_enabled(no_color: Option<std::ffi::OsString>) -> bool {
 }
 
 /// Route entry output for a command that may span archives (#655): one
-/// explicit archive path ([`Mode::Single`]) keeps the pre-#655 writer and
-/// its byte-identical output; a set renders grouped.
+/// explicit archive path ([`Mode::Single`]) keeps the ungrouped writer,
+/// whose rows carry no `source`; a set renders grouped.
 pub(crate) fn print_entry_groups(
     groups: &[(std::path::PathBuf, Vec<EntryRowData>)],
     mode: Mode,
@@ -356,8 +367,7 @@ pub(crate) fn print_entry_groups(
 /// JSON keeps the same `{schema_version, entries}` envelope with each
 /// row carrying an additive `source` key (the archive path, display
 /// form). Table mode is rendered by [`render_entry_groups`]. Explicit-
-/// path invocations never route here, so their output is byte-identical
-/// to pre-#655.
+/// path invocations never route here, so their rows carry no `source`.
 fn print_entries_grouped(
     groups: &[(std::path::PathBuf, Vec<EntryRowData>)],
     notices: &RunNotices,

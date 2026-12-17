@@ -13,6 +13,10 @@ pub(crate) struct ListArgs {
     /// is listed, and one that won't open is left out: it is logged as a
     /// warning, listed under `skipped`, and the run exits 1. When none
     /// opens, the run fails with the first one's error.
+    ///
+    /// Rows and --filter use each entry's path under the root its archive's
+    /// mount point names; an archive whose mount point is refused keeps
+    /// its raw paths and is recorded under `mount_fallbacks`.
     pub(crate) path: Option<PathBuf>,
 
     /// Filter entries by glob pattern

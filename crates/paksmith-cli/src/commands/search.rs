@@ -18,6 +18,10 @@ pub(crate) struct SearchArgs {
     /// a profile with `pak_paths` patterns — then every matching
     /// archive is searched, and one that won't open is left out as
     /// `list` leaves it out.
+    ///
+    /// Rows, --filter and --regex use each entry's path under the root its archive's
+    /// mount point names; an archive whose mount point is refused keeps
+    /// its raw paths and is recorded under `mount_fallbacks`.
     pub(crate) pak: Option<PathBuf>,
 
     /// Match entries whose file extension is any of these (repeatable,

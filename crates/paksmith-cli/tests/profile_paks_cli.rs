@@ -169,8 +169,8 @@ fn list_over_profile_paks_merges_archives_with_source() {
     let stdout = String::from_utf8(out.get_output().stdout.clone()).unwrap();
     let doc: serde_json::Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(
-        doc["schema_version"], 1,
-        "additive source key does not bump"
+        doc["schema_version"], 2,
+        "the additive source key leaves the version at the mount-rooted 2"
     );
     let entries = doc["entries"].as_array().unwrap();
     assert_eq!(entries.len(), 4, "1 + 3 entries across both archives");
@@ -581,18 +581,33 @@ fn mods_patch_ties_game_zero_patch_and_wins_by_path() {
     assert_eq!(bytes, b"MOD");
 }
 
-/// Paths collide on the raw entry name: two archives with different mount
-/// points still yield one output, from the later archive, at a path that
-/// ignores the mount.
+/// Each archive's entries sit under its mount point: two archives naming the
+/// same raw entry under different mount points don't collide, and each copy
+/// is listed and extracted at its own virtual path.
 #[test]
-fn raw_entry_name_collides_across_mount_points_today() {
+fn entries_land_under_their_mount_points() {
     let base = common::aliased_v5_pak_at("../../../A/", &["Content/x.bin"], b"BASE");
     let patch = common::aliased_v5_pak_at("../../../B/", &["Content/x.bin"], b"PATCH");
     assert_eq!(common::mount_of(&base), "../../../A/");
     assert_eq!(common::mount_of(&patch), "../../../B/");
     let paks = [("base.pak", base), ("zpatch.pak", patch)];
-    let (_, bytes) = extract_overlap(&paks, &["*.pak"]);
-    assert_eq!(bytes, b"PATCH");
+    let doc = run_profile_json(&paks, &["*.pak"], &["list".as_ref()]);
+    let paths: Vec<_> = doc["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| &e["path"])
+        .collect();
+    assert_eq!(paths, ["A/Content/x.bin", "B/Content/x.bin"], "{doc}");
+    assert!(doc.get("mount_fallbacks").is_none(), "{doc}");
+
+    let outdir = tempdir().unwrap();
+    let args = ["extract".as_ref(), "-o".as_ref(), outdir.path().as_os_str()];
+    let doc = run_profile_json(&paks, &["*.pak"], &args);
+    assert_eq!(doc["counts"]["raw_copied"], 2, "{doc}");
+    let read = |p: &str| std::fs::read(outdir.path().join(p)).unwrap();
+    assert_eq!(read("A/Content/x.bin"), b"BASE");
+    assert_eq!(read("B/Content/x.bin"), b"PATCH");
 }
 
 /// `list` applies no override: a path in two archives is a row per archive.
@@ -916,7 +931,7 @@ fn a_skipped_archive_stays_in_the_quiet_list_table() {
 #[test]
 fn a_skipped_archive_stays_in_the_quiet_list_json() {
     let doc: serde_json::Value = serde_json::from_str(&quiet_list_with_one_skip("json")).unwrap();
-    assert_eq!(doc["schema_version"], 1, "{doc}");
+    assert_eq!(doc["schema_version"], 2, "{doc}");
     assert_eq!(doc["entries"].as_array().unwrap().len(), 1, "{doc}");
     assert_eq!(file_names(&doc, "skipped", Some("archive")), ["b.pak"]);
 }

@@ -39,12 +39,15 @@ pub(crate) struct InspectArgs {
     // [commit] [path]` pattern) — arity picks the reading.
     /// Path to the .pak file — or, when this is the only positional and
     /// `--game`/`--detect` selects a profile with `pak_paths`, the
-    /// asset virtual path itself: the asset is then located across the
+    /// asset's path inside its archive, without the root its mount point
+    /// names, as for ASSET: the asset is then located across the
     /// profile's archives (ambiguity is an error).
     #[arg(value_name = "PAK|ASSET")]
     pub(crate) pak_or_asset: String,
-    /// Virtual path of the asset within the archive. Omit it to use the
-    /// profile-paks form (single positional = the asset).
+    /// Path of the asset inside the archive, without the root its mount
+    /// point names: `Content/A.uasset`, not the `Game/Content/A.uasset`
+    /// `list` prints for an archive mounting at `../../../Game/`. Omit it
+    /// to use the profile-paks form (single positional = the asset).
     #[arg(value_name = "ASSET")]
     pub(crate) asset: Option<String>,
     /// Optional `.usmap` mappings file. Required for assets whose

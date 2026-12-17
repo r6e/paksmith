@@ -129,7 +129,10 @@ paksmith profile add          # Add user-defined profile
 ### Design Principles
 
 - Exit codes: 0 success, 1 user error, 2 runtime error.
-- JSON output is stable and structured for piping to `jq` or CI scripts.
+- JSON output is stable and structured for piping to `jq` or CI scripts. A
+  breaking change to a document bumps its `schema_version`: `list`,
+  `search` and `extract` went to 2 when each archive's paths moved under
+  its mount point (#1084).
 - Table output uses column alignment and color when TTY-attached, plain when piped.
 - Progress on stderr; stdout stays clean for piping.
 - Dependencies: `clap` (derive), `serde_json`. Async/progress-bar

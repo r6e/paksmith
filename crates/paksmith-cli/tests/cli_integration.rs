@@ -16,7 +16,7 @@ fn fixture_path(name: &str) -> String {
 
 #[test]
 fn list_and_search_json_carry_schema_version_envelope() {
-    // #652 (c): list/search JSON is `{"schema_version": 1, "entries": [...]}`
+    // #652 (c): list/search JSON is `{"schema_version": 2, "entries": [...]}`
     // — the envelope extract/inspect already adopted (SPEC: "JSON output is
     // stable and structured"). schema_version is FIRST in the raw bytes
     // (declaration-order pin, matching inspect's contract), and the two
@@ -38,7 +38,7 @@ fn list_and_search_json_carry_schema_version_envelope() {
         );
         let stdout = String::from_utf8(output.stdout).unwrap();
         let v: serde_json::Value = serde_json::from_str(&stdout).unwrap();
-        assert_eq!(v["schema_version"], 1, "{cmd_name}: schema_version = 1");
+        assert_eq!(v["schema_version"], 2, "{cmd_name}: schema_version = 2");
         assert_eq!(
             v.as_object().unwrap().len(),
             2,

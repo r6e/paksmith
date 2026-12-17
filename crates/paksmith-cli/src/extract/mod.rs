@@ -352,7 +352,15 @@ impl ExtractJob<'_> {
     /// Extract one entry, mapping every error into a `Failed` outcome so
     /// the batch never aborts.
     pub(crate) fn extract_entry(&self, entry_path: &str) -> EntryOutcome {
-        match classify(entry_path) {
+        let class = classify(entry_path);
+        // A companion is never written, so its path needs no check.
+        if class != EntryClass::Companion {
+            let member = self.owner.member_path(entry_path).unwrap_or(entry_path);
+            if let Err(e) = safe_path::check_member(member) {
+                return failed(entry_path, e);
+            }
+        }
+        match class {
             EntryClass::Companion => EntryOutcome::SkippedCompanion {
                 entry: entry_path.to_string(),
             },
