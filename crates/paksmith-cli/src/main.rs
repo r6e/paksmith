@@ -1,5 +1,6 @@
 //! Paksmith CLI — explore and extract Unreal Engine game assets.
 
+mod archive_set;
 mod commands;
 mod extract;
 mod inspect;
