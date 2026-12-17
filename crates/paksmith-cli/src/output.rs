@@ -282,14 +282,14 @@ impl EntryRowData {
 }
 
 /// Each mount's rows, in mount order, that `keep` accepts: every copy of a
-/// path, each at its mount's virtual root. For `format` JSON, the only
-/// output that shows it, a row is marked shadowed when a later mount
-/// also serves its path.
+/// path, each at its mount's virtual root. For JSON, the only output that
+/// renders `shadowed`, a row is marked shadowed when a later mount also
+/// serves its path; table rows are never marked.
 ///
-/// JSON over a set of several mounts first collects every winning path of
-/// every mount, so it holds each path twice over while the rows are
-/// built, whatever `keep` accepts. A table, or one mount, which shadows
-/// nothing, skips that.
+/// JSON over several mounts first collects every winning path of every
+/// mount, so it holds each path twice over while the rows are built,
+/// whatever `keep` accepts. One mount shadows nothing, and a table never
+/// reads the mark, so both skip that.
 ///
 /// # Errors
 ///
@@ -299,7 +299,11 @@ pub(crate) fn entry_groups(
     format: ResolvedFormat,
     keep: impl Fn(&EntryRowData) -> bool,
 ) -> paksmith_core::Result<Vec<(std::path::PathBuf, Vec<EntryRowData>)>> {
-    let shadow = matches!(format, ResolvedFormat::Json) && set.mounts().len() > 1;
+    let renders_shadowed = match format {
+        ResolvedFormat::Json => true,
+        ResolvedFormat::Table => false,
+    };
+    let shadow = renders_shadowed && set.mounts().len() > 1;
     let winning = if shadow {
         set.winning_paths(|_| true)?
     } else {
