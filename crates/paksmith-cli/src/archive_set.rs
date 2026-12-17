@@ -68,12 +68,24 @@ pub(crate) struct Selectors<'a> {
     pub(crate) detect: Option<&'a Path>,
 }
 
+/// The flags `list`, `search` and `extract` share that shape a run's set
+/// of archives.
+#[derive(Debug, Default, clap::Args)]
+pub(crate) struct SetArgs {
+    /// With a set of archives (a profile's, several paths or a directory),
+    /// fail the run on the first one that won't open instead of leaving it
+    /// out, and on one the profile has no key for even when its index isn't
+    /// encrypted. One archive path given alone always fails this way.
+    #[arg(long)]
+    pub(crate) fail_fast: bool,
+}
+
 /// A `list`, `search` or `extract` run's archive arguments and the flags
 /// that open them.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Inputs<'a> {
     pub(crate) positionals: &'a [PathBuf],
-    pub(crate) fail_fast: bool,
+    pub(crate) set: &'a SetArgs,
     pub(crate) selectors: Selectors<'a>,
 }
 
@@ -95,7 +107,7 @@ impl Inputs<'_> {
         let Selectors { game, detect, .. } = self.selectors;
         let sources = resolve_sources(self.positionals, game, detect, quiet)?;
         let mode = Mode::of(self.positionals);
-        let policy = Policy::of(mode, self.fail_fast);
+        let policy = Policy::of(mode, self.set.fail_fast);
         open_set(&sources, mode, policy, self.selectors, options, usmap)
     }
 }

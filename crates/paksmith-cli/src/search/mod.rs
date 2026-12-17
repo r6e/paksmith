@@ -232,7 +232,7 @@ mod predicate_tests {
             regex: None,
             min_size: None,
             max_size: None,
-            fail_fast: false,
+            set: crate::archive_set::SetArgs::default(),
         }
     }
 
