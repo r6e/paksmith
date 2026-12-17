@@ -44,6 +44,42 @@ fn several_archive_paths_list_as_a_set_in_mount_order() {
     assert_eq!(file_names(&listed, "entries", Some("source")), ["b.pak"]);
 }
 
+/// A row a later archive's copy of its path overrides carries
+/// `shadowed: true` in the JSON, even when a filter leaves the winning
+/// row out; the winning row has no `shadowed` key, and the table is
+/// unchanged.
+#[test]
+fn a_shadowed_row_says_so_in_the_json_only() {
+    let dir = tempdir().unwrap();
+    let base = v5_pak_file(dir.path(), "b.pak", b"BASE");
+    let patch = v5_pak_file(dir.path(), "a_P.pak", b"PATCH");
+    let args = ["list".as_ref(), base.as_os_str(), patch.as_os_str()];
+    let listed = doc(json_run(&args), 0);
+    let rows = listed["entries"].as_array().unwrap();
+    assert_eq!(rows[0]["shadowed"], true, "{listed}");
+    assert!(rows[1].get("shadowed").is_none(), "{listed}");
+
+    let small = [
+        "search".as_ref(),
+        base.as_os_str(),
+        patch.as_os_str(),
+        "--max-size".as_ref(),
+        "4".as_ref(),
+    ];
+    let found = doc(json_run(&small), 0);
+    assert_eq!(file_names(&found, "entries", Some("source")), ["b.pak"]);
+    assert_eq!(found["entries"][0]["shadowed"], true, "{found}");
+
+    let cfg = tempdir().unwrap();
+    let table = paksmith_unpinned(cfg.path())
+        .args(["--format", "table", "list"])
+        .args([&base, &patch])
+        .assert()
+        .success();
+    let stdout = String::from_utf8_lossy(&table.get_output().stdout);
+    assert!(!stdout.contains("shadowed"), "{stdout}");
+}
+
 /// Several archive paths extract as a set: the patch's copy wins, and the
 /// summary names every archive.
 #[test]
