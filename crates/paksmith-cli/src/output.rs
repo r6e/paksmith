@@ -291,7 +291,7 @@ impl EntryRowData {
 ///
 /// # Errors
 ///
-/// [`MountedSet::winning_paths`]'.
+/// The errors of [`MountedSet::winning_paths`].
 pub(crate) fn entry_groups(
     set: &MountedSet,
     keep: impl Fn(&EntryRowData) -> bool,
