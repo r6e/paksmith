@@ -38,7 +38,7 @@ pub(crate) fn resolve_sources(
 ) -> paksmith_core::Result<Sources> {
     let mut archives = Vec::new();
     let mut discovery_skipped = Vec::new();
-    let mut iostore = 0;
+    let mut iostore = Vec::new();
     for path in explicit {
         if !path.is_dir() {
             archives.push(path.clone());
@@ -49,9 +49,10 @@ pub(crate) fn resolve_sources(
             return Err(no_archives_below(path, &found));
         }
         archives.extend(found.archives);
-        iostore += found.unsupported.len();
+        iostore.extend(found.unsupported);
         discovery_skipped.extend(found.skipped);
     }
+    let iostore = first_by(iostore, PathBuf::clone).len();
     if iostore > 0 {
         let msg = format!("{iostore} IoStore container(s) (.utoc) left unread (#1079)");
         crate::output::note(quiet, &msg);

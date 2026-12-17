@@ -82,6 +82,22 @@ fn an_iostore_container_beside_an_archive_is_noted() {
     assert!(quiet.get_output().stderr.is_empty(), "{quiet:?}");
 }
 
+/// An IoStore container that overlapping directory arguments both find,
+/// one directory named twice or beside its parent, is counted once.
+#[test]
+fn an_iostore_container_overlapping_directories_find_is_counted_once() {
+    let dir = tempdir().unwrap();
+    let sub = dir.path().join("sub");
+    let _ = v5_pak_file(&sub, "a.pak", b"A");
+    std::fs::write(sub.join("global.utoc"), b"x").unwrap();
+    for args in [[&sub, &sub], [&dir.path().to_path_buf(), &sub]] {
+        let run = ["list".as_ref(), args[0].as_os_str(), args[1].as_os_str()];
+        let out = json_run(&run).success();
+        let stderr = String::from_utf8_lossy(&out.get_output().stderr);
+        assert!(stderr.contains("note: 1 IoStore container"), "{stderr}");
+    }
+}
+
 /// A tree nested past discovery's depth cap fails the run, saying where to
 /// point the argument instead.
 #[test]
