@@ -163,8 +163,18 @@ cargo run -p paksmith-cli -- --game hero list
 does, so each archive's file handle and parsed index stay open for the whole
 run.
 
-`list`, `search` and `extract` over a profile's archives leave out any
-archive that won't open rather than failing the run: each is logged as a
+Several archive paths are read the same way, as one set in UE patch order
+whatever order they are given in; a path given twice, spelled the same, is
+read once. With `--game` or `--detect` the profile then supplies keys only,
+and for `extract` mappings and the engine version too:
+
+```sh
+cargo run -p paksmith-cli -- list Paks/pakchunk0.pak Paks/pakchunk0_P.pak
+```
+
+`list`, `search` and `extract` over a set of archives, a profile's or
+several paths, leave out any archive that won't open rather than failing
+the run: each is logged as a
 warning, listed under `skipped` in the document (`{archive, reason, guid?,
 error}`, with `reason` one of `no_key`, `wrong_key`, `unsupported` or
 `unreadable`) and on a `SKIPPED` line of the table, which `--quiet` keeps,
@@ -173,9 +183,9 @@ one and left out only if its index is encrypted; if it mounts, `extract`
 fails its encrypted entries as entries (under `failures`) and doesn't fall
 back to another archive's copy. A skipped archive's paths are served by the
 other archives, so a skipped patch can mean older data: pass `--fail-fast`
-to fail the run on the first archive that won't open instead, as an explicit
-pak path always does, and as before, to fail on an archive the profile has
-no key for even when its index isn't encrypted. `inspect` still fails on
+to fail the run on the first archive that won't open instead, as one archive
+path given alone always does, and to fail on an archive the profile has no
+key for even when its index isn't encrypted. `inspect` still fails on
 such an archive.
 
 Each archive's entries sit under the virtual root its mount point names, in

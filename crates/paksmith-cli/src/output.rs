@@ -198,9 +198,9 @@ pub(crate) fn error_line(message: &str) -> String {
 /// twice would let the numbers drift apart while describing identical
 /// bytes. Bump on a BREAKING change to `EntryRow` or the envelope.
 /// Additive optional keys that never appear in a pre-existing output
-/// mode do not bump — see `EntryRow::source` (#655), absent from every
-/// explicit-path invocation. 2 since #1084: an archive's `path` values
-/// sit under its mount point.
+/// mode do not bump — see `EntryRow::source` (#655), absent whenever one
+/// archive path is given alone. 2 since #1084: an archive's `path`
+/// values sit under its mount point.
 const ENTRIES_SCHEMA_VERSION: u32 = 2;
 
 /// The `{"schema_version": 2, "entries": [...]}` envelope for
@@ -224,10 +224,9 @@ struct EntryRow<'a> {
     compressed_size: u64,
     compressed: bool,
     encrypted: bool,
-    /// Which archive the entry came from — present ONLY in profile-paks
-    /// mode (#655: no explicit pak path, entries may span archives).
-    /// Additive-optional and absent for explicit-path invocations, so
-    /// ENTRIES_SCHEMA_VERSION doesn't bump for it.
+    /// Which archive the entry came from, present whenever the run reads
+    /// a set of archives ([`Mode::Set`]). One archive path's rows carry
+    /// none, so ENTRIES_SCHEMA_VERSION doesn't bump for it.
     #[serde(skip_serializing_if = "Option::is_none")]
     source: Option<&'a str>,
 }
@@ -361,13 +360,14 @@ pub(crate) fn print_entry_groups(
     }
 }
 
-/// Multi-archive variant of [`print_entries`] for profile-paks mode
+/// Multi-archive variant of [`print_entries`] for a set of archives
 /// (#655): entries grouped by source archive.
 ///
 /// JSON keeps the same `{schema_version, entries}` envelope with each
 /// row carrying an additive `source` key (the archive path, display
-/// form). Table mode is rendered by [`render_entry_groups`]. Explicit-
-/// path invocations never route here, so their rows carry no `source`.
+/// form). Table mode is rendered by [`render_entry_groups`]. One archive
+/// path given alone ([`Mode::Single`]) never routes here, so its rows
+/// carry no `source`.
 fn print_entries_grouped(
     groups: &[(std::path::PathBuf, Vec<EntryRowData>)],
     notices: &RunNotices,

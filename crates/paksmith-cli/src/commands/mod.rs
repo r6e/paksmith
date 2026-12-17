@@ -88,11 +88,7 @@ impl EntryRun<'_> {
         keep: impl Fn(&EntryRowData) -> bool,
     ) -> paksmith_core::Result<u8> {
         let Selectors { game, detect, .. } = self.selectors;
-        let sources = crate::profile_paks::resolve_pak_sources(
-            self.positionals.first().map(PathBuf::as_path),
-            game,
-            detect,
-        )?;
+        let sources = crate::profile_paks::resolve_pak_sources(self.positionals, game, detect)?;
         let mode = Mode::of(self.positionals);
         let policy = Policy::of(mode, self.fail_fast);
         let options = OpenOptions::new();

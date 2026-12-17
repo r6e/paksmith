@@ -1,4 +1,4 @@
-//! `paksmith search [pak]` — query archive entries by extension, name
+//! `paksmith search [<path>...]` — query archive entries by extension, name
 //! (basename glob), full-path regex, and uncompressed size range. Index-only;
 //! no asset parsing.
 
@@ -14,15 +14,17 @@ use crate::search::Predicates;
 
 #[derive(Args)]
 pub(crate) struct SearchArgs {
-    /// Path to the .pak file. Optional when `--game`/`--detect` selects
+    /// Paths to .pak files. Optional when `--game`/`--detect` selects
     /// a profile with `pak_paths` patterns — then every matching
     /// archive is searched, and one that won't open is left out as
-    /// `list` leaves it out.
+    /// `list` leaves it out. Several archive paths are a set, as for
+    /// `list`.
     ///
-    /// Rows, --filter and --regex use each entry's path under the root its archive's
-    /// mount point names; an archive whose mount point is refused keeps
-    /// its raw paths and is recorded under `mount_fallbacks`.
-    pub(crate) pak: Option<PathBuf>,
+    /// Rows, --filter and --regex use each entry's path under the root its
+    /// archive's mount point names; an archive whose mount point is
+    /// refused keeps its raw paths and is recorded under
+    /// `mount_fallbacks`.
+    pub(crate) paks: Vec<PathBuf>,
 
     /// Match entries whose file extension is any of these (repeatable,
     /// case-insensitive, no leading dot). e.g. `--type uasset --type umap`.
@@ -50,7 +52,7 @@ pub(crate) struct SearchArgs {
     #[arg(long, value_name = "SIZE")]
     pub(crate) max_size: Option<String>,
 
-    /// With a profile's archives, fail the run on the first one that won't
+    /// With a set of archives, fail the run on the first one that won't
     /// open, as `list --fail-fast` does.
     #[arg(long)]
     pub(crate) fail_fast: bool,
@@ -66,7 +68,7 @@ pub(crate) fn run(
         .map_err(|(arg, reason)| PaksmithError::InvalidArgument { arg, reason })?;
 
     let run = EntryRun {
-        positionals: args.pak.as_slice(),
+        positionals: &args.paks,
         fail_fast: args.fail_fast,
         selectors,
     };
