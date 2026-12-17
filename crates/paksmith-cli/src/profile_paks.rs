@@ -44,8 +44,9 @@ pub(crate) fn resolve_sources(
 }
 
 /// `explicit` with each directory replaced, where it stands, by the
-/// archives [`discover_archives`] finds below it, in mount order, and a
-/// note `quiet` drops for the IoStore containers found.
+/// archives [`discover_archives`] finds below it, in mount order, each
+/// archive kept only where it first stands, and a note `quiet` drops for
+/// the IoStore containers found.
 ///
 /// # Errors
 ///
@@ -79,7 +80,9 @@ pub(crate) fn expand_directories(
         );
         crate::output::note(quiet, &msg);
     }
-    // Overlapping directory arguments search one entry more than once.
+    // Overlapping or repeated arguments find one archive, or search one
+    // entry, more than once.
+    let archives = first_by(archives, PathBuf::clone);
     let discovery_skipped = first_by(discovery_skipped, |n| {
         (n.path().to_path_buf(), n.reason().as_str())
     });
@@ -91,7 +94,7 @@ pub(crate) fn expand_directories(
 
 /// `items` with each one dropped whose `key` an earlier one shares, the
 /// rest in their order.
-pub(crate) fn first_by<T, K: Eq + Hash>(mut items: Vec<T>, key: impl Fn(&T) -> K) -> Vec<T> {
+fn first_by<T, K: Eq + Hash>(mut items: Vec<T>, key: impl Fn(&T) -> K) -> Vec<T> {
     let mut seen = HashSet::new();
     items.retain(|item| seen.insert(key(item)));
     items
