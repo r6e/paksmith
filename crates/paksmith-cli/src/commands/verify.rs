@@ -45,12 +45,12 @@ pub(crate) fn run(
     // that fails the run does so with nothing verified.
     let keyed = sources
         .into_iter()
-        .map(|path| {
-            match crate::commands::key_resolve::resolve_pak_key(&path, aes_key, game, detect) {
+        .map(
+            |path| match crate::key_resolve::resolve_pak_key(&path, aes_key, game, detect) {
                 Err(e) if fails_the_run(&e) => Err(e),
                 key => Ok((path, key)),
-            }
-        })
+            },
+        )
         .collect::<paksmith_core::Result<Vec<_>>>()?;
     let reports: Vec<_> = keyed
         .into_iter()

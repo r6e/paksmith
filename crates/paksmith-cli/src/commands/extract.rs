@@ -268,7 +268,7 @@ fn open_sources(
     let mut mounts = Vec::with_capacity(sources.len());
     let options = extract_open_options();
     for (i, pak) in sources.iter().enumerate() {
-        let ctx = crate::commands::key_resolve::resolve_pak_context(pak, aes_key, game, detect)?;
+        let ctx = crate::key_resolve::resolve_pak_context(pak, aes_key, game, detect)?;
         if i == 0 {
             inputs = ctx.parse_inputs(extract_usmap(mappings_arg, ctx.mappings.as_ref(), game)?);
         }
@@ -322,10 +322,10 @@ fn extract_usmap(
     profile: Option<&paksmith_core::MappingsSource>,
     game: Option<&str>,
 ) -> paksmith_core::Result<Option<Arc<paksmith_core::asset::Usmap>>> {
-    crate::commands::mappings_resolve::resolve_usmap(
+    crate::mappings_resolve::resolve_usmap(
         mappings_arg,
         profile,
-        crate::commands::mappings_resolve::mappings_selector(game),
+        crate::mappings_resolve::mappings_selector(game),
     )
 }
 

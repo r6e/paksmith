@@ -174,7 +174,7 @@ pub(crate) fn collect_entry_groups(
 ) -> paksmith_core::Result<Vec<(PathBuf, Vec<crate::output::EntryRowData>)>> {
     let mut groups = Vec::with_capacity(sources.len());
     for pak in sources {
-        let key = crate::commands::key_resolve::resolve_pak_key(&pak, aes_key, game, detect)?;
+        let key = crate::key_resolve::resolve_pak_key(&pak, aes_key, game, detect)?;
         let reader = paksmith_core::container::open(&pak, key.as_ref())?;
         // Narrowed to the printed fields AS WE GO (#662): `keep`
         // still sees the full core value, but only the five rendered

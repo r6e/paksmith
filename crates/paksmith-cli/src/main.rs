@@ -3,6 +3,8 @@
 mod commands;
 mod extract;
 mod inspect;
+mod key_resolve;
+mod mappings_resolve;
 mod output;
 mod path_util;
 mod profile_paks;
