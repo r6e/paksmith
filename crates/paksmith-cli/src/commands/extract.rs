@@ -9,7 +9,7 @@ use indicatif::{ProgressBar, ProgressStyle};
 use paksmith_core::PaksmithError;
 use paksmith_core::export::HandlerRegistry;
 
-use crate::archive_set::{Mode, Policy, Selectors, SkippedRecord, UsmapResult, open_set};
+use crate::archive_set::{Mode, Policy, Selectors, UsmapResult, open_set};
 use crate::extract::summary::ExtractSummary;
 use crate::extract::{ExtractConfig, ExtractJob};
 use crate::output::OutputFormat;
@@ -223,7 +223,7 @@ pub(crate) fn run(
     if mode == Mode::Set {
         summary.sources = crate::profile_paks::display_all(&mounted);
     }
-    summary.skipped = opened.skipped.iter().map(SkippedRecord::from).collect();
+    summary.notices = opened.notices;
 
     let resolved = format.resolve_with_notice(quiet);
     let stdout = io::stdout();
@@ -232,7 +232,7 @@ pub(crate) fn run(
     out.flush()?;
 
     Ok(u8::from(
-        summary.had_failures() || !summary.skipped.is_empty(),
+        summary.had_failures() || !summary.notices.skipped.is_empty(),
     ))
 }
 

@@ -6,7 +6,7 @@ use serde::Serialize;
 
 use paksmith_core::container::{EntryMetadata, Mount, MountedSet};
 
-use crate::archive_set::{Mode, SkippedRecord};
+use crate::archive_set::{Mode, RunNotices};
 
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
 pub(crate) enum OutputFormat {
@@ -155,14 +155,15 @@ pub(crate) fn print_line(line: &str) -> io::Result<()> {
     out.flush()
 }
 
-/// Write a `SKIPPED <archive>: <reason>: <error>` table line to `out` for
-/// each of `skipped`, after `indent`, its archive and error sanitized.
-pub(crate) fn write_skipped(
+/// Write `notices`' table lines to `out`, each after `indent`, their
+/// archive-derived text sanitized: `SKIPPED <archive>: <reason>: <error>`
+/// for each archive left out.
+pub(crate) fn write_notices(
     out: &mut dyn Write,
-    skipped: &[SkippedRecord],
+    notices: &RunNotices,
     indent: &str,
 ) -> io::Result<()> {
-    for s in skipped {
+    for s in &notices.skipped {
         let archive = sanitize_for_display(&s.archive);
         let error = sanitize_for_display(&s.error);
         writeln!(out, "{indent}SKIPPED {archive}: {}: {error}", s.reason)?;
@@ -201,10 +202,8 @@ const ENTRIES_SCHEMA_VERSION: u32 = 1;
 struct EntriesOutput<'a> {
     schema_version: u32,
     entries: Vec<EntryRow<'a>>,
-    /// The archives a run over a set left out. Additive: absent when none
-    /// were, as in every run that used to exit 0.
-    #[serde(skip_serializing_if = "<[_]>::is_empty")]
-    skipped: &'a [SkippedRecord],
+    #[serde(flatten)]
+    notices: &'a RunNotices,
 }
 
 #[derive(Serialize)]
@@ -290,7 +289,11 @@ impl<'a> EntryRow<'a> {
     }
 }
 
-fn print_entries(entries: &[EntryRowData], format: ResolvedFormat) -> io::Result<()> {
+fn print_entries(
+    entries: &[EntryRowData],
+    notices: &RunNotices,
+    format: ResolvedFormat,
+) -> io::Result<()> {
     let stdout = io::stdout();
     let stdout_lock = stdout.lock();
     // Wrap stdout in a `BufWriter` so per-entry writes coalesce into
@@ -307,13 +310,14 @@ fn print_entries(entries: &[EntryRowData], format: ResolvedFormat) -> io::Result
             let envelope = EntriesOutput {
                 schema_version: ENTRIES_SCHEMA_VERSION,
                 entries: entries.iter().map(|e| EntryRow::new(e, None)).collect(),
-                skipped: &[],
+                notices,
             };
             write_json(&mut out, &envelope)?;
         }
         ResolvedFormat::Table => {
             let table = build_entries_table(entries, styling_enabled(std::env::var_os("NO_COLOR")));
             writeln!(out, "{table}")?;
+            write_notices(&mut out, notices, "")?;
         }
     }
     out.flush()?;
@@ -337,12 +341,12 @@ fn styling_enabled(no_color: Option<std::ffi::OsString>) -> bool {
 pub(crate) fn print_entry_groups(
     groups: &[(std::path::PathBuf, Vec<EntryRowData>)],
     mode: Mode,
-    skipped: &[SkippedRecord],
+    notices: &RunNotices,
     format: ResolvedFormat,
 ) -> io::Result<()> {
     match (mode, groups) {
-        (Mode::Single, [(_, entries)]) => print_entries(entries, format),
-        _ => print_entries_grouped(groups, skipped, format),
+        (Mode::Single, [(_, entries)]) => print_entries(entries, notices, format),
+        _ => print_entries_grouped(groups, notices, format),
     }
 }
 
@@ -356,7 +360,7 @@ pub(crate) fn print_entry_groups(
 /// to pre-#655.
 fn print_entries_grouped(
     groups: &[(std::path::PathBuf, Vec<EntryRowData>)],
-    skipped: &[SkippedRecord],
+    notices: &RunNotices,
     format: ResolvedFormat,
 ) -> io::Result<()> {
     let stdout = io::stdout();
@@ -382,14 +386,14 @@ fn print_entries_grouped(
                             .map(move |e| EntryRow::new(e, Some(src.as_str())))
                     })
                     .collect(),
-                skipped,
+                notices,
             };
             write_json(&mut out, &envelope)?;
         }
         ResolvedFormat::Table => {
             let styled = styling_enabled(std::env::var_os("NO_COLOR"));
             write!(out, "{}", render_entry_groups(groups, styled))?;
-            write_skipped(&mut out, skipped, "")?;
+            write_notices(&mut out, notices, "")?;
         }
     }
     out.flush()?;
