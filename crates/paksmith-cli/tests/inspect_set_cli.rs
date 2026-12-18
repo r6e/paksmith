@@ -10,7 +10,7 @@ use tempfile::{TempDir, tempdir};
 mod common;
 use common::{
     aliased_v5_pak, aliased_v5_pak_at, distinct_v5_pak, doc, file_names, json_run,
-    log_json_records, paksmith_table, write_file,
+    log_json_records, paksmith_json, paksmith_table, write_file,
 };
 
 const ASSET: &str = "Content/A.uasset";
@@ -229,4 +229,110 @@ fn a_loose_file_is_named_by_its_dir() {
         let doc = doc(json_run(&args), 0);
         assert_eq!(doc["archive"].as_str(), served.to_str(), "{doc}");
     }
+}
+
+/// The `inspect <paths>... ASSET --archive <pick>` arguments.
+fn pick_args<'a>(paths: &[&'a OsStr], pick: &'a OsStr) -> Vec<&'a OsStr> {
+    let tail: [&OsStr; 3] = [ASSET.as_ref(), "--archive".as_ref(), pick];
+    [&["inspect".as_ref()], paths, &tail].concat()
+}
+
+/// `--archive` reads the asset from the archive it names, by file name or
+/// by path, taking the `.uexp` that archive lacks from another.
+#[test]
+fn archive_picks_the_copy_and_companions_fall_back() {
+    let dir = tempdir().unwrap();
+    let base = write_file(dir.path(), "b.pak", &uasset_only());
+    let patch = write_file(dir.path(), "a_P.pak", &with_uexp());
+    for pick in ["b.pak".as_ref(), base.as_os_str()] {
+        let args = pick_args(&[patch.as_os_str(), base.as_os_str()], pick);
+        let doc = doc(json_run(&args), 0);
+        assert_eq!(doc["archive"].as_str(), base.to_str(), "{doc}");
+    }
+}
+
+/// A name no archive has, or two share, is an error listing the archives;
+/// an archive without the asset is `entry not found`.
+#[test]
+fn archive_must_name_one_archive_holding_the_asset() {
+    let dir = tempdir().unwrap();
+    let one = write_file(dir.path(), "x/c.pak", &holder(ASSET));
+    let two = write_file(dir.path(), "y/c.pak", &holder(ASSET));
+    let other = write_file(dir.path(), "d.pak", &holder("Content/B.uasset"));
+    let paths = [one.as_os_str(), two.as_os_str(), other.as_os_str()];
+    let run = |pick: &str| stderr_of(&json_run(&pick_args(&paths, pick.as_ref())).code(2));
+    for (pick, how_many) in [("c.pak", "several"), ("e.pak", "none")] {
+        let stderr = run(pick);
+        let names = format!("invalid argument `--archive`: `{pick}` names {how_many} of");
+        assert!(stderr.contains(&names), "{stderr}");
+        assert!(stderr.contains(&format!("{}, ", one.display())), "{stderr}");
+        assert!(stderr.contains(&other.display().to_string()), "{stderr}");
+    }
+    let stderr = run("d.pak");
+    assert!(
+        stderr.starts_with("paksmith: error: entry not found"),
+        "{stderr}"
+    );
+}
+
+/// A pick that is one archive's path as given selects it over another
+/// archive with that file name.
+#[test]
+fn archive_prefers_the_path_as_given() {
+    let dir = tempdir().unwrap();
+    let _ = write_file(dir.path(), "c.pak", &holder(ASSET));
+    let _ = write_file(dir.path(), "x/c.pak", &holder(ASSET));
+    let cfg = tempdir().unwrap();
+    let args = pick_args(&["x/c.pak".as_ref(), "c.pak".as_ref()], "c.pak".as_ref());
+    let run = paksmith_json(cfg.path())
+        .current_dir(dir.path())
+        .args(args)
+        .assert();
+    assert_eq!(doc(run, 0)["archive"], "c.pak");
+}
+
+/// `--archive` naming an archive the run left out fails with why.
+#[test]
+fn archive_naming_a_skipped_archive_says_why() {
+    let (_dir, good, bad) = good_and_unopenable();
+    let args = pick_args(&[good.as_os_str(), bad.as_os_str()], "b.pak".as_ref());
+    let stderr = stderr_of(&json_run(&args).code(2));
+    let why = format!(
+        "`--archive`: `{}` was left out: unreadable: ",
+        bad.display()
+    );
+    assert!(stderr.contains(&why), "{stderr}");
+}
+
+/// A file name a mounted and a skipped archive share names several of the
+/// archives, listing both; the skipped one's path says why it was left out.
+#[test]
+fn archive_name_shared_with_a_skipped_archive_names_several() {
+    let dir = tempdir().unwrap();
+    let mounted = write_file(dir.path(), "c.pak", &holder(ASSET));
+    let skipped = write_file(&dir.path().join("sub"), "c.pak", b"not a pak");
+    let run =
+        |pick: &OsStr| stderr_of(&json_run(&pick_args(&[dir.path().as_os_str()], pick)).code(2));
+    let stderr = run("c.pak".as_ref());
+    assert!(
+        stderr.contains("`c.pak` names several of the archives: "),
+        "{stderr}"
+    );
+    let both = format!("{}, {}", mounted.display(), skipped.display());
+    assert!(stderr.contains(&both), "{stderr}");
+    let stderr = run(skipped.as_os_str());
+    let why = format!("`{}` was left out: unreadable: ", skipped.display());
+    assert!(stderr.contains(&why), "{stderr}");
+}
+
+/// `--archive`'s error neutralises a hostile archive name it lists, and a
+/// line break in the name only continues the error, indented.
+#[cfg(unix)]
+#[test]
+fn archive_error_neutralises_a_hostile_name() {
+    let (dir, good, _) = good_and_unopenable();
+    let hostile = hostile_holder(dir.path());
+    let args = pick_args(&[hostile.as_os_str(), good.as_os_str()], "e.pak".as_ref());
+    let stderr = stderr_of(&json_run(&args).code(2));
+    common::assert_neutralized(&stderr, &["names none of the archives: ", "\n  x.pak"]);
 }
