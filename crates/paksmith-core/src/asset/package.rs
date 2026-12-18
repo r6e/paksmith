@@ -1570,7 +1570,12 @@ fn read_payloads(
                 payload_base: u64::try_from(e.serial_offset).ok(),
                 ..ctx.clone()
             };
-            match read_typed(export_slice, &export_ctx, asset_path) {
+            match read_typed(
+                export_slice,
+                &mut PropertySource::Tagged,
+                &export_ctx,
+                asset_path,
+            ) {
                 Ok((asset, records)) => {
                     payloads.push(asset);
                     if !records.is_empty() {

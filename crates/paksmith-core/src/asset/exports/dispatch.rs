@@ -17,12 +17,14 @@ use std::sync::OnceLock;
 
 use crate::asset::bulk_data::FByteBulkData;
 use crate::asset::name_registry::NameRegistry;
+use crate::asset::property::source::PropertySource;
 use crate::asset::{Asset, AssetContext};
 
 /// Signature for a typed-export reader. Each sub-phase's reader-fn
 /// takes the export's serialized payload bytes (the slice carved
 /// from `bytes` by `Package::read_from`'s `carve_export_slice`
-/// helper), the parsing context, and the asset path (for error
+/// helper), the [`PropertySource`] its property blocks are read
+/// through, the parsing context, and the asset path (for error
 /// reporting).
 ///
 /// Returns a tuple of the typed [`Asset`] variant for the class
@@ -44,6 +46,7 @@ use crate::asset::{Asset, AssetContext};
 /// at all.
 pub(crate) type TypedReaderFn = fn(
     payload: &[u8],
+    source: &mut PropertySource<'_, '_>,
     ctx: &AssetContext,
     asset_path: &str,
 ) -> crate::Result<(Asset, Vec<FByteBulkData>)>;
@@ -214,6 +217,7 @@ mod tests {
         #[allow(clippy::unnecessary_wraps)]
         fn dummy(
             payload: &[u8],
+            _source: &mut PropertySource<'_, '_>,
             _ctx: &AssetContext,
             _asset_path: &str,
         ) -> crate::Result<(Asset, Vec<FByteBulkData>)> {
@@ -237,7 +241,8 @@ mod tests {
             None,
         );
 
-        let (asset, records) = f(&[1, 2, 3], &ctx, "test.uasset").unwrap();
+        let (asset, records) =
+            f(&[1, 2, 3], &mut PropertySource::Tagged, &ctx, "test.uasset").unwrap();
         assert!(records.is_empty(), "dummy reader returns no bulk records");
         match asset {
             Asset::Generic(PropertyBag::Opaque { bytes }) => {

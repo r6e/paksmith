@@ -26,9 +26,8 @@ use crate::PaksmithError;
 use crate::asset::bulk_data::FByteBulkData;
 use crate::asset::property::bag::PropertyBag;
 use crate::asset::property::primitives::{Property, PropertyValue};
-use crate::asset::property::{
-    MAX_ROWS_PER_DATATABLE, read_fname_pair, read_object_guid_tail, read_properties,
-};
+use crate::asset::property::source::PropertySource;
+use crate::asset::property::{MAX_ROWS_PER_DATATABLE, read_fname_pair, read_properties};
 use crate::asset::{Asset, AssetContext, DataTableData, DataTableRow, decode_warn};
 use crate::error::{AssetParseFault, AssetWireField, try_reserve_asset};
 use crate::seams::AssetSeam;
@@ -62,20 +61,16 @@ const MIN_ROW_BYTES: u64 = 16;
 ///   row names or row struct pass the package's derived-string budget.
 pub(crate) fn read_from(
     payload: &[u8],
+    source: &mut PropertySource<'_, '_>,
     ctx: &AssetContext,
     asset_path: &str,
 ) -> crate::Result<DataTableData> {
     let mut cur = Cursor::new(payload);
     let total_len = payload.len() as u64;
 
-    // Segment 1: class-level tagged properties (None-terminated), then the
-    // `UObject::Serialize` object-GUID tail (bSerializeGuid + optional FGuid)
-    // that precedes the UDataTable row map.
-    // UE5 >= 1011: per-object serialization-control byte precedes the
-    // export root's tagged stream (#643).
-    crate::asset::property::read_class_serialization_control(&mut cur, ctx, asset_path)?;
-    let class_props = read_properties(&mut cur, ctx, 0, total_len, asset_path)?;
-    let _object_guid = read_object_guid_tail(&mut cur, total_len, asset_path)?;
+    // Segment 1: class-level properties and the object-GUID tail, before the
+    // UDataTable row map.
+    let class_props = source.read_export_head(&mut cur, ctx, asset_path)?;
 
     // Resolve the RowStruct type name for diagnostics BEFORE moving
     // `class_props` into the bag (avoids a clone).
@@ -204,10 +199,11 @@ fn resolve_row_struct(
 /// records, so the companion-records vec is always empty.
 pub(crate) fn read_typed(
     payload: &[u8],
+    source: &mut PropertySource<'_, '_>,
     ctx: &AssetContext,
     asset_path: &str,
 ) -> crate::Result<(Asset, Vec<FByteBulkData>)> {
-    let data = read_from(payload, ctx, asset_path)?;
+    let data = read_from(payload, source, ctx, asset_path)?;
     Ok((Asset::DataTable(data), Vec::new()))
 }
 
@@ -217,6 +213,15 @@ mod tests {
     use crate::asset::property::test_utils::{
         assert_derived_budget_exceeded, make_ctx, with_derived_budget,
     };
+
+    /// [`super::read_from`] over a tagged body.
+    fn read_from(
+        payload: &[u8],
+        ctx: &AssetContext,
+        asset_path: &str,
+    ) -> crate::Result<DataTableData> {
+        super::read_from(payload, &mut PropertySource::Tagged, ctx, asset_path)
+    }
 
     // --- wire-byte builders (kept explicit so the fixture bytes are
     // independently auditable against the format doc, not circular

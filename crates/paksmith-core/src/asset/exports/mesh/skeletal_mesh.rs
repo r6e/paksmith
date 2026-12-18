@@ -33,9 +33,8 @@ use crate::asset::custom_version::{
     UNLIMITED_BONE_INFLUENCES,
 };
 use crate::asset::property::bag::PropertyBag;
-use crate::asset::property::{
-    Property, PropertyValue, read_fname_pair, read_object_guid_tail, read_properties,
-};
+use crate::asset::property::source::PropertySource;
+use crate::asset::property::{Property, PropertyValue, read_fname_pair};
 use crate::asset::structs::bounds::FBoxSphereBounds;
 use crate::asset::wire::{
     STRIP_FLAG_ADJACENCY_DATA, STRIP_FLAG_DUPLICATED_VERTICES, is_av_data_stripped,
@@ -1273,8 +1272,8 @@ fn read_lod_post_loop_tail(
 
 /// Parse a `USkeletalMesh` export `payload` into [`Asset::SkeletalMesh`].
 ///
-/// Segment 1 is the tagged-property stream ([`read_properties`]) plus the
-/// `UObject::Serialize` object-GUID tail ([`read_object_guid_tail`]). Segment 2
+/// Segment 1 is the property block plus the `UObject::Serialize` object-GUID
+/// tail ([`PropertySource::read_export_head`]). Segment 2
 /// (`USkeletalMesh.Deserialize`) then yields, in wire order:
 ///
 /// 1. `FStripDataFlags` (`2 × u8`) — retained so the editor-data-stripped bit
@@ -1372,6 +1371,7 @@ fn read_lod_post_loop_tail(
 )]
 pub(crate) fn read_typed(
     payload: &[u8],
+    source: &mut PropertySource<'_, '_>,
     ctx: &AssetContext,
     asset_path: &str,
 ) -> crate::Result<(Asset, Vec<FByteBulkData>)> {
@@ -1398,12 +1398,8 @@ pub(crate) fn read_typed(
     let total_len = payload.len() as u64;
     let mut cur = Cursor::new(payload);
 
-    // Segment 1: tagged-property stream + UObject object-GUID tail.
-    // UE5 >= 1011: per-object serialization-control byte precedes the
-    // export root's tagged stream (#643).
-    crate::asset::property::read_class_serialization_control(&mut cur, ctx, asset_path)?;
-    let properties = read_properties(&mut cur, ctx, 0, total_len, asset_path)?;
-    let _object_guid = read_object_guid_tail(&mut cur, total_len, asset_path)?;
+    // Segment 1: properties + UObject object-GUID tail.
+    let properties = source.read_export_head(&mut cur, ctx, asset_path)?;
 
     // Segment 2 (`USkeletalMesh.Deserialize`).
     let (strip_global, _strip_class) =
@@ -1655,6 +1651,15 @@ mod tests {
     use super::*;
     use crate::PaksmithError;
     use crate::asset::BoneWeights;
+
+    /// [`super::read_typed`] over a tagged body.
+    fn read_typed(
+        payload: &[u8],
+        ctx: &AssetContext,
+        asset_path: &str,
+    ) -> crate::Result<(Asset, Vec<FByteBulkData>)> {
+        super::read_typed(payload, &mut PropertySource::Tagged, ctx, asset_path)
+    }
 
     /// Pin each `FSkelMeshSection` cap's literal value (the symbols are
     /// otherwise referenced only by the Task-6 reader, so a wrong-value mutant

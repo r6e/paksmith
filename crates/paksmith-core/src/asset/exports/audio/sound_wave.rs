@@ -34,7 +34,8 @@ use crate::asset::custom_version::{
 };
 use crate::asset::property::bag::PropertyBag;
 use crate::asset::property::primitives::{Property, PropertyValue};
-use crate::asset::property::{read_fname_pair, read_object_guid_tail, read_properties};
+use crate::asset::property::source::PropertySource;
+use crate::asset::property::{read_fname_pair, read_properties};
 use crate::asset::version::AssetVersion;
 use crate::asset::{
     Asset, AssetContext, FGuid, SoundWaveData, StreamedAudioChunk, StreamedAudioData,
@@ -116,8 +117,7 @@ struct PlatformData {
 /// platform data is just the GUID).
 ///
 /// # Errors
-/// - Any tagged-property fault from the nested
-///   [`read_properties`](crate::asset::property::read_properties) read.
+/// - Any property fault from [`PropertySource::read_export_head`].
 /// - [`AssetParseFault::UnexpectedEof`] on a short read of the `Flags` header,
 ///   the version-conditional `DummyCompressionName`, or the platform-data
 ///   segment.
@@ -128,20 +128,16 @@ struct PlatformData {
 ///   platform-data attempt, returned without the streaming-flip retry.
 pub(crate) fn read_from(
     payload: &[u8],
+    source: &mut PropertySource<'_, '_>,
     ctx: &AssetContext,
     asset_path: &str,
 ) -> crate::Result<(SoundWaveData, Vec<FByteBulkData>)> {
     let mut cur = Cursor::new(payload);
     let total_len = payload.len() as u64;
 
-    // Segment 1a: the USoundBase tagged-property stream, None-terminated, then
-    // the `UObject::Serialize` object-GUID tail (bSerializeGuid + optional FGuid)
-    // that precedes the USoundWave class-specific fields.
-    // UE5 >= 1011: per-object serialization-control byte precedes the
-    // export root's tagged stream (#643).
-    crate::asset::property::read_class_serialization_control(&mut cur, ctx, asset_path)?;
-    let properties = read_properties(&mut cur, ctx, 0, total_len, asset_path)?;
-    let _object_guid = read_object_guid_tail(&mut cur, total_len, asset_path)?;
+    // Segment 1a: the USoundBase properties and the object-GUID tail, before
+    // the USoundWave class-specific fields.
+    let properties = source.read_export_head(&mut cur, ctx, asset_path)?;
 
     // `bStreaming` is resolved from the version-table default + the tagged
     // properties — no binary read — and is evaluated BEFORE `Flags` per the
@@ -533,10 +529,11 @@ fn name_property<'a>(properties: &'a [Property], name: &str) -> Option<&'a str> 
 /// non-streaming), or `FStreamedAudioPlatformData` chunk buffers (streaming).
 pub(crate) fn read_typed(
     payload: &[u8],
+    source: &mut PropertySource<'_, '_>,
     ctx: &AssetContext,
     asset_path: &str,
 ) -> crate::Result<(Asset, Vec<FByteBulkData>)> {
-    let (data, bulk) = read_from(payload, ctx, asset_path)?;
+    let (data, bulk) = read_from(payload, source, ctx, asset_path)?;
     Ok((Asset::SoundWave(data), bulk))
 }
 
@@ -625,6 +622,24 @@ fn bounds(asset_path: &str, field: AssetWireField, value: i32, limit: i32) -> Pa
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`super::read_from`] over a tagged body.
+    fn read_from(
+        payload: &[u8],
+        ctx: &AssetContext,
+        asset_path: &str,
+    ) -> crate::Result<(SoundWaveData, Vec<FByteBulkData>)> {
+        super::read_from(payload, &mut PropertySource::Tagged, ctx, asset_path)
+    }
+
+    /// [`super::read_typed`] over a tagged body.
+    fn read_typed(
+        payload: &[u8],
+        ctx: &AssetContext,
+        asset_path: &str,
+    ) -> crate::Result<(Asset, Vec<FByteBulkData>)> {
+        super::read_typed(payload, &mut PropertySource::Tagged, ctx, asset_path)
+    }
 
     /// Cue-point consume (#643): count + None-terminated struct bodies
     /// are consumed (cursor lands on the sentinel); negative and

@@ -1,7 +1,7 @@
 //! `UStaticMesh` typed reader — Phase 3g.
 //!
 //! Parses the tagged-property segment, the `UObject::Serialize` object-GUID tail
-//! ([`read_object_guid_tail`]), then the `UStaticMesh.Deserialize` binary
+//! ([`PropertySource::read_export_head`]), then the `UStaticMesh.Deserialize` binary
 //! fields. The order and widths are verified against CUE4Parse
 //! `UStaticMesh.Deserialize` (`ca637ae`):
 //!
@@ -39,7 +39,7 @@ use std::io::Cursor;
 
 use crate::asset::bulk_data::FByteBulkData;
 use crate::asset::property::bag::PropertyBag;
-use crate::asset::property::{read_object_guid_tail, read_properties};
+use crate::asset::property::source::PropertySource;
 use crate::asset::wire::{read_bool32, read_strip_data_flags};
 use crate::asset::{Asset, AssetContext, FGuid, StaticMeshData, read_package_index};
 use crate::error::AssetWireField;
@@ -67,20 +67,14 @@ pub(crate) const MAX_SOCKETS_PER_MESH: u32 = 4096;
 /// (`ends_package_read`).
 pub(crate) fn read_from(
     payload: &[u8],
+    source: &mut PropertySource<'_, '_>,
     ctx: &AssetContext,
     asset_path: &str,
 ) -> crate::Result<(StaticMeshData, Vec<FByteBulkData>)> {
     let mut cur = Cursor::new(payload);
-    let total_len = payload.len() as u64;
 
-    // Segment 1: the tagged-property stream (None-terminated), then the
-    // `UObject::Serialize` object-GUID tail (bSerializeGuid + optional FGuid)
-    // that precedes any class-specific fields.
-    // UE5 >= 1011: per-object serialization-control byte precedes the
-    // export root's tagged stream (#643).
-    crate::asset::property::read_class_serialization_control(&mut cur, ctx, asset_path)?;
-    let properties = read_properties(&mut cur, ctx, 0, total_len, asset_path)?;
-    let _object_guid = read_object_guid_tail(&mut cur, total_len, asset_path)?;
+    // Segment 1: properties and the object-GUID tail.
+    let properties = source.read_export_head(&mut cur, ctx, asset_path)?;
 
     // Segment 2 (`UStaticMesh.Deserialize`).
     let _strip = read_strip_data_flags(&mut cur, asset_path, AssetWireField::StaticMeshStripFlags)?;
@@ -132,10 +126,11 @@ pub(crate) fn read_from(
 /// Propagates [`read_from`].
 pub(crate) fn read_typed(
     payload: &[u8],
+    source: &mut PropertySource<'_, '_>,
     ctx: &AssetContext,
     asset_path: &str,
 ) -> crate::Result<(Asset, Vec<FByteBulkData>)> {
-    let (data, bulk) = read_from(payload, ctx, asset_path)?;
+    let (data, bulk) = read_from(payload, source, ctx, asset_path)?;
     Ok((Asset::StaticMesh(data), bulk))
 }
 
@@ -153,6 +148,24 @@ mod tests {
     };
     use crate::asset::wire::write_bool32;
     use crate::error::{AssetParseFault, PaksmithError};
+
+    /// [`super::read_from`] over a tagged body.
+    fn read_from(
+        payload: &[u8],
+        ctx: &AssetContext,
+        asset_path: &str,
+    ) -> crate::Result<(StaticMeshData, Vec<FByteBulkData>)> {
+        super::read_from(payload, &mut PropertySource::Tagged, ctx, asset_path)
+    }
+
+    /// [`super::read_typed`] over a tagged body.
+    fn read_typed(
+        payload: &[u8],
+        ctx: &AssetContext,
+        asset_path: &str,
+    ) -> crate::Result<(Asset, Vec<FByteBulkData>)> {
+        super::read_typed(payload, &mut PropertySource::Tagged, ctx, asset_path)
+    }
 
     #[test]
     fn parses_empty_props_then_deserialize_fields() {
