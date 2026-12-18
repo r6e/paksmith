@@ -208,3 +208,25 @@ fn log_json_keeps_stderr_json() {
     );
     assert!(!log_json_records(records.as_bytes()).is_empty(), "{failed}");
 }
+
+/// An asset only a `--loose` `DIR` holds is served from it, the document's
+/// `archive` naming the `DIR`; one the archive holds too is the archive's.
+#[test]
+fn a_loose_file_is_named_by_its_dir() {
+    let (dir, good, _) = good_and_unopenable();
+    let loose = dir.path().join("loose");
+    let pkg = build_minimal_ue4_27().bytes;
+    let _ = write_file(&loose, ASSET, &pkg);
+    let _ = write_file(&loose, "Content/B.uasset", &pkg);
+    for (asset, served) in [("Content/B.uasset", &loose), (ASSET, &good)] {
+        let args = [
+            "inspect".as_ref(),
+            good.as_os_str(),
+            "--loose".as_ref(),
+            loose.as_os_str(),
+            asset.as_ref(),
+        ];
+        let doc = doc(json_run(&args), 0);
+        assert_eq!(doc["archive"].as_str(), served.to_str(), "{doc}");
+    }
+}
