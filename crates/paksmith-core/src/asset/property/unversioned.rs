@@ -256,8 +256,9 @@ enum WalkStop {
     /// A value could not be decoded.
     Fault {
         /// The export-level slot whose read stopped the walk, the enclosing
-        /// slot for a stop inside a nested struct.
-        property: Arc<str>,
+        /// slot for a stop inside a nested struct; `None` when no entry
+        /// names the slot.
+        property: Option<Arc<str>>,
         /// The fault, one [`is_partial_tree_stop`] accepts.
         error: PaksmithError,
     },
@@ -305,7 +306,7 @@ impl UnversionedBlock {
                 ctx,
                 asset_path,
                 class_name = &*clamp(class_name),
-                property = &*clamp(&property),
+                property = property.as_deref().map(clamp).as_deref(),
                 error = error.to_string(),
                 "unversioned property cannot be decoded; stopping read"
             ),
@@ -350,7 +351,7 @@ pub(crate) fn read_unversioned_root(
         let stop = WalkStop::SchemaMissing { class_name };
         return Ok(UnversionedBlock::stopped(Vec::new(), stop));
     }
-    walk(cur, &header?, schema, view, ctx, asset_path, 0)
+    walk(cur, &header?, class_name, schema, view, ctx, asset_path, 0)
 }
 
 /// Read a nested struct `struct_name` laid out by `schema`, at `depth`.
@@ -374,7 +375,17 @@ fn read_unversioned_struct(
         return Err(schema_missing(struct_name, asset_path));
     }
     let header = UnversionedHeader::read(cur, asset_path)?;
-    walk(cur, &header, schema, view, ctx, asset_path, depth)?.into_complete(asset_path)
+    walk(
+        cur,
+        &header,
+        struct_name,
+        schema,
+        view,
+        ctx,
+        asset_path,
+        depth,
+    )?
+    .into_complete(asset_path)
 }
 
 /// [`AssetParseFault::UnversionedSchemaMissing`] for `class_name`.
@@ -395,9 +406,14 @@ fn schema_missing(class_name: &str, asset_path: &str) -> PaksmithError {
 ///
 /// Any fault [`is_partial_tree_stop`] does not accept; one it accepts
 /// ends the walk, at any depth, as its [`UnversionedBlock::stop`].
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the read's shared state, plus the header and the class it indexes"
+)]
 fn walk(
     cur: &mut Cursor<&[u8]>,
     header: &UnversionedHeader,
+    class_name: &str,
     all_props: &[ResolvedProperty],
     view: &mut UsmapView<'_>,
     ctx: &AssetContext,
@@ -409,10 +425,25 @@ fn walk(
     // `absolute_index` (#370), so no per-export defensive sort is needed.
     let mut result: Vec<Property> = Vec::new();
     let mut slots = header.slots().peekable();
+    let unmapped = |slot: HeaderSlot| WalkStop::Fault {
+        property: None,
+        error: PaksmithError::AssetParse {
+            asset_path: asset_path.to_string(),
+            fault: AssetParseFault::UnversionedSlotUnmapped {
+                class_name: class_name.to_string(),
+                slot: slot.index,
+            },
+        },
+    };
 
     for resolved in all_props {
         // No later entry has a slot to read.
         if slots.peek().is_none() {
+            break;
+        }
+        // The `.usmap` loader clamps a slot past `u16::MAX` to it, so
+        // entries there name no one slot.
+        if resolved.absolute_index == u16::MAX {
             break;
         }
         // `absolute_index` is the wire absolute slot index after the
@@ -423,10 +454,16 @@ fn walk(
         // directly would mis-decode every inherited class where
         // child + parent overlap at the same per-class index.
         let index = u32::from(resolved.absolute_index);
-        while slots.next_if(|slot| slot.index < index).is_some() {}
+        while let Some(slot) = slots.next_if(|slot| slot.index < index) {
+            if slot.non_zero {
+                return Ok(UnversionedBlock::stopped(result, unmapped(slot)));
+            }
+        }
+        // Consumed by the first entry at the slot, so a duplicate reads
+        // nothing.
         if !slots
-            .peek()
-            .is_some_and(|slot| slot.index == index && slot.non_zero)
+            .next_if(|slot| slot.index == index)
+            .is_some_and(|slot| slot.non_zero)
         {
             continue;
         }
@@ -449,7 +486,7 @@ fn walk(
             // `Err`, so the export's walk stops at the enclosing slot
             // rather than reading on from mid-payload.
             Err(error) if is_partial_tree_stop(&error) => {
-                let property = Arc::clone(&mapped_prop.name);
+                let property = Some(Arc::clone(&mapped_prop.name));
                 let stop = WalkStop::Fault { property, error };
                 return Ok(UnversionedBlock::stopped(result, stop));
             }
@@ -457,6 +494,9 @@ fn walk(
         }
     }
 
+    if let Some(slot) = slots.find(|slot| slot.non_zero) {
+        return Ok(UnversionedBlock::stopped(result, unmapped(slot)));
+    }
     Ok(UnversionedBlock {
         properties: result,
         stop: None,
@@ -469,6 +509,7 @@ fn is_partial_tree_stop(e: &PaksmithError) -> bool {
         PaksmithError::AssetParse {
             fault: AssetParseFault::UnversionedTypeNotSupported { .. }
                 | AssetParseFault::UnversionedSchemaMissing { .. }
+                | AssetParseFault::UnversionedSlotUnmapped { .. }
                 | AssetParseFault::TextHistoryUnsupportedInElement { .. }
                 // An unsupported FText format-argument type (Gender /
                 // unknown) has an unknowable payload width — same
@@ -1510,8 +1551,9 @@ mod tests {
         (block, cur.position())
     }
 
-    /// The export-level slot and the fault that stopped a walk.
-    fn fault_of(stop: Option<WalkStop>) -> (Arc<str>, PaksmithError) {
+    /// The export-level slot, when an entry names it, and the fault that
+    /// stopped a walk.
+    fn fault_of(stop: Option<WalkStop>) -> (Option<Arc<str>>, PaksmithError) {
         match stop {
             Some(WalkStop::Fault { property, error }) => (property, error),
             _ => panic!("no fault stopped the walk"),
@@ -1559,7 +1601,7 @@ mod tests {
         let names: Vec<_> = block.properties.iter().map(Property::name).collect();
         assert_eq!(names, ["A"]);
         let (property, error) = fault_of(block.stop);
-        assert_eq!(&*property, "S");
+        assert_eq!(property.as_deref(), Some("S"));
         assert!(
             matches!(
                 error,
@@ -1599,6 +1641,105 @@ mod tests {
             ),
             "{error:?}"
         );
+    }
+
+    /// `stop` is [`AssetParseFault::UnversionedSlotUnmapped`] at `slot` of
+    /// `class`, with no property: no entry names the slot.
+    fn assert_unmapped(stop: Option<WalkStop>, class: &str, slot: u32) {
+        let (property, error) = fault_of(stop);
+        assert!(
+            matches!(
+                &error,
+                PaksmithError::AssetParse {
+                    fault: AssetParseFault::UnversionedSlotUnmapped { class_name, slot: at },
+                    ..
+                } if class_name == class && *at == slot
+            ),
+            "{error:?}"
+        );
+        assert!(property.is_none());
+    }
+
+    /// A slot with a value and no `.usmap` entry, a gap or past the last
+    /// entry, stops the walk there: its width is unknown. CUE4Parse throws
+    /// (`UObject.cs:382-385`).
+    #[test]
+    fn a_non_zero_unmapped_slot_stops() {
+        use MappedPropertyType::Int32;
+        let values = [1i32, 2, 3].map(i32::to_le_bytes).concat();
+        let wire = [&0x0700u16.to_le_bytes()[..], &values].concat();
+        let gap = usmap_of(&[("C", &[("A", 0, Int32), ("C", 2, Int32)])]);
+        let past = usmap_of(&[("C", &[("A", 0, Int32)])]);
+        for usmap in [gap, past] {
+            let (block, end) = read_root("C", &usmap, &wire);
+            let names: Vec<_> = block.properties.iter().map(Property::name).collect();
+            assert_eq!((names, end), (vec!["A"], 6));
+            assert_unmapped(block.stop, "C", 1);
+        }
+    }
+
+    /// Entries sharing a slot, which only a malformed `.usmap` has, read
+    /// one value: the first entry's, the child class's before an
+    /// ancestor's.
+    #[test]
+    fn a_duplicate_index_reads_one_value() {
+        use MappedPropertyType::Int32;
+        let usmap = usmap_of(&[("C", &[("A", 0, Int32), ("Dup", 0, Int32), ("B", 1, Int32)])]);
+        let wire = [
+            &0x0500u16.to_le_bytes()[..],
+            &[1i32, 2].map(i32::to_le_bytes).concat(),
+        ]
+        .concat();
+        let (block, end) = read_root("C", &usmap, &wire);
+        let read: Vec<_> = block
+            .properties
+            .iter()
+            .map(|p| (p.name(), &p.value))
+            .collect();
+        assert_eq!(
+            read,
+            [("A", &PropertyValue::Int(1)), ("B", &PropertyValue::Int(2))]
+        );
+        assert!(block.stop.is_none());
+        assert_eq!(end, 10);
+    }
+
+    /// An unmapped slot inside a nested struct stops the export's walk at
+    /// the struct's slot, as any nested stop does.
+    #[test]
+    fn a_nested_unmapped_slot_stops_the_outer_walk() {
+        let usmap = nested_usmap(MappedPropertyType::Int32);
+        let inner = [&0x0500u16.to_le_bytes()[..], &[0u8; 8]].concat();
+        let wire = [&0x0700u16.to_le_bytes()[..], &5i32.to_le_bytes(), &inner].concat();
+        let (block, _) = read_root("Outer", &usmap, &wire);
+        let names: Vec<_> = block.properties.iter().map(Property::name).collect();
+        assert_eq!(names, ["A"]);
+        let (property, error) = fault_of(block.stop);
+        assert_eq!(property.as_deref(), Some("S"));
+        assert!(matches!(
+            error,
+            PaksmithError::AssetParse {
+                fault: AssetParseFault::UnversionedSlotUnmapped { slot: 1, .. },
+                ..
+            }
+        ));
+    }
+
+    /// An export-level unmapped stop logs the stopping-read warning, not the
+    /// missing-schema one, though it names no property.
+    #[tracing_test::traced_test]
+    #[test]
+    fn an_unmapped_slot_logs_a_stopping_read() {
+        use crate::untrusted::test_support::lines_counted;
+
+        let usmap = named_single_prop_usmap("C", "P", MappedPropertyType::Int32);
+        let wire = [&0x0500u16.to_le_bytes()[..], &[0u8; 8]].concat();
+        let ctx = make_ctx(&["None"]);
+        let props =
+            read_unversioned_properties(&mut Cursor::new(&wire[..]), "C", &usmap, &ctx, "t");
+        assert_eq!(props.map(|p| p.len()).ok(), Some(1));
+        logs_assert(lines_counted("stopping read", 1));
+        logs_assert(lines_counted("no schema found", 0));
     }
 
     /// The missing-schema warning names the class; a long name reaches
@@ -3365,10 +3506,11 @@ mod tests {
         );
     }
 
-    /// A value run across slot `u16::MAX` reaches it: skips of 65,530
-    /// slots, then ten values, the sixth of them slot 65,535's.
+    /// Slot 65,535 is one no entry covers: the `.usmap` loader clamps
+    /// every slot past it there. Skips of 65,530 slots, then ten values;
+    /// the walk stops at the sixth.
     #[test]
-    fn a_value_run_past_u16_reads_slot_65535() {
+    fn a_slot_at_u16_max_is_unmapped() {
         let names = ["A", "B", "C", "D", "E", "Last"];
         let slots: Vec<SlotOf<'_>> = (65530..=u16::MAX)
             .zip(names)
@@ -3379,8 +3521,9 @@ mod tests {
         wire.extend((0..10i32).flat_map(i32::to_le_bytes));
         let (block, _) = read_root("C", &usmap_of(&[("C", &slots)]), &wire);
         let last = block.properties.last().map(|p| (p.name(), &p.value));
-        assert_eq!(block.properties.len(), 6);
-        assert_eq!(last, Some(("Last", &PropertyValue::Int(5))));
+        assert_eq!(block.properties.len(), 5);
+        assert_eq!(last, Some(("E", &PropertyValue::Int(4))));
+        assert_unmapped(block.stop, "C", 65535);
     }
 
     /// Slots past `u16::MAX` keep their own index: a value after skips of

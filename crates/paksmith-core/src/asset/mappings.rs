@@ -1258,7 +1258,8 @@ impl Usmap {
                 // classes × u16::MAX prop_count each), but the
                 // absolute slot index the unversioned walk merges on is
                 // u16. Saturating cast to u16 surfaces an obviously-
-                // truncated index rather than wrapping silently.
+                // truncated index rather than wrapping silently; the
+                // unversioned walk treats that slot as unmapped.
                 #[allow(
                     clippy::cast_possible_truncation,
                     reason = "min(u16::MAX) clamps the u32 into u16 range; the cast is lossless after the clamp"

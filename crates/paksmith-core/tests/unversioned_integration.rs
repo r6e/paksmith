@@ -124,6 +124,23 @@ mod tests {
         assert_eq!(prop_tree(&pkg), [] as [Property; 0]);
     }
 
+    /// A `.usmap` from another build, with a gap at a slot the export has
+    /// a value for, keeps the slots before it: the package reads with the
+    /// prefix, not with later slots decoded from the gap slot's bytes.
+    #[test]
+    fn a_mismatched_usmap_keeps_the_prefix() {
+        let usmap_bytes =
+            build_sparse_schema_usmap_bytes("Hero", 3, &[(0, "Health", 2), (2, "Mana", 2)]);
+        let usmap = std::sync::Arc::new(Usmap::from_bytes(&usmap_bytes).expect("Usmap parse"));
+        let mut payload = vec![0x00, 0x07]; // slots 0, 1 and 2 all carry values
+        payload.extend([100i32, 200, 300].map(i32::to_le_bytes).concat());
+        let MinimalPackage { bytes, .. } = build_minimal_ue4_27_unversioned("Hero", payload);
+        let pkg = Package::read_from(&bytes, None, Some(&usmap), "test/Hero.uasset")
+            .expect("Package::read_from");
+        let names: Vec<_> = prop_tree(&pkg).iter().map(Property::name).collect();
+        assert_eq!(names, ["Health"]);
+    }
+
     /// `Usmap::get_all_properties` walks the inheritance chain. The
     /// minimal Hero schema has `super_type: None` (the parser maps the
     /// wire "None" sentinel to `None`), so the walk stops after Hero's
