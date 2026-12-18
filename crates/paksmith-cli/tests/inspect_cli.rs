@@ -499,3 +499,21 @@ fn inspect_searches_several_archive_paths() {
     let both_forms = "expected `inspect <PATH>... <ASSET>`, or `--game";
     assert!(stderr.contains(both_forms), "{stderr}");
 }
+
+/// `--path` drills into the export `--export` selects, not the package.
+#[test]
+fn inspect_path_drills_into_the_selected_export() {
+    let pak = fixture_path("real_v8b_uasset.pak");
+    let args: [&std::ffi::OsStr; 7] = [
+        "inspect".as_ref(),
+        pak.as_os_str(),
+        "Game/Maps/Demo.uasset".as_ref(),
+        "--export".as_ref(),
+        "0".as_ref(),
+        "--path".as_ref(),
+        "object_name".as_ref(),
+    ];
+    let out = common::json_run(&args).success();
+    let name: serde_json::Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    assert!(name.is_string(), "{name}");
+}
