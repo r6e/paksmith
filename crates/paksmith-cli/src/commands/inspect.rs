@@ -1,4 +1,4 @@
-//! `paksmith inspect [pak] <asset>` — or `inspect <asset>` with a
+//! `paksmith inspect [PATH]... <ASSET>` — or `inspect <ASSET>` with a
 //! `--game`/`--detect` profile supplying the archives — dump a uasset's parsed
 //! shape as JSON.
 //!
@@ -26,30 +26,27 @@ use std::path::PathBuf;
 
 use clap::Args;
 
-use paksmith_core::AesKey;
 use paksmith_core::asset::Package;
+use paksmith_core::{AesKey, PaksmithError};
 
 use crate::archive_set::Selectors;
 use crate::output::OutputFormat;
 
 #[derive(Args)]
+#[command(override_usage = "paksmith inspect [OPTIONS] [PATH]... <ASSET>")]
 pub(crate) struct InspectArgs {
-    // Clap cannot put an optional positional before a required one, so
-    // the single positional does double duty (the `git diff
-    // [commit] [path]` pattern) — arity picks the reading.
-    /// Path to the .pak file — or, when this is the only positional and
-    /// `--game`/`--detect` selects a profile with `pak_paths`, the
-    /// asset's path inside its archive, without the root its mount point
-    /// names, as for ASSET: the asset is then located across the
-    /// profile's archives (ambiguity is an error).
-    #[arg(value_name = "PAK|ASSET")]
-    pub(crate) pak_or_asset: String,
-    /// Path of the asset inside the archive, without the root its mount
-    /// point names: `Content/A.uasset`, not the `Game/Content/A.uasset`
-    /// `list` prints for an archive mounting at `../../../Game/`. Omit it
-    /// to use the profile-paks form (single positional = the asset).
-    #[arg(value_name = "ASSET")]
-    pub(crate) asset: Option<String>,
+    // One positional takes every value so a flag may stand between the
+    // archive paths and the asset; `[PATH]... <ASSET>` as two positionals
+    // would bind a path followed by a flag to ASSET.
+    /// Paths to .pak files, then ASSET, the asset's path inside its
+    /// archive without the root its mount point names: `Content/A.uasset`,
+    /// not the `Game/Content/A.uasset` `list` prints for an archive
+    /// mounting at `../../../Game/`. Give ASSET alone to search the
+    /// archives of the profile `--game`/`--detect` selects. Several paths
+    /// are searched for the asset as a profile's archives are: one must
+    /// hold it, and several holding it is an error.
+    #[arg(value_name = "PATH|ASSET", required = true, num_args = 1..)]
+    pub(crate) inputs: Vec<PathBuf>,
     /// Optional `.usmap` mappings file. Required for assets whose
     /// `PKG_UnversionedProperties` flag is set (UE 4.25+ cooked
     /// content; common in both UE4 and UE5 shipping games).
@@ -88,25 +85,28 @@ pub(crate) fn run(
         game,
         detect,
     } = selectors;
-    // Two positionals = pak + asset (pre-#655 shape, byte-identical
-    // behavior); one positional = the asset, sourced via profile paks.
-    let (explicit_pak, asset): (Option<PathBuf>, &str) = match args.asset.as_deref() {
-        Some(a) => (Some(PathBuf::from(&args.pak_or_asset)), a),
-        None => (None, args.pak_or_asset.as_str()),
+    let Some((asset, paths)) = args.inputs.split_last() else {
+        unreachable!("clap requires one value");
     };
+    let asset = asset
+        .to_str()
+        .ok_or_else(|| PaksmithError::InvalidArgument {
+            arg: "ASSET",
+            reason: "not valid UTF-8".to_owned(),
+        })?;
     // The classic forgot-the-asset slip (`paksmith inspect Foo.pak`)
     // would otherwise surface core's "no pak path given" message —
     // confusing, since the user DID type a path (it was read as the
     // asset). Name both forms instead.
-    if explicit_pak.is_none() && game.is_none() && detect.is_none() {
-        return Err(paksmith_core::PaksmithError::InvalidArgument {
-            arg: "PAK|ASSET",
-            reason: "expected `inspect <PAK> <ASSET>`, or `--game <ID>`/`--detect <DIR>` \
+    if paths.is_empty() && game.is_none() && detect.is_none() {
+        return Err(PaksmithError::InvalidArgument {
+            arg: "PATH|ASSET",
+            reason: "expected `inspect <PATH>... <ASSET>`, or `--game <ID>`/`--detect <DIR>` \
                      with `inspect <ASSET>` to search a profile's archives"
                 .to_string(),
         });
     }
-    let sources = crate::profile_paks::resolve_pak_sources(explicit_pak.as_slice(), game, detect)?;
+    let sources = crate::profile_paks::resolve_pak_sources(paths, game, detect)?;
     let pak = select_containing_pak(sources, asset, aes_key, game, detect)?;
     let ctx = crate::key_resolve::resolve_pak_context(&pak, aes_key, game, detect)?;
     let usmap = crate::mappings_resolve::resolve_usmap(
@@ -123,11 +123,11 @@ pub(crate) fn run(
     crate::inspect::emit(&pkg, args, format, quiet)
 }
 
-/// The single archive containing `asset`. One source (an explicit pak
-/// path) passes through untouched — the subsequent read reports a
-/// missing asset exactly as pre-#655. Across a profile's archives the
+/// The single archive containing `asset`. One source (one archive path)
+/// passes through untouched — the subsequent read reports a
+/// missing asset exactly as pre-#655. Across several archives the
 /// policy is fail-closed: found in none is `EntryNotFound`, found in
-/// several is an error naming them (pass an explicit path to pick one).
+/// several is an error naming them (pass one archive path to pick one).
 fn select_containing_pak(
     mut sources: Vec<PathBuf>,
     asset: &str,
@@ -154,9 +154,66 @@ fn select_containing_pak(
         _ => Err(paksmith_core::PaksmithError::InvalidArgument {
             arg: "asset",
             reason: format!(
-                "`{asset}` exists in multiple archives ({}); pass an explicit pak path",
+                "`{asset}` exists in multiple archives ({}); pass one archive path",
                 crate::profile_paks::join_display(&containing)
             ),
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use clap::Parser;
+
+    use crate::commands::Command;
+
+    /// The archive paths and the asset `inspect` parses from `args`.
+    fn parse(args: &[&str]) -> Result<(Vec<PathBuf>, String), clap::Error> {
+        let command_line = ["paksmith", "inspect"].iter().chain(args);
+        match crate::Cli::try_parse_from(command_line)?.command {
+            Command::Inspect(a) => {
+                let (asset, paths) = a.inputs.split_last().unwrap();
+                Ok((paths.to_vec(), asset.to_str().unwrap().to_owned()))
+            }
+            _ => unreachable!("parsed as inspect"),
+        }
+    }
+
+    fn paths(names: &[&str]) -> Vec<PathBuf> {
+        names.iter().map(PathBuf::from).collect()
+    }
+
+    /// One argument is the asset; any before the last are archive paths,
+    /// with flags before, between or after them.
+    #[test]
+    fn the_last_positional_is_the_asset() {
+        let asset = "Game/A.uasset".to_owned();
+        assert_eq!(parse(&["Game/A.uasset"]).unwrap(), (vec![], asset.clone()));
+        let one = (paths(&["a.pak"]), asset.clone());
+        assert_eq!(parse(&["a.pak", "Game/A.uasset"]).unwrap(), one);
+        let flags_after = [
+            "a.pak",
+            "Game/A.uasset",
+            "--mappings",
+            "m",
+            "--format",
+            "json",
+        ];
+        assert_eq!(parse(&flags_after).unwrap(), one);
+        assert_eq!(
+            parse(&["--mappings", "m", "a.pak", "Game/A.uasset"]).unwrap(),
+            one
+        );
+        let two = (paths(&["a.pak", "b.pak"]), asset.clone());
+        assert_eq!(parse(&["a.pak", "b.pak", "Game/A.uasset"]).unwrap(), two);
+        assert_eq!(
+            parse(&["Game/A.uasset", "--game", "hero"]).unwrap(),
+            (vec![], asset)
+        );
+        let between = ["a.pak", "--mappings", "m", "Game/A.uasset"];
+        assert_eq!(parse(&between).unwrap(), one);
+        assert!(parse(&[]).is_err());
     }
 }

@@ -402,10 +402,13 @@ surface their typed export data.
 cargo run -p paksmith-cli -- inspect path/to/archive.pak Content/Maps/Demo.uasset
 ```
 
-The asset is named by its path inside the archive, without the root its
-mount point names, also when a profile's archives are searched for it
-(`--game hero inspect Content/A.uasset`): under `../../../Game/` that is
-`Content/A.uasset`, not the `Game/Content/A.uasset` that `list` prints.
+The last argument is the asset, and any before it are archive paths. The
+asset is named by its path inside the archive, without the root its
+mount point names, also when several archive paths or a profile's archives
+are searched for it (`--game hero inspect Content/A.uasset`): under
+`../../../Game/` that is `Content/A.uasset`, not the `Game/Content/A.uasset`
+that `list` prints. A search fails unless exactly one archive holds the
+asset.
 
 ## Testing
 

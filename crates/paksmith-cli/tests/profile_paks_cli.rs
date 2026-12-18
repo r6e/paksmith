@@ -329,7 +329,9 @@ fn inspect_ambiguous_asset_across_profile_paks_is_an_error() {
         .code(2);
     let stderr = String::from_utf8(out.get_output().stderr.clone()).unwrap();
     assert!(
-        stderr.contains("multiple archives") && stderr.contains("a.pak"),
+        stderr.contains("multiple archives")
+            && stderr.contains("a.pak")
+            && stderr.contains("pass one archive path"),
         "ambiguity error names the archives: {stderr}"
     );
 }
@@ -376,7 +378,8 @@ fn inspect_asset_absent_from_every_profile_archive_is_not_found() {
         .code(2);
     let stderr = String::from_utf8(out.get_output().stderr.clone()).unwrap();
     assert!(
-        stderr.contains("Game/Maps/Absent.uasset") && !stderr.contains("multiple archives"),
+        stderr.starts_with("paksmith: error: entry not found")
+            && stderr.contains("Game/Maps/Absent.uasset"),
         "absent asset is not-found, never ambiguity: {stderr}"
     );
 }
