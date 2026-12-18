@@ -68,6 +68,17 @@ pub(crate) fn resolve_usmap(
     Ok(usmap.map(Arc::new))
 }
 
+/// A run's usmap: [`resolve_usmap`] of `explicit` over `profile`, with
+/// `game` naming the flag that selected the profile, as
+/// [`mappings_selector`] does.
+pub(crate) fn run_usmap(
+    explicit: Option<&Path>,
+    profile: Option<&MappingsSource>,
+    game: Option<&str>,
+) -> paksmith_core::Result<Option<Arc<Usmap>>> {
+    resolve_usmap(explicit, profile, mappings_selector(game))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

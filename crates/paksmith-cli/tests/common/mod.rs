@@ -370,6 +370,20 @@ pub fn json_run(args: &[&std::ffi::OsStr]) -> assert_cmd::assert::Assert {
     paksmith_json(cfg.path()).args(args).assert()
 }
 
+/// Each non-empty line of `stderr`, which under `--log-json` must all be
+/// JSON records.
+pub fn log_json_records(stderr: &[u8]) -> Vec<serde_json::Value> {
+    std::str::from_utf8(stderr)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| {
+            serde_json::from_str(l)
+                .unwrap_or_else(|e| panic!("non-JSON stderr line under --log-json: {e}; {l:?}"))
+        })
+        .collect()
+}
+
 /// The JSON document of a run, which must have exited `code`.
 pub fn doc(assert: assert_cmd::assert::Assert, code: i32) -> serde_json::Value {
     serde_json::from_slice(&assert.code(code).get_output().stdout).unwrap()

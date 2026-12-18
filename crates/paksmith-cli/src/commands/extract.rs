@@ -10,9 +10,10 @@ use paksmith_core::PaksmithError;
 use paksmith_core::container::LooseOptions;
 use paksmith_core::export::HandlerRegistry;
 
-use crate::archive_set::{Inputs, Mode, Selectors, SetArgs, UsmapResult};
+use crate::archive_set::{Inputs, Mode, Selectors, SetArgs, mount_sources};
 use crate::extract::summary::ExtractSummary;
 use crate::extract::{ExtractConfig, ExtractJob};
+use crate::mappings_resolve::run_usmap;
 use crate::output::OutputFormat;
 
 // Re-export the format enums so other modules (tests, etc.) can reach them via
@@ -153,7 +154,7 @@ pub(crate) fn run(
         &extract_open_options(),
         &extract_loose_options(),
         quiet,
-        |profile| extract_usmap(args.mappings.as_deref(), profile, selectors.game),
+        |profile| run_usmap(args.mappings.as_deref(), profile, selectors.game),
     )?;
     let winning = opened
         .set
@@ -229,12 +230,7 @@ pub(crate) fn run(
     // `--loose` root always makes, labels the summary with every archive
     // and loose root that mounted and carries the machine-readable
     // `sources` array.
-    let mounted: Vec<PathBuf> = opened
-        .set
-        .mounts()
-        .iter()
-        .map(|m| m.source().to_path_buf())
-        .collect();
+    let mounted = mount_sources(&opened.set);
     let mut summary = ExtractSummary::from_outcomes(
         crate::profile_paks::join_display(&mounted),
         cfg.output_dir().display().to_string(),
@@ -267,20 +263,6 @@ fn extract_loose_options() -> LooseOptions {
 /// an archive is read under its read budget (#848).
 fn extract_open_options() -> paksmith_core::container::OpenOptions {
     paksmith_core::container::OpenOptions::new().with_read_budget()
-}
-
-/// The run's usmap: `--mappings` over the profile's `mappings`, with
-/// `game` naming the flag that selected the profile.
-fn extract_usmap(
-    mappings_arg: Option<&std::path::Path>,
-    profile: Option<&paksmith_core::MappingsSource>,
-    game: Option<&str>,
-) -> UsmapResult {
-    crate::mappings_resolve::resolve_usmap(
-        mappings_arg,
-        profile,
-        crate::mappings_resolve::mappings_selector(game),
-    )
 }
 
 /// Whether the extract progress bar draws: stderr must be a real TTY
