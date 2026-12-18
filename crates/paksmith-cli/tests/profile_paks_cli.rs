@@ -311,10 +311,10 @@ fn inspect_locates_an_asset_only_the_second_profile_pak_holds() {
     assert!(doc.get("summary").is_some(), "{doc}");
 }
 
+/// An asset in several archives is read from the one mounted last, which
+/// the document names.
 #[test]
-fn inspect_ambiguous_asset_across_profile_paks_is_an_error() {
-    // The same archive under two names -> the asset exists in both ->
-    // fail-closed with both archives named.
+fn inspect_serves_the_later_archives_copy() {
     let cfg = tempdir().unwrap();
     let install = tempdir().unwrap();
     let paks = install.path().join("Paks");
@@ -324,15 +324,14 @@ fn inspect_ambiguous_asset_across_profile_paks_is_an_error() {
     add_pak_path_profile(cfg.path(), "hero", &paks.join("*.pak").to_string_lossy());
     let out = paksmith(cfg.path())
         .args(["--game", "hero", "inspect", "Game/Maps/Demo.uasset"])
+        .args(["--format", "json"])
         .assert()
-        .failure()
-        .code(2);
-    let stderr = String::from_utf8(out.get_output().stderr.clone()).unwrap();
-    assert!(
-        stderr.contains("multiple archives")
-            && stderr.contains("a.pak")
-            && stderr.contains("pass one archive path"),
-        "ambiguity error names the archives: {stderr}"
+        .success();
+    let doc: serde_json::Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    assert_eq!(
+        doc["archive"].as_str(),
+        paks.join("b.pak").to_str(),
+        "{doc}"
     );
 }
 
@@ -366,9 +365,6 @@ fn extract_over_profile_paks_merges_summary() {
 
 #[test]
 fn inspect_asset_absent_from_every_profile_archive_is_not_found() {
-    // Kills `delete match arm 0` in select_containing_pak: zero
-    // containing archives must surface EntryNotFound, not fall through
-    // to the multiple-archives ambiguity error.
     let cfg = tempdir().unwrap();
     let _install = seeded_install(cfg.path());
     let out = paksmith(cfg.path())
@@ -380,7 +376,7 @@ fn inspect_asset_absent_from_every_profile_archive_is_not_found() {
     assert!(
         stderr.starts_with("paksmith: error: entry not found")
             && stderr.contains("Game/Maps/Absent.uasset"),
-        "absent asset is not-found, never ambiguity: {stderr}"
+        "absent asset is not found: {stderr}"
     );
 }
 

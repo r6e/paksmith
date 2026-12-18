@@ -66,7 +66,7 @@ impl Command {
         };
         match self {
             Self::List(args) => list::run(args, format, selectors, quiet),
-            Self::Inspect(args) => inspect::run(args, format, selectors, quiet).map(|()| 0),
+            Self::Inspect(args) => inspect::run(args, format, selectors, quiet),
             Self::Extract(args) => extract::run(args, format, selectors, quiet),
             Self::Search(args) => search::run(args, format, selectors, quiet),
             Self::Verify(args) => verify::run(args, format, selectors, quiet),

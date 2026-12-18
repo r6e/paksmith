@@ -26,10 +26,12 @@ use std::path::PathBuf;
 
 use clap::Args;
 
+use paksmith_core::PaksmithError;
 use paksmith_core::asset::Package;
-use paksmith_core::{AesKey, PaksmithError};
+use paksmith_core::container::{LooseOptions, OpenOptions};
 
-use crate::archive_set::Selectors;
+use crate::archive_set::{Inputs, Mode, Selectors, SetArgs};
+use crate::mappings_resolve::run_usmap;
 use crate::output::OutputFormat;
 
 #[derive(Args)]
@@ -38,13 +40,14 @@ pub(crate) struct InspectArgs {
     // One positional takes every value so a flag may stand between the
     // archive paths and the asset; `[PATH]... <ASSET>` as two positionals
     // would bind a path followed by a flag to ASSET.
-    /// Paths to .pak files, then ASSET, the asset's path inside its
-    /// archive without the root its mount point names: `Content/A.uasset`,
-    /// not the `Game/Content/A.uasset` `list` prints for an archive
-    /// mounting at `../../../Game/`. Give ASSET alone to search the
-    /// archives of the profile `--game`/`--detect` selects. Several paths
-    /// are searched for the asset as a profile's archives are: one must
-    /// hold it, and several holding it is an error.
+    /// Archive paths, then ASSET, the asset's path under the root its
+    /// archive's mount point names, as `list` prints it:
+    /// `Game/Content/A.uasset` for `Content/A.uasset` in an archive
+    /// mounting at `../../../Game/`. Archive paths and directories are read
+    /// as `list` reads them; give ASSET alone to search the archives of the
+    /// profile `--game`/`--detect` selects. In a set, the archive mounted
+    /// last serves the asset, the document's `archive` names it, and an
+    /// archive that won't open is left out under `skipped` with exit 1.
     #[arg(value_name = "PATH|ASSET", required = true, num_args = 1..)]
     pub(crate) inputs: Vec<PathBuf>,
     /// Optional `.usmap` mappings file. Required for assets whose
@@ -56,35 +59,35 @@ pub(crate) struct InspectArgs {
     pub(crate) mappings: Option<PathBuf>,
     /// Emit only the value at this dotted path (e.g. `summary.guid`,
     /// `exports.0.asset`). Implies structured output; cannot combine with
-    /// `--format table`.
+    /// `--format table`. Prints only the value it drills to, so the run's
+    /// `skipped`, `mount_fallbacks` and `discovery_skipped` records show
+    /// only when the path names them; a skipped archive still makes the
+    /// run exit 1.
     #[arg(long, value_name = "DOTTED")]
     pub(crate) path: Option<String>,
     /// Emit only a single export: a numeric export-table index, or an export
     /// object name. Errors on an unknown/ambiguous name or out-of-range index.
     #[arg(long, value_name = "IDX|NAME")]
     pub(crate) export: Option<String>,
+
+    #[command(flatten)]
+    pub(crate) set: SetArgs,
 }
 
 /// Run the `inspect` subcommand.
 ///
-/// Resolves the pak-open context (key + the profile's parse inputs:
-/// mappings source and engine version), loads the effective usmap
-/// (explicit `--mappings` wins — see
-/// [`crate::mappings_resolve`]), parses the package, then
-/// delegates all output assembly — format resolution, `--export`
-/// selection, `--path` drilling, and the `--format table` human tree
-/// view — to [`crate::inspect::emit`].
+/// Opens the archives as `list` does, with the run's usmap (explicit
+/// `--mappings` wins, see [`crate::mappings_resolve`]), parses the asset
+/// from the archive that serves it, its companions falling back across
+/// the set, then delegates all output assembly to [`crate::inspect::emit`].
+/// Returns 1 when an archive may be missing from the run, else 0.
 pub(crate) fn run(
     args: &InspectArgs,
     format: OutputFormat,
     selectors: Selectors<'_>,
     quiet: bool,
-) -> paksmith_core::Result<()> {
-    let Selectors {
-        aes_key,
-        game,
-        detect,
-    } = selectors;
+) -> paksmith_core::Result<u8> {
+    let Selectors { game, detect, .. } = selectors;
     let Some((asset, paths)) = args.inputs.split_last() else {
         unreachable!("clap requires one value");
     };
@@ -106,59 +109,31 @@ pub(crate) fn run(
                 .to_string(),
         });
     }
-    let sources = crate::profile_paks::resolve_pak_sources(paths, game, detect)?;
-    let pak = select_containing_pak(sources, asset, aes_key, game, detect)?;
-    let ctx = crate::key_resolve::resolve_pak_context(&pak, aes_key, game, detect)?;
-    let usmap = crate::mappings_resolve::resolve_usmap(
-        args.mappings.as_deref(),
-        ctx.mappings.as_ref(),
-        crate::mappings_resolve::mappings_selector(game),
+    let inputs = Inputs {
+        positionals: paths,
+        set: &args.set,
+        selectors,
+    };
+    let opened = inputs.open(
+        &OpenOptions::new(),
+        &LooseOptions::new(),
+        quiet,
+        |profile| run_usmap(args.mappings.as_deref(), profile, game),
     )?;
-    let reader = paksmith_core::container::open(&pak, ctx.key.as_ref())?;
-    // #656: the profile's declared engine version rides along, so gates
-    // the wire leaves ambiguous (UE 5.2 vs 5.3 `bSerializeMipData`)
-    // resolve the way the selected game actually serializes.
-    let inputs = ctx.parse_inputs(usmap);
-    let pkg = Package::read_from_reader_with(&reader, asset, &inputs.read_options())?;
-    crate::inspect::emit(&pkg, args, format, quiet)
-}
-
-/// The single archive containing `asset`. One source (one archive path)
-/// passes through untouched — the subsequent read reports a
-/// missing asset exactly as pre-#655. Across several archives the
-/// policy is fail-closed: found in none is `EntryNotFound`, found in
-/// several is an error naming them (pass one archive path to pick one).
-fn select_containing_pak(
-    mut sources: Vec<PathBuf>,
-    asset: &str,
-    aes_key: Option<&AesKey>,
-    game: Option<&str>,
-    detect: Option<&std::path::Path>,
-) -> paksmith_core::Result<PathBuf> {
-    if sources.len() == 1 {
-        return Ok(sources.remove(0));
-    }
-    let mut containing = Vec::new();
-    for pak in sources {
-        let key = crate::key_resolve::resolve_pak_key(&pak, aes_key, game, detect)?;
-        let reader = paksmith_core::container::open(&pak, key.as_ref())?;
-        if reader.entry_metadata(asset)?.is_some() {
-            containing.push(pak);
-        }
-    }
-    match containing.len() {
-        1 => Ok(containing.remove(0)),
-        0 => Err(paksmith_core::PaksmithError::EntryNotFound {
-            path: asset.to_string(),
-        }),
-        _ => Err(paksmith_core::PaksmithError::InvalidArgument {
-            arg: "asset",
-            reason: format!(
-                "`{asset}` exists in multiple archives ({}); pass one archive path",
-                crate::profile_paks::join_display(&containing)
-            ),
-        }),
-    }
+    let Some(resolved) = opened.set.resolve(asset)? else {
+        let path = asset.to_owned();
+        return Err(PaksmithError::EntryNotFound { path });
+    };
+    let owner = resolved.mount();
+    let options = opened.inputs.read_options();
+    let pkg = Package::read_from_mounted_with(&opened.set, owner, asset, &options)?;
+    let archive = (opened.mode == Mode::Set).then(|| owner.source().display().to_string());
+    let envelope = crate::inspect::Envelope {
+        archive: archive.as_deref(),
+        notices: &opened.notices,
+    };
+    crate::inspect::emit(&pkg, args, format, quiet, &envelope)?;
+    Ok(u8::from(opened.notices.incomplete()))
 }
 
 #[cfg(test)]

@@ -166,7 +166,7 @@ run.
 Several archive paths are read the same way, as one set in UE patch order
 whatever order they are given in; a path given twice, spelled the same, is
 read once. With `--game` or `--detect` the profile then supplies keys only,
-and for `extract` mappings and the engine version too:
+and for `extract` and `inspect` mappings and the engine version too:
 
 ```sh
 cargo run -p paksmith-cli -- list Paks/pakchunk0.pak Paks/pakchunk0_P.pak
@@ -218,7 +218,13 @@ skipped archive's paths are served by the other archives, so a skipped patch
 can mean older data: pass `--fail-fast` to fail the run on the first archive
 that won't open instead, as one archive path given alone, without `--loose`,
 always does, and to fail on an archive the profile has no key for even when
-its index isn't encrypted. `inspect` still fails on such an archive.
+its index isn't encrypted. `inspect` over a set leaves an archive that won't
+open out the same way, under its document's `skipped`, and exits 1; an
+archive the profile has no key for mounts as it does for `extract`, and when
+it serves the asset from encrypted entries the read fails rather than falling
+back to another archive's copy. `inspect --path` prints only the value it
+drills to, so these records show only when it names them, as `--path
+skipped` does, and otherwise exit 1 alone reports a skipped archive.
 
 Each archive's entries sit under the virtual root its mount point names, in
 `list` and `search` rows, `--filter`, `--regex`, and `extract`'s summary and
@@ -230,9 +236,12 @@ raw paths: it is logged as a warning and recorded under `mount_fallbacks`
 `MOUNT FALLBACK` table line, which `--quiet` keeps. The exit code is
 unchanged. Under any root, `extract` refuses an entry whose own path starts
 with `/`, `\` or a drive prefix such as `C:`, or names no file (empty, or
-only `.` segments). `inspect` still takes the entry's path inside the archive,
-`Content/A.uasset` here, rather than the path `list` prints. Because paths
+only `.` segments). `inspect` takes the path `list` prints,
+`Game/Content/A.uasset` here. Because paths
 moved, the `schema_version` of `list`, `search` and `extract` JSON is 2.
+`inspect`'s stays 1: its `asset_path` echoes the asset path the caller
+passed, so no command line silently changes meaning, and the keys it gains
+over a set are additive.
 
 `paksmith list` auto-detects whether stdout is a terminal — emits a human-readable
 table (with color; set `NO_COLOR` to disable) interactively, JSON when piped or
@@ -399,16 +408,18 @@ classes (textures, meshes, data tables, sound waves) additionally
 surface their typed export data.
 
 ```sh
-cargo run -p paksmith-cli -- inspect path/to/archive.pak Content/Maps/Demo.uasset
+cargo run -p paksmith-cli -- inspect path/to/archive.pak Game/Maps/Demo.uasset
 ```
 
-The last argument is the asset, and any before it are archive paths. The
-asset is named by its path inside the archive, without the root its
-mount point names, also when several archive paths or a profile's archives
-are searched for it (`--game hero inspect Content/A.uasset`): under
-`../../../Game/` that is `Content/A.uasset`, not the `Game/Content/A.uasset`
-that `list` prints. A search fails unless exactly one archive holds the
-asset.
+The last argument is the asset, named by the path `list` prints, under the
+root its archive's mount point names: under `../../../Game/` the entry
+`Content/A.uasset` is `Game/Content/A.uasset`. Any arguments before it are
+archive paths or directories, read as a set as `list` reads them, and with
+none `--game`/`--detect` supplies a profile's archives
+(`--game hero inspect Game/Content/A.uasset`). In a set the archive mounted
+last that holds the asset serves it, its `.uexp` and bulk companions coming
+from another archive when it holds none, and the document's additive
+`archive` key names it. One archive path's document has no `archive` key.
 
 ## Testing
 
