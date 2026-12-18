@@ -424,6 +424,13 @@ from another archive when it holds none, and the document's additive
 `archive` key names it (the table's `pak:` line). A loose file's `archive`
 and `pak:` line name its `--loose` `DIR`, as `list`'s rows do. One archive
 path's document has no `archive` key.
+`--archive NAME|PATH` reads the asset from another archive of the set: the
+one whose path is `PATH` as the run spells it, or else the one whose file
+name is `NAME` exactly. Its companions still come from the rest of the set.
+A name no archive has, or that two share, fails the run with a list of the
+archives, and one naming only an archive the run left out fails with the
+reason it was left out; a name a mounted and a left-out archive share counts
+as two.
 
 ## Testing
 

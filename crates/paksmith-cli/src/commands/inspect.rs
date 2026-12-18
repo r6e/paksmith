@@ -23,15 +23,17 @@
 //! `mappings_resolve`).
 
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::Args;
 
 use paksmith_core::PaksmithError;
 use paksmith_core::asset::Package;
-use paksmith_core::container::{LooseOptions, OpenOptions};
+use paksmith_core::container::{LooseOptions, Mount, OpenOptions};
 
-use crate::archive_set::{Inputs, Mode, OpenedSet, Selectors, SetArgs};
+use crate::archive_set::{
+    Inputs, Mode, OpenedSet, Selectors, SetArgs, SkippedRecord, mount_sources,
+};
 use crate::mappings_resolve::run_usmap;
 use crate::output::{OutputFormat, log_json, write_notices};
 
@@ -44,11 +46,12 @@ pub(crate) struct InspectArgs {
     /// Archive paths, then ASSET, the asset's path under the root its
     /// archive's mount point names, as `list` prints it:
     /// `Game/Content/A.uasset` for `Content/A.uasset` in an archive
-    /// mounting at `../../../Game/`. Archive paths and directories are read
-    /// as `list` reads them; give ASSET alone to search the archives of the
-    /// profile `--game`/`--detect` selects. In a set, the archive mounted
-    /// last serves the asset, the document's `archive` names it, and an
-    /// archive that won't open is left out under `skipped` with exit 1.
+    /// mounting at `../../../Game/`. Archive paths and directories are
+    /// read as `list` reads them; give ASSET alone to search the archives
+    /// of the profile `--game`/`--detect` selects. In a set, the archive
+    /// mounted last serves the asset, or the one `--archive` names; the
+    /// document's `archive` names it. An archive that won't open is left
+    /// out under `skipped`, with exit 1.
     #[arg(value_name = "PATH|ASSET", required = true, num_args = 1..)]
     pub(crate) inputs: Vec<PathBuf>,
     /// Optional `.usmap` mappings file. Required for assets whose
@@ -70,6 +73,14 @@ pub(crate) struct InspectArgs {
     /// object name. Errors on an unknown/ambiguous name or out-of-range index.
     #[arg(long, value_name = "IDX|NAME")]
     pub(crate) export: Option<String>,
+    /// Read the asset from this archive rather than the one mounted last:
+    /// the archive whose path is PATH as the run spells it, unresolved, or
+    /// else the one whose file name is NAME exactly. Its `.uexp` and bulk
+    /// companions still come from another archive when it holds none. A
+    /// NAME no archive has, or that two share, or an archive left out, is
+    /// an error naming the archives or why it was left out.
+    #[arg(long, value_name = "NAME|PATH")]
+    pub(crate) archive: Option<PathBuf>,
 
     #[command(flatten)]
     pub(crate) set: SetArgs,
@@ -134,7 +145,8 @@ pub(crate) fn run(
     Ok(u8::from(opened.notices.incomplete()))
 }
 
-/// Parse the asset from the archive that serves it and emit it.
+/// Parse the asset from the archive `--archive` names, or else the one
+/// that serves it, and emit it.
 fn show(
     opened: &OpenedSet,
     asset: &str,
@@ -142,11 +154,10 @@ fn show(
     format: OutputFormat,
     quiet: bool,
 ) -> paksmith_core::Result<()> {
-    let Some(resolved) = opened.set.resolve(asset)? else {
-        let path = asset.to_owned();
-        return Err(PaksmithError::EntryNotFound { path });
+    let owner = match args.archive.as_deref() {
+        Some(wanted) => named_mount(opened, wanted)?,
+        None => winning_mount(opened, asset)?,
     };
-    let owner = resolved.mount();
     let options = opened.inputs.read_options();
     let pkg = Package::read_from_mounted_with(&opened.set, owner, asset, &options)?;
     let archive = (opened.mode == Mode::Set).then(|| owner.source().display().to_string());
@@ -155,6 +166,67 @@ fn show(
         notices: &opened.notices,
     };
     crate::inspect::emit(&pkg, args, format, quiet, &envelope)
+}
+
+/// The mount of `opened` that serves `asset`.
+///
+/// # Errors
+///
+/// `EntryNotFound` when no mount holds it, and
+/// [`paksmith_core::container::MountedSet::resolve`]'s.
+fn winning_mount<'s>(opened: &'s OpenedSet, asset: &str) -> paksmith_core::Result<&'s Mount> {
+    let Some(resolved) = opened.set.resolve(asset)? else {
+        let path = asset.to_owned();
+        return Err(PaksmithError::EntryNotFound { path });
+    };
+    Ok(resolved.mount())
+}
+
+/// The mount of `opened` whose source is `wanted`, or else the one whose
+/// source's file name is `wanted`.
+///
+/// # Errors
+///
+/// `InvalidArgument` on `--archive` naming the skip when `wanted` names only
+/// an archive the run left out, and otherwise listing the archives when
+/// none or several match.
+fn named_mount<'s>(opened: &'s OpenedSet, wanted: &Path) -> paksmith_core::Result<&'s Mount> {
+    let mounts = opened.set.mounts();
+    if let Some(mount) = mounts.iter().find(|m| m.source() == wanted) {
+        return Ok(mount);
+    }
+    let invalid = |reason| PaksmithError::InvalidArgument {
+        arg: "--archive",
+        reason,
+    };
+    let left_out = |s: &SkippedRecord| {
+        let reason = format!("`{}` was left out: {}: {}", s.archive, s.reason, s.error);
+        Err(invalid(reason))
+    };
+    let skips = &opened.notices.skipped;
+    if let Some(s) = skips.iter().find(|s| Path::new(&s.archive) == wanted) {
+        return left_out(s);
+    }
+    let named = |path: &Path| path.file_name() == Some(wanted.as_os_str());
+    let matched: Vec<&Mount> = mounts.iter().filter(|m| named(m.source())).collect();
+    let skipped: Vec<_> = skips
+        .iter()
+        .filter(|s| named(Path::new(&s.archive)))
+        .collect();
+    let how_many = match (&matched[..], &skipped[..]) {
+        ([mount], []) => return Ok(mount),
+        ([], [s]) => return left_out(s),
+        ([], []) => "none",
+        _ => "several",
+    };
+    let mut archives = mount_sources(&opened.set);
+    archives.extend(skipped.iter().map(|s| PathBuf::from(&s.archive)));
+    let archives = crate::profile_paks::join_display(&archives);
+    let reason = format!(
+        "`{}` names {how_many} of the archives: {archives}",
+        wanted.display()
+    );
+    Err(invalid(reason))
 }
 
 #[cfg(test)]
