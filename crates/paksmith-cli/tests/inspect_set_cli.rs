@@ -2,26 +2,67 @@
 #![allow(missing_docs)]
 
 use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
 
 use paksmith_core::testing::uasset::{build_minimal_ue4_27, build_minimal_ue4_27_split};
-use tempfile::tempdir;
+use tempfile::{TempDir, tempdir};
 
 mod common;
 use common::{
-    aliased_v5_pak, aliased_v5_pak_at, distinct_v5_pak, doc, file_names, json_run, write_file,
+    aliased_v5_pak, aliased_v5_pak_at, distinct_v5_pak, doc, file_names, json_run,
+    log_json_records, paksmith_table, write_file,
 };
 
 const ASSET: &str = "Content/A.uasset";
+
+/// An archive holding a package at `entry`.
+fn holder(entry: &str) -> Vec<u8> {
+    aliased_v5_pak(&[entry], &build_minimal_ue4_27().bytes)
+}
+
+/// An archive holding a split package's `.uasset` at [`ASSET`] and its
+/// `.uexp`.
+fn with_uexp() -> Vec<u8> {
+    let (uasset, uexp) = build_minimal_ue4_27_split();
+    distinct_v5_pak(&[(ASSET, &uasset), ("Content/A.uexp", &uexp)])
+}
+
+/// An archive holding only [`with_uexp`]'s `.uasset`.
+fn uasset_only() -> Vec<u8> {
+    let (uasset, _) = build_minimal_ue4_27_split();
+    distinct_v5_pak(&[(ASSET, &uasset)])
+}
+
+/// `a.pak`, a [`holder`], and `b.pak`, which won't open.
+fn good_and_unopenable() -> (TempDir, PathBuf, PathBuf) {
+    let dir = tempdir().unwrap();
+    let good = write_file(dir.path(), "a.pak", &holder(ASSET));
+    let bad = write_file(dir.path(), "b.pak", b"not a pak");
+    (dir, good, bad)
+}
+
+/// A [`holder`] in `dir` named with ESC, a bidi override and a newline.
+#[cfg(unix)]
+fn hostile_holder(dir: &Path) -> PathBuf {
+    write_file(dir, "a\u{1b}[2J\u{202E}\nx.pak", &holder(ASSET))
+}
+
+fn stderr_of(run: &assert_cmd::assert::Assert) -> String {
+    String::from_utf8_lossy(&run.get_output().stderr).into_owned()
+}
+
+/// The start of the `SKIPPED` line for `bad`.
+fn skipped_line(bad: &Path) -> String {
+    format!("SKIPPED {}: ", bad.display())
+}
 
 /// A patch holding only a package's `.uasset` serves it, with the base's
 /// `.uexp`, and the document names the patch.
 #[test]
 fn a_patch_uasset_inspects_with_the_base_uexp() {
     let dir = tempdir().unwrap();
-    let (uasset, uexp) = build_minimal_ue4_27_split();
-    let pair = distinct_v5_pak(&[(ASSET, &uasset), ("Content/A.uexp", &uexp)]);
-    let base = write_file(dir.path(), "b.pak", &pair);
-    let patch = write_file(dir.path(), "a_P.pak", &distinct_v5_pak(&[(ASSET, &uasset)]));
+    let base = write_file(dir.path(), "b.pak", &with_uexp());
+    let patch = write_file(dir.path(), "a_P.pak", &uasset_only());
     let args = [
         "inspect".as_ref(),
         patch.as_os_str(),
@@ -45,23 +86,20 @@ fn one_archive_takes_the_virtual_path() {
     let doc = doc(run("Game/Content/A.uasset"), 0);
     assert!(doc.get("archive").is_none(), "{doc}");
     assert_eq!(doc["asset_path"], "Game/Content/A.uasset", "{doc}");
-    let raw = run(ASSET).code(2);
-    let stderr = String::from_utf8_lossy(&raw.get_output().stderr);
+    let stderr = stderr_of(&run(ASSET).code(2));
     assert!(
         stderr.starts_with("paksmith: error: entry not found"),
         "{stderr}"
     );
 }
 
-/// An archive that won't open is left out with exit 1, under `skipped`,
-/// kept by `--quiet`, and with `--path`, whose records show only when it
-/// names them; `--fail-fast` fails the run instead.
+/// An archive that won't open is left out with exit 1, under `skipped` and
+/// on a `SKIPPED` table line, and with `--path`, whose records show only
+/// when it names them, on a `SKIPPED` stderr line, all kept by `--quiet`;
+/// `--fail-fast` fails the run instead.
 #[test]
 fn an_archive_that_wont_open_is_skipped() {
-    let dir = tempdir().unwrap();
-    let pkg = build_minimal_ue4_27().bytes;
-    let good = write_file(dir.path(), "a.pak", &aliased_v5_pak(&[ASSET], &pkg));
-    let bad = write_file(dir.path(), "b.pak", b"not a pak");
+    let (_dir, good, bad) = good_and_unopenable();
     let args: [&OsStr; 5] = [
         "-q".as_ref(),
         "inspect".as_ref(),
@@ -72,13 +110,101 @@ fn an_archive_that_wont_open_is_skipped() {
     let set_doc = doc(json_run(&args), 1);
     assert_eq!(file_names(&set_doc, "skipped", Some("archive")), ["b.pak"]);
     assert_eq!(set_doc["archive"].as_str(), good.to_str(), "{set_doc}");
+    let cfg = tempdir().unwrap();
+    let table = paksmith_table(cfg.path()).args(args).assert().code(1);
+    let stdout = String::from_utf8_lossy(&table.get_output().stdout);
+    let pak_line = format!("pak: {}\n", good.display());
+    assert!(stdout.starts_with(&pak_line), "{stdout}");
+    assert!(stdout.contains("\nSKIPPED "), "{stdout}");
     let with = |extra: &[&OsStr]| json_run(&[&args[..], extra].concat());
-    let drilled = with(&["--path".as_ref(), "asset_path".as_ref()]);
-    assert_eq!(
-        drilled.code(1).get_output().stdout,
-        b"\"Content/A.uasset\"\n"
+    let drilled = with(&["--path".as_ref(), "asset_path".as_ref()]).code(1);
+    assert_eq!(drilled.get_output().stdout, b"\"Content/A.uasset\"\n");
+    assert!(
+        stderr_of(&drilled).starts_with(&skipped_line(&bad)),
+        "{drilled:?}"
     );
     let records = doc(with(&["--path".as_ref(), "skipped".as_ref()]), 1);
     assert_eq!(records[0]["archive"].as_str(), bad.to_str(), "{records}");
     let _ = with(&["--fail-fast".as_ref()]).code(2);
+}
+
+/// An asset no archive holds, in a run that left one out, fails naming the
+/// archive left out, under `--quiet` too.
+#[test]
+fn not_found_names_the_archive_left_out() {
+    let (_dir, good, bad) = good_and_unopenable();
+    let paths = [good.as_os_str(), bad.as_os_str()];
+    let args = [
+        &["-q".as_ref(), "inspect".as_ref()],
+        &paths[..],
+        &["Content/B.uasset".as_ref()],
+    ];
+    let stderr = stderr_of(&json_run(&args.concat()).code(2));
+    assert!(stderr.starts_with(&skipped_line(&bad)), "{stderr}");
+    assert!(
+        stderr.contains("\npaksmith: error: entry not found"),
+        "{stderr}"
+    );
+}
+
+/// A patch `.uasset` whose `.uexp` no archive that opened holds fails
+/// naming the archive left out, under `--quiet` too.
+#[test]
+fn a_missing_companion_names_the_archive_left_out() {
+    let (dir, _, bad) = good_and_unopenable();
+    let patch = write_file(dir.path(), "a_P.pak", &uasset_only());
+    let args = [
+        "-q".as_ref(),
+        "inspect".as_ref(),
+        patch.as_os_str(),
+        bad.as_os_str(),
+        ASSET.as_ref(),
+    ];
+    let stderr = stderr_of(&json_run(&args).code(2));
+    assert!(stderr.starts_with(&skipped_line(&bad)), "{stderr}");
+}
+
+/// The table's `pak:` line neutralises a hostile archive name.
+#[cfg(unix)]
+#[test]
+fn a_hostile_archive_name_is_neutralised() {
+    let (dir, _, bad) = good_and_unopenable();
+    let hostile = hostile_holder(dir.path());
+    let cfg = tempdir().unwrap();
+    let paths = [hostile.as_os_str(), bad.as_os_str()];
+    let args = [&["inspect".as_ref()], &paths[..], &[ASSET.as_ref()]].concat();
+    let table = paksmith_table(cfg.path()).args(args).assert().code(1);
+    let stdout = String::from_utf8_lossy(&table.get_output().stdout);
+    let line = stdout.lines().next().unwrap_or_default();
+    common::assert_neutralized(line, &["pak: ", "x.pak"]);
+}
+
+/// Under `--log-json` stderr holds only JSON records, the opener's
+/// `archive skipped` warning among them, with `--path` and before a
+/// failure's `paksmith: error:` line.
+#[test]
+fn log_json_keeps_stderr_json() {
+    let (_dir, good, bad) = good_and_unopenable();
+    let paths = [good.as_os_str(), bad.as_os_str()];
+    let run = |tail: &[&OsStr]| {
+        let args = [
+            &["--log-json".as_ref(), "inspect".as_ref()],
+            &paths[..],
+            tail,
+        ];
+        json_run(&args.concat())
+    };
+    let drilled = run(&[ASSET.as_ref(), "--path".as_ref(), "asset_path".as_ref()]);
+    let records = log_json_records(&drilled.code(1).get_output().stderr);
+    let skips = records
+        .iter()
+        .filter(|r| r["fields"]["message"] == "archive skipped");
+    assert_eq!(skips.count(), 1, "{records:?}");
+    let failed = stderr_of(&run(&["Content/B.uasset".as_ref()]).code(2));
+    let (records, last) = failed.trim_end().rsplit_once('\n').unwrap();
+    assert!(
+        last.starts_with("paksmith: error: entry not found"),
+        "{failed}"
+    );
+    assert!(!log_json_records(records.as_bytes()).is_empty(), "{failed}");
 }

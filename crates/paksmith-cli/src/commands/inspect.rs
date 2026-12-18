@@ -22,6 +22,7 @@
 //! with `--game`/`--detect` (an explicit `--mappings` wins; see
 //! `mappings_resolve`).
 
+use std::io;
 use std::path::PathBuf;
 
 use clap::Args;
@@ -30,9 +31,9 @@ use paksmith_core::PaksmithError;
 use paksmith_core::asset::Package;
 use paksmith_core::container::{LooseOptions, OpenOptions};
 
-use crate::archive_set::{Inputs, Mode, Selectors, SetArgs};
+use crate::archive_set::{Inputs, Mode, OpenedSet, Selectors, SetArgs};
 use crate::mappings_resolve::run_usmap;
-use crate::output::OutputFormat;
+use crate::output::{OutputFormat, log_json, write_notices};
 
 #[derive(Args)]
 #[command(override_usage = "paksmith inspect [OPTIONS] [PATH]... <ASSET>")]
@@ -59,10 +60,10 @@ pub(crate) struct InspectArgs {
     pub(crate) mappings: Option<PathBuf>,
     /// Emit only the value at this dotted path (e.g. `summary.guid`,
     /// `exports.0.asset`). Implies structured output; cannot combine with
-    /// `--format table`. Prints only the value it drills to, so the run's
-    /// `skipped`, `mount_fallbacks` and `discovery_skipped` records show
-    /// only when the path names them; a skipped archive still makes the
-    /// run exit 1.
+    /// `--format table`. Prints only the value it drills to; the run's
+    /// `skipped`, `mount_fallbacks` and `discovery_skipped` records go to
+    /// stderr as the table's lines, except under `--log-json`, and a skipped
+    /// archive still makes the run exit 1.
     #[arg(long, value_name = "DOTTED")]
     pub(crate) path: Option<String>,
     /// Emit only a single export: a numeric export-table index, or an export
@@ -120,6 +121,27 @@ pub(crate) fn run(
         quiet,
         |profile| run_usmap(args.mappings.as_deref(), profile, game),
     )?;
+    let shown = show(&opened, asset, args, format, quiet);
+    if (shown.is_err() || args.path.is_some()) && !log_json() {
+        // Stdout carries no records here, and an archive left out may be
+        // why the run failed: say which, even under `--quiet`, as the
+        // table's lines do. Best-effort, like the error line that follows.
+        // `--log-json` keeps stderr to log records, the opener's warnings
+        // naming each archive left out.
+        let _ = write_notices(&mut io::stderr().lock(), &opened.notices, "");
+    }
+    shown?;
+    Ok(u8::from(opened.notices.incomplete()))
+}
+
+/// Parse the asset from the archive that serves it and emit it.
+fn show(
+    opened: &OpenedSet,
+    asset: &str,
+    args: &InspectArgs,
+    format: OutputFormat,
+    quiet: bool,
+) -> paksmith_core::Result<()> {
     let Some(resolved) = opened.set.resolve(asset)? else {
         let path = asset.to_owned();
         return Err(PaksmithError::EntryNotFound { path });
@@ -132,8 +154,7 @@ pub(crate) fn run(
         archive: archive.as_deref(),
         notices: &opened.notices,
     };
-    crate::inspect::emit(&pkg, args, format, quiet, &envelope)?;
-    Ok(u8::from(opened.notices.incomplete()))
+    crate::inspect::emit(&pkg, args, format, quiet, &envelope)
 }
 
 #[cfg(test)]
