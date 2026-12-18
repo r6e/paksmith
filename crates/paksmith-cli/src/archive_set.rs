@@ -146,6 +146,14 @@ impl Inputs<'_> {
     }
 }
 
+/// Each of `set`'s mounts' source, in mount order.
+pub(crate) fn mount_sources(set: &MountedSet) -> Vec<PathBuf> {
+    set.mounts()
+        .iter()
+        .map(|m| m.source().to_path_buf())
+        .collect()
+}
+
 /// The archives that opened, in mount order (a later one overrides) with
 /// any `--loose` mounts below them, what the run reports about them, and
 /// the once-resolved parse inputs.

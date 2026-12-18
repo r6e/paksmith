@@ -15,19 +15,6 @@ fn log_cmd(config_dir: &std::path::Path) -> assert_cmd::Command {
     c
 }
 
-/// Each non-empty stderr line, parsed as one JSON document.
-fn json_lines(stderr: &[u8]) -> Vec<serde_json::Value> {
-    std::str::from_utf8(stderr)
-        .unwrap()
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(|l| {
-            serde_json::from_str(l)
-                .unwrap_or_else(|e| panic!("non-JSON stderr line under --log-json: {e}; {l:?}"))
-        })
-        .collect()
-}
-
 /// The one flag combination that logs before it can fail.
 fn overriding_cmd(config_dir: &std::path::Path) -> assert_cmd::Command {
     let mut c = log_cmd(config_dir);
@@ -97,7 +84,7 @@ fn successful_piped_run_keeps_stderr_pure_json_lines() {
     let _: serde_json::Value =
         serde_json::from_str(&stdout).expect("piped stdout auto-resolves to the JSON payload");
 
-    let _ = json_lines(&out.stderr);
+    let _ = common::log_json_records(&out.stderr);
     let stderr = String::from_utf8(out.stderr).unwrap();
     assert!(
         !stderr.contains("note:"),
@@ -109,7 +96,7 @@ fn successful_piped_run_keeps_stderr_pure_json_lines() {
 /// stderr.
 fn escaped_records(stderr: &[u8]) -> Vec<serde_json::Value> {
     common::assert_no_raw_json_hazards(stderr);
-    json_lines(stderr)
+    common::log_json_records(stderr)
 }
 
 #[test]
