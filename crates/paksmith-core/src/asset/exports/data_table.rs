@@ -266,6 +266,31 @@ mod tests {
         assert_eq!(data.row_struct, ""); // no RowStruct property
     }
 
+    /// UE5 >= 1011 export roots open with the class-serialization control
+    /// byte (#643): the reader consumes it, and the 0x02 operation byte with
+    /// it, before the class-level tags. Without it the stream is misread.
+    #[test]
+    fn class_serialization_control_byte_precedes_the_class_properties() {
+        use crate::asset::property::test_utils::make_ctx_with_version;
+        let ctx = make_ctx_with_version(522, Some(1011));
+        let body = |control: &[u8]| {
+            let mut bytes = control.to_vec();
+            object_end(&mut bytes);
+            bytes.extend_from_slice(&0i32.to_le_bytes()); // NumRows = 0
+            bytes
+        };
+        for control in [&[0x02u8, 0x07][..], &[0x00]] {
+            let data = read_from(&body(control), &ctx, "test.uasset")
+                .unwrap_or_else(|e| panic!("control {control:02x?}: {e}"));
+            assert_eq!(data.rows, [] as [DataTableRow; 0]);
+            assert_eq!(
+                data.class_properties,
+                PropertyBag::Tree { properties: vec![] }
+            );
+        }
+        assert!(read_from(&body(&[]), &ctx, "test.uasset").is_err());
+    }
+
     #[test]
     fn negative_row_count_rejected() {
         let mut bytes = Vec::new();
