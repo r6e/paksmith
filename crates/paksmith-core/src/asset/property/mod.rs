@@ -297,8 +297,9 @@ pub fn read_properties<R: Read + Seek>(
 /// UE5 ≥ 1011 writes BEFORE an export root's tagged-property stream (#643).
 /// Mirrors CUE4Parse `UObject.DeserializePropertiesTagged`'s `!isStruct`
 /// pre-read: export-root streams only — struct-fallback bodies (nested
-/// `StructProperty` payloads, DataTable rows) never carry it, so this is an
-/// explicit call at each export-root site rather than logic inside
+/// `StructProperty` payloads, DataTable rows) never carry it, and neither do
+/// unversioned bodies. Its one caller is the `Tagged` arm of
+/// [`source::PropertySource::read_root_properties`], rather than logic inside
 /// [`read_properties`] (whose `depth == 0` is also true for row bodies).
 ///
 /// Known bit: `OverridableSerializationInformation` (0x02) — its `u8`
@@ -345,16 +346,17 @@ pub(crate) fn read_class_serialization_control<R: Read>(
 }
 
 /// Consume the object-GUID tail `UObject::Serialize` writes immediately after a
-/// top-level export's tagged-property `None` terminator, before any
-/// class-specific binary fields. Per CUE4Parse `UObject.Deserialize`, a UE4.0+
-/// non-CDO export reads a `bSerializeGuid` bool32; when it is set **and** ≥16
-/// bytes remain before `export_end`, it then reads the 16-byte object `FGuid`.
+/// top-level export's root property block (the tagged `None` terminator, or the
+/// unversioned values), before any class-specific binary fields. Per CUE4Parse
+/// `UObject.Deserialize`, a UE4.0+ non-CDO export reads a `bSerializeGuid`
+/// bool32; when it is set **and** ≥16 bytes remain before `export_end`, it then
+/// reads the 16-byte object `FGuid`.
 ///
 /// paksmith's input floor (UE4.14+ cooked, non-CDO exports) is always in that
 /// gated range, so the bool32 is unconditionally present. Every typed top-level
-/// export reader (`StaticMesh`, `Texture2D`, `SoundWave`, `DataTable`) calls
-/// this immediately after its top-level [`read_properties`] so the cursor lands
-/// on the class-specific binary segment rather than 4 (+16) bytes short.
+/// export reader reads it through [`source::PropertySource::read_export_head`],
+/// right after the property block, so the cursor lands on the class-specific
+/// binary segment rather than 4 (+16) bytes short.
 /// Returns the FGuid when one was serialized (callers that don't need it
 /// discard it).
 ///

@@ -53,7 +53,7 @@ use super::virtual_textures;
 use crate::PaksmithError;
 use crate::asset::bulk_data::FByteBulkData;
 use crate::asset::property::bag::PropertyBag;
-use crate::asset::property::{read_object_guid_tail, read_properties};
+use crate::asset::property::source::PropertySource;
 use crate::asset::version::{VER_UE5_DATA_RESOURCES, VER_UE5_SCRIPT_SERIALIZATION_OFFSET};
 use crate::asset::wire::{STRIP_FLAG_EDITOR_DATA, read_strip_data_flags};
 use crate::asset::{
@@ -157,7 +157,7 @@ const CPU_COPY_FIXED_HEADER_BYTES: u64 = 14;
 /// floor and are not modeled.
 ///
 /// # Errors
-/// - Any tagged-property fault from the nested [`read_properties`] read.
+/// - Any property fault from [`PropertySource::read_export_head`].
 /// - [`AssetParseFault::TextureEditorDataNotStripped`] /
 ///   [`AssetParseFault::TextureNotCooked`] /
 ///   [`AssetParseFault::TextureInvalidCookedBool`] from the segment-2
@@ -173,21 +173,16 @@ const CPU_COPY_FIXED_HEADER_BYTES: u64 = 14;
 ///   header reads.
 pub(crate) fn read_from_kind(
     payload: &[u8],
+    source: &mut PropertySource<'_, '_>,
     ctx: &AssetContext,
     asset_path: &str,
     kind: TextureKind,
 ) -> crate::Result<(Texture2DData, Vec<FByteBulkData>)> {
     let mut cur = Cursor::new(payload);
-    let total_len = payload.len() as u64;
 
-    // Segment 1: tagged properties (None-terminated). Stops at "None", then the
-    // `UObject::Serialize` object-GUID tail (bSerializeGuid + optional FGuid)
-    // that precedes the UTexture class-specific fields.
-    // UE5 >= 1011: per-object serialization-control byte precedes the
-    // export root's tagged stream (#643).
-    crate::asset::property::read_class_serialization_control(&mut cur, ctx, asset_path)?;
-    let properties = read_properties(&mut cur, ctx, 0, total_len, asset_path)?;
-    let _object_guid = read_object_guid_tail(&mut cur, total_len, asset_path)?;
+    // Segment 1: properties and the object-GUID tail, before the UTexture
+    // class-specific fields.
+    let properties = source.read_export_head(&mut cur, ctx, asset_path)?;
 
     // Segment-2 entry: UTexture/subclass FStripDataFlags + owner
     // bCooked + (2D only) bSerializeMipData, preceding the
@@ -814,46 +809,51 @@ fn eof(asset_path: &str, field: AssetWireField) -> PaksmithError {
 /// record list is empty.
 pub(crate) fn read_typed(
     payload: &[u8],
+    source: &mut PropertySource<'_, '_>,
     ctx: &AssetContext,
     asset_path: &str,
 ) -> crate::Result<(Asset, Vec<FByteBulkData>)> {
-    read_typed_kind(payload, ctx, asset_path, TextureKind::TwoD)
+    read_typed_kind(payload, source, ctx, asset_path, TextureKind::TwoD)
 }
 
 /// `TypedReaderFn` for `UTextureCube` (#648).
 pub(crate) fn read_typed_cube(
     payload: &[u8],
+    source: &mut PropertySource<'_, '_>,
     ctx: &AssetContext,
     asset_path: &str,
 ) -> crate::Result<(Asset, Vec<FByteBulkData>)> {
-    read_typed_kind(payload, ctx, asset_path, TextureKind::Cube)
+    read_typed_kind(payload, source, ctx, asset_path, TextureKind::Cube)
 }
 
 /// `TypedReaderFn` for `UTexture2DArray` (#648).
 pub(crate) fn read_typed_array(
     payload: &[u8],
+    source: &mut PropertySource<'_, '_>,
     ctx: &AssetContext,
     asset_path: &str,
 ) -> crate::Result<(Asset, Vec<FByteBulkData>)> {
-    read_typed_kind(payload, ctx, asset_path, TextureKind::Array)
+    read_typed_kind(payload, source, ctx, asset_path, TextureKind::Array)
 }
 
 /// `TypedReaderFn` for `UVolumeTexture` (#648).
 pub(crate) fn read_typed_volume(
     payload: &[u8],
+    source: &mut PropertySource<'_, '_>,
     ctx: &AssetContext,
     asset_path: &str,
 ) -> crate::Result<(Asset, Vec<FByteBulkData>)> {
-    read_typed_kind(payload, ctx, asset_path, TextureKind::Volume)
+    read_typed_kind(payload, source, ctx, asset_path, TextureKind::Volume)
 }
 
 fn read_typed_kind(
     payload: &[u8],
+    source: &mut PropertySource<'_, '_>,
     ctx: &AssetContext,
     asset_path: &str,
     kind: TextureKind,
 ) -> crate::Result<(Asset, Vec<FByteBulkData>)> {
-    let (data, bulk_records) = read_from_kind(payload, ctx, asset_path, kind)?;
+    let (data, bulk_records) = read_from_kind(payload, source, ctx, asset_path, kind)?;
     Ok((Asset::Texture2D(data), bulk_records))
 }
 
@@ -1079,7 +1079,26 @@ mod tests {
         ctx: &AssetContext,
         asset_path: &str,
     ) -> crate::Result<(Texture2DData, Vec<FByteBulkData>)> {
-        read_from_kind(payload, ctx, asset_path, TextureKind::TwoD)
+        read_kind(payload, ctx, asset_path, TextureKind::TwoD)
+    }
+
+    /// [`read_from_kind`] over a tagged body.
+    fn read_kind(
+        payload: &[u8],
+        ctx: &AssetContext,
+        asset_path: &str,
+        kind: TextureKind,
+    ) -> crate::Result<(Texture2DData, Vec<FByteBulkData>)> {
+        read_from_kind(payload, &mut PropertySource::Tagged, ctx, asset_path, kind)
+    }
+
+    /// [`super::read_typed`] over a tagged body.
+    fn read_typed(
+        payload: &[u8],
+        ctx: &AssetContext,
+        asset_path: &str,
+    ) -> crate::Result<(Asset, Vec<FByteBulkData>)> {
+        super::read_typed(payload, &mut PropertySource::Tagged, ctx, asset_path)
     }
 
     /// Append the SIBLING-class (`UTextureCube` / `UTexture2DArray` /
@@ -1113,7 +1132,7 @@ mod tests {
             TextureKind::Array,
             TextureKind::Volume,
         ] {
-            let (data, records) = read_from_kind(&buf, &ctx, "t.uasset", kind)
+            let (data, records) = read_kind(&buf, &ctx, "t.uasset", kind)
                 .unwrap_or_else(|e| panic!("{kind:?} failed: {e}"));
             assert_eq!(data.kind, kind);
             assert_eq!(data.size_x, 64);
@@ -1156,7 +1175,7 @@ mod tests {
         plain(&mut buf, &ctx, 64, 64, "PF_DXT5", &one_mip());
 
         for kind in [TextureKind::Cube, TextureKind::Array, TextureKind::Volume] {
-            let (data, records) = read_from_kind(&buf, &ctx, "t.uasset", kind)
+            let (data, records) = read_kind(&buf, &ctx, "t.uasset", kind)
                 .unwrap_or_else(|e| panic!("{kind:?} failed: {e}"));
             assert_eq!(data.kind, kind);
             assert_eq!(
@@ -1169,7 +1188,7 @@ mod tests {
         // Asymmetry pin: the SAME sibling body parsed as TwoD desyncs — the
         // 2D reader consumes the platform-data key's FName index as the
         // missing flag and lands the pixelFormatName read on `None` bytes.
-        let err = read_from_kind(&buf, &ctx, "t.uasset", TextureKind::TwoD)
+        let err = read_kind(&buf, &ctx, "t.uasset", TextureKind::TwoD)
             .expect_err("2D kind must consume a bSerializeMipData flag at 1010");
         let msg = err.to_string();
         assert!(
@@ -2369,7 +2388,7 @@ mod tests {
             bytes.push(0);
             bytes.extend_from_slice(&[0xFFu8; 15]);
             plain(&mut bytes, &ctx, 64, 64, "PF_DXT5", &one_mip());
-            let (data, _) = read_from_kind(&bytes, &ctx, "tex.uasset", kind)
+            let (data, _) = read_kind(&bytes, &ctx, "tex.uasset", kind)
                 .unwrap_or_else(|e| panic!("{kind:?} must ignore the hint: {e}"));
             assert_eq!(data.mips[0].size_x, 64, "{kind:?}");
         }

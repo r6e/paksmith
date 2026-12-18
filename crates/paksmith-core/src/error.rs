@@ -4666,9 +4666,10 @@ pub enum AssetWireField {
     /// `UBodySetup` reference — Phase 3g1.
     StaticMeshBodySetup,
     /// The `bSerializeGuid` bool32 `UObject::Serialize` writes after a top-level
-    /// export's tagged-property `None` terminator (before class-specific binary
-    /// fields), gating an optional 16-byte object `FGuid`. Shared by every typed
-    /// reader's `read_object_guid_tail` step — Phase 3g1.
+    /// export's root property block (the tagged `None` terminator, or the
+    /// unversioned values) and before class-specific binary fields, gating an
+    /// optional 16-byte object `FGuid`. Shared by every typed reader's
+    /// `read_object_guid_tail` step — Phase 3g1.
     ObjectGuidTail,
     // ===== Phase 3g render data (UStaticMesh.Deserialize tail + FStaticMeshRenderData) =====
     /// `UStaticMesh::NavCollision` (`FPackageIndex`, version-gated).
