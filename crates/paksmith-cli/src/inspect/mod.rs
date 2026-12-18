@@ -17,7 +17,9 @@ use paksmith_core::asset::Package;
 
 use crate::archive_set::RunNotices;
 use crate::commands::inspect::InspectArgs;
-use crate::output::{OutputFormat, ResolvedFormat, print_json, serde_json_to_io};
+use crate::output::{
+    OutputFormat, ResolvedFormat, print_json, sanitize_for_display, serde_json_to_io, write_notices,
+};
 
 /// Schema version emitted as the first key of every `paksmith inspect` JSON
 /// response. Bump when the output shape changes in a backward-incompatible way.
@@ -118,7 +120,7 @@ pub(crate) fn emit(
     }
 
     match format.resolve_with_notice(quiet) {
-        ResolvedFormat::Table => render_table(pkg, export_idx),
+        ResolvedFormat::Table => render_table(pkg, export_idx, envelope),
         // JSON: wrapped full package (direct, order-preserved) or wrapped
         // export subtree.  `OutputFormat::Auto` resolves here based on the
         // TTY — piped output stays JSON.
@@ -133,11 +135,20 @@ pub(crate) fn emit(
 
 /// Render the human tree view to stdout through a `BufWriter`, mirroring
 /// [`print_json`]'s explicit `flush()` so `BrokenPipe` routes through `?`
-/// (a `BufWriter` drop would swallow it).
-fn render_table(pkg: &Package, export_idx: Option<usize>) -> paksmith_core::Result<()> {
+/// (a `BufWriter` drop would swallow it): a set's `pak: <archive>` line,
+/// the tree, then the notices' lines.
+fn render_table(
+    pkg: &Package,
+    export_idx: Option<usize>,
+    envelope: &Envelope<'_>,
+) -> paksmith_core::Result<()> {
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
+    if let Some(archive) = envelope.archive {
+        writeln!(out, "pak: {}", sanitize_for_display(archive))?;
+    }
     tree::render(pkg, export_idx, &mut out)?;
+    write_notices(&mut out, envelope.notices, "")?;
     out.flush()?;
     Ok(())
 }

@@ -205,11 +205,11 @@ in `sources` and `pak`. A directory argument's search
 and a loose listing have separate caps: the search stops past 262,144
 directory entries and the listing past 1,048,576.
 
-`list`, `search` and `extract` over a set of archives, a profile's, several
-paths, a directory's or any with `--loose`, leave out any archive that won't
-open rather than failing the run: each is logged as a warning, listed under
-`skipped` in the document (`{archive, reason, guid?, error}`, with `reason`
-one of `no_key`, `wrong_key`, `unsupported` or `unreadable`) and on a
+`list`, `search`, `inspect` and `extract` over a set of archives, a profile's,
+several paths, a directory's or any with `--loose`, leave out any archive that
+won't open rather than failing the run: each is logged as a warning, listed
+under `skipped` in the document (`{archive, reason, guid?, error}`, with
+`reason` one of `no_key`, `wrong_key`, `unsupported` or `unreadable`) and on a
 `SKIPPED` line of the table, which `--quiet` keeps, and the run exits 1. An
 archive the profile has no key for is opened without one and left out only if
 its index is encrypted; if it mounts, `extract` fails its encrypted entries as
@@ -218,13 +218,15 @@ skipped archive's paths are served by the other archives, so a skipped patch
 can mean older data: pass `--fail-fast` to fail the run on the first archive
 that won't open instead, as one archive path given alone, without `--loose`,
 always does, and to fail on an archive the profile has no key for even when
-its index isn't encrypted. `inspect` over a set leaves an archive that won't
-open out the same way, under its document's `skipped`, and exits 1; an
-archive the profile has no key for mounts as it does for `extract`, and when
-it serves the asset from encrypted entries the read fails rather than falling
-back to another archive's copy. `inspect --path` prints only the value it
-drills to, so these records show only when it names them, as `--path
-skipped` does, and otherwise exit 1 alone reports a skipped archive.
+its index isn't encrypted. In `inspect`, such an archive serving the asset
+from encrypted entries fails the read rather than falling back to another
+archive's copy. `inspect --path` prints only the value it drills to, so
+these records show on stdout only when it names them, as `--path skipped`
+does. It also writes them to stderr as the table's lines, as `inspect` does
+when it fails after opening its archives, such as for an asset no archive
+holds; `--quiet` keeps them. Under `--log-json` stderr keeps to log records,
+and the opener's `archive skipped` warning, which `--quiet` drops, names each
+archive left out.
 
 Each archive's entries sit under the virtual root its mount point names, in
 `list` and `search` rows, `--filter`, `--regex`, and `extract`'s summary and
@@ -419,7 +421,8 @@ none `--game`/`--detect` supplies a profile's archives
 (`--game hero inspect Game/Content/A.uasset`). In a set the archive mounted
 last that holds the asset serves it, its `.uexp` and bulk companions coming
 from another archive when it holds none, and the document's additive
-`archive` key names it. One archive path's document has no `archive` key.
+`archive` key names it (the table's `pak:` line). One archive path's
+document has no `archive` key.
 
 ## Testing
 
