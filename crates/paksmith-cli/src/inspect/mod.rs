@@ -15,6 +15,7 @@ use serde::Serialize;
 
 use paksmith_core::asset::Package;
 
+use crate::archive_set::RunNotices;
 use crate::commands::inspect::InspectArgs;
 use crate::output::{OutputFormat, ResolvedFormat, print_json, serde_json_to_io};
 
@@ -27,20 +28,36 @@ const SCHEMA_VERSION: u32 = 1;
 
 /// Top-level JSON envelope for `paksmith inspect` output.
 ///
-/// `schema_version` is always the first key. `body` is flattened inline
-/// so package fields appear at the top level immediately after it.
+/// `schema_version` is always the first key, then a set's `archive`. `body`
+/// is flattened inline so package fields appear at the top level after
+/// them, followed by the run's notices, each absent when empty.
 #[derive(Serialize)]
-struct InspectOutput<T: Serialize> {
+struct InspectOutput<'a, T: Serialize> {
     schema_version: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    archive: Option<&'a str>,
     #[serde(flatten)]
     body: T,
+    #[serde(flatten)]
+    notices: &'a RunNotices,
 }
 
-/// Wrap `body` in an [`InspectOutput`] envelope with the current schema version.
-fn wrap<T: Serialize>(body: T) -> InspectOutput<T> {
-    InspectOutput {
-        schema_version: SCHEMA_VERSION,
-        body,
+/// What a run reports beside the package: the archive that served it,
+/// named only when the run reads a set, and the run's notices.
+pub(crate) struct Envelope<'a> {
+    pub(crate) archive: Option<&'a str>,
+    pub(crate) notices: &'a RunNotices,
+}
+
+impl<'a> Envelope<'a> {
+    /// Wrap `body` in an [`InspectOutput`] with the current schema version.
+    fn wrap<T: Serialize>(&self, body: T) -> InspectOutput<'a, T> {
+        InspectOutput {
+            schema_version: SCHEMA_VERSION,
+            archive: self.archive,
+            body,
+            notices: self.notices,
+        }
     }
 }
 
@@ -55,6 +72,7 @@ pub(crate) fn emit(
     args: &InspectArgs,
     format: OutputFormat,
     quiet: bool,
+    envelope: &Envelope<'_>,
 ) -> paksmith_core::Result<()> {
     // Whether the caller asked for table EXPLICITLY (`--format table`).
     // This is intentionally the UNRESOLVED format: the `--path` rejection
@@ -90,10 +108,10 @@ pub(crate) fn emit(
         // JSON regardless of the resolved format.
         let doc = match (export_idx, cached_pkg_val) {
             (Some(idx), Some(pkg_val)) => {
-                serde_json::to_value(wrap(pkg_val["exports"][idx].clone()))
+                serde_json::to_value(envelope.wrap(pkg_val["exports"][idx].clone()))
                     .map_err(serde_json_to_io)?
             }
-            _ => serde_json::to_value(wrap(pkg)).map_err(serde_json_to_io)?,
+            _ => serde_json::to_value(envelope.wrap(pkg)).map_err(serde_json_to_io)?,
         };
         let found = select::navigate(&doc, path).map_err(|reason| arg_error("--path", reason))?;
         return Ok(print_json(found)?);
@@ -105,8 +123,10 @@ pub(crate) fn emit(
         // export subtree.  `OutputFormat::Auto` resolves here based on the
         // TTY — piped output stays JSON.
         ResolvedFormat::Json => match (export_idx, cached_pkg_val) {
-            (Some(idx), Some(pkg_val)) => Ok(print_json(&wrap(pkg_val["exports"][idx].clone()))?),
-            _ => Ok(print_json(&wrap(pkg))?),
+            (Some(idx), Some(pkg_val)) => {
+                Ok(print_json(&envelope.wrap(pkg_val["exports"][idx].clone()))?)
+            }
+            _ => Ok(print_json(&envelope.wrap(pkg))?),
         },
     }
 }

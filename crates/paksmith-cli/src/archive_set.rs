@@ -70,8 +70,8 @@ pub(crate) struct Selectors<'a> {
     pub(crate) detect: Option<&'a Path>,
 }
 
-/// The flags `list`, `search` and `extract` share that shape a run's set
-/// of archives.
+/// The flags `list`, `search`, `inspect` and `extract` share that shape a
+/// run's set of archives.
 #[derive(Debug, Default, clap::Args)]
 pub(crate) struct SetArgs {
     /// Mount the loose files below DIR (repeatable) beneath every archive,
@@ -96,8 +96,8 @@ pub(crate) struct SetArgs {
     pub(crate) fail_fast: bool,
 }
 
-/// A `list`, `search` or `extract` run's archive arguments and the flags
-/// that open them.
+/// A `list`, `search`, `inspect` or `extract` run's archive arguments and
+/// the flags that open them.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Inputs<'a> {
     pub(crate) positionals: &'a [PathBuf],
