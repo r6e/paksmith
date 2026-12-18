@@ -372,10 +372,10 @@ tests can read the live value without duplicating the literal.
 ## Paksmith implementation
 
 **Parser modules:**
-- `crates/paksmith-core/src/asset/property/unversioned.rs` — `UnversionedHeader::read`, `read_unversioned_properties`, `read_unversioned_value`. Bit masks cross-referenced against `unreal_asset_base::unversioned::header::UnversionedHeaderFragment`.
+- `crates/paksmith-core/src/asset/property/unversioned.rs` — `UnversionedHeader::read`, `read_unversioned_root`, `read_unversioned_value`. Bit masks cross-referenced against `unreal_asset_base::unversioned::header::UnversionedHeaderFragment`.
 - `crates/paksmith-core/src/asset/mappings.rs` — `Usmap::from_bytes`, `Usmap::parse_schema_data`, `Usmap::get_all_properties`. Wire format cross-referenced against CUE4Parse's `UsmapParser.cs`.
 
-**Dispatch point:** `Package::read_from` (in `crates/paksmith-core/src/asset/package.rs`) checks `summary.package_flags & PKG_UNVERSIONED_PROPERTIES`. If set and a `Usmap` was supplied, it routes each export through `read_unversioned_properties`; if set and no `Usmap` was supplied, it returns `AssetParseFault::UnversionedWithoutMappings`.
+**Dispatch point:** `Package::read_from` (in `crates/paksmith-core/src/asset/package.rs`) checks `summary.package_flags & PKG_UNVERSIONED_PROPERTIES`. If set and a `Usmap` was supplied, it routes each export through `read_unversioned_root`; if set and no `Usmap` was supplied, it returns `AssetParseFault::UnversionedWithoutMappings`.
 
 **Status:** `partial`. Properties whose types are not yet supported return `AssetParseFault::UnversionedTypeNotSupported { type_byte, property_name }`; the decoder stops the walk and returns the partial `Vec<Property>` at the outermost export frame.
 

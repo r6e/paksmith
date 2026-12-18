@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use crate::asset::AssetContext;
 use crate::asset::property::Property;
-use crate::asset::property::unversioned::{UsmapView, read_unversioned_properties};
+use crate::asset::property::unversioned::{UsmapView, read_unversioned_root};
 
 /// How an export's property block is serialized, with what decoding it
 /// needs.
@@ -48,8 +48,8 @@ impl PropertySource<'_, '_> {
                 super::read_properties(cur, ctx, 0, export_end, asset_path)
             }
             Self::Unversioned { view, class_name } => {
-                let schema = view.class_properties(class_name, asset_path)?;
-                read_unversioned_properties(cur, class_name, schema, view, ctx, asset_path, 0)
+                let block = read_unversioned_root(cur, class_name, view, ctx, asset_path)?;
+                Ok(block.into_prefix(ctx, asset_path, class_name))
             }
         }
     }

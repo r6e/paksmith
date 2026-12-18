@@ -249,12 +249,11 @@ pub fn build_hero_usmap_with_enum_speed(enum_name: &str, enum_values: &[&str]) -
 /// absent** from the schema table — used to drive the depth-1
 /// `UnversionedSchemaMissing` error path.
 ///
-/// When the decoder recurses into the Struct slot, the inner
-/// `read_unversioned_properties(struct_name, ..., depth=1)` call
-/// finds `all_props.is_empty()` and (because `depth > 0`) errors
+/// When the decoder recurses into the Struct slot, the nested
+/// struct read finds no schema for the struct and errors
 /// with `UnversionedSchemaMissing` before consuming any struct
-/// payload bytes. The error propagates to the outermost frame
-/// (`depth == 0`), the `is_partial_tree_stop` catch arm fires, and
+/// payload bytes. The error propagates to the export's walk,
+/// the `is_partial_tree_stop` catch arm fires, and
 /// the decoder returns a partial tree containing whatever was
 /// decoded before the Struct slot.
 ///

@@ -250,65 +250,158 @@ impl UnversionedHeader {
     }
 }
 
-/// Decode all unversioned properties for an export whose class is
-/// `class_name`, laid out by `all_props`, against `view`, which every
-/// export of a package read shares. `all_props` is
-/// [`Usmap::get_all_properties`]'s slice for `class_name`, sorted by
-/// `absolute_index` as the header walk requires.
+/// How an unversioned walk ended: what it decoded, and why it stopped
+/// before the header's last slot, if it did. Past a stop, every value's
+/// offset depends on bytes the walk could not size.
+#[must_use]
+pub(crate) struct UnversionedBlock {
+    /// The properties decoded before any stop, in slot order.
+    properties: Vec<Property>,
+    /// Why the walk ended early.
+    stop: Option<WalkStop>,
+}
+
+/// Where and why an unversioned walk stopped.
+enum WalkStop {
+    /// The export's class has no schema.
+    SchemaMissing { class_name: Arc<str> },
+    /// A value could not be decoded.
+    Fault {
+        /// The export-level slot whose read stopped the walk, the enclosing
+        /// slot for a stop inside a nested struct.
+        property: Arc<str>,
+        /// The fault, one [`is_partial_tree_stop`] accepts.
+        error: PaksmithError,
+    },
+}
+
+impl UnversionedBlock {
+    /// A walk that decoded `properties`, then ended at `stop`.
+    fn stopped(properties: Vec<Property>, stop: WalkStop) -> Self {
+        let stop = Some(stop);
+        Self { properties, stop }
+    }
+
+    /// The properties of a walk that read every slot its header marks.
+    ///
+    /// # Errors
+    ///
+    /// The fault that stopped the walk, if it stopped.
+    pub(crate) fn into_complete(self, asset_path: &str) -> crate::Result<Vec<Property>> {
+        match self.stop {
+            None => Ok(self.properties),
+            Some(WalkStop::SchemaMissing { class_name }) => {
+                Err(schema_missing(&class_name, asset_path))
+            }
+            Some(WalkStop::Fault { error, .. }) => Err(error),
+        }
+    }
+
+    /// The properties decoded before any stop, with one decode warning
+    /// for the stop, for an export of `class_name` read as a generic tree.
+    pub(crate) fn into_prefix(
+        self,
+        ctx: &AssetContext,
+        asset_path: &str,
+        class_name: &str,
+    ) -> Vec<Property> {
+        match self.stop {
+            None => {}
+            Some(WalkStop::SchemaMissing { .. }) => decode_warn!(
+                ctx,
+                asset_path,
+                class_name = &*clamp(class_name),
+                "no schema found for class; skipping unversioned properties"
+            ),
+            Some(WalkStop::Fault { property, error }) => decode_warn!(
+                ctx,
+                asset_path,
+                class_name = &*clamp(class_name),
+                property = &*clamp(&property),
+                error = error.to_string(),
+                "unversioned property cannot be decoded; stopping read"
+            ),
+        }
+        self.properties
+    }
+}
+
+/// Read the unversioned property block of an export whose class is
+/// `class_name`, against `view`, which every export of a package read
+/// shares. A class with no schema, `PackageIndex::Null`'s `""` among
+/// them, stops the walk before its header.
 ///
-/// **Partial-tree contract.** If decoding hits
-/// [`AssetParseFault::UnversionedTypeNotSupported`] at any depth (a
-/// property type paksmith doesn't yet decode in the unversioned path),
-/// the recursion unwinds back to this
-/// function, which returns the partial
-/// `Vec<Property>` collected
-/// so far. Subsequent properties — whose offsets depend on the
-/// failed read's byte count — are NOT decoded; the alternative is
-/// silent misparse.
+/// # Errors
 ///
-/// All other errors propagate to the caller.
-pub(crate) fn read_unversioned_properties(
+/// Any fault [`is_partial_tree_stop`] does not accept.
+pub(crate) fn read_unversioned_root(
     cur: &mut Cursor<&[u8]>,
-    class_name: &str,
-    all_props: &[ResolvedProperty],
+    class_name: &Arc<str>,
+    view: &mut UsmapView<'_>,
+    ctx: &AssetContext,
+    asset_path: &str,
+) -> crate::Result<UnversionedBlock> {
+    let schema = view.class_properties(class_name, asset_path)?;
+    if schema.is_empty() {
+        let class_name = Arc::clone(class_name);
+        let stop = WalkStop::SchemaMissing { class_name };
+        return Ok(UnversionedBlock::stopped(Vec::new(), stop));
+    }
+    let header = UnversionedHeader::read(cur, asset_path)?;
+    walk(cur, &header, schema, view, ctx, asset_path, 0)
+}
+
+/// Read a nested struct `struct_name` laid out by `schema`, at `depth`.
+/// A missing schema is an error, not an empty struct: the struct's length
+/// is schema-defined.
+///
+/// # Errors
+///
+/// Any fault, a stop included, which stops the enclosing walk.
+fn read_unversioned_struct(
+    cur: &mut Cursor<&[u8]>,
+    struct_name: &str,
+    schema: &[ResolvedProperty],
     view: &mut UsmapView<'_>,
     ctx: &AssetContext,
     asset_path: &str,
     depth: usize,
 ) -> crate::Result<Vec<Property>> {
     check_depth(depth, asset_path)?;
-
-    if all_props.is_empty() {
-        // At depth 0 the export simply has no schema — emit an empty
-        // bag (the outermost class lookup may resolve to `""` for
-        // `PackageIndex::Null`, which we treat as "skip this export"
-        // rather than a hard error).
-        //
-        // At depth > 0 we are inside a nested `StructProperty` whose
-        // length is schema-defined; returning Ok here would leave the
-        // outer cursor parked at the struct's payload start and every
-        // subsequent property would mis-decode. Surface the missing
-        // schema as a typed error and let the outermost frame's catch
-        // arm stop the walk cleanly.
-        if depth > 0 {
-            return Err(PaksmithError::AssetParse {
-                asset_path: asset_path.to_string(),
-                fault: AssetParseFault::UnversionedSchemaMissing {
-                    class_name: class_name.to_string(),
-                },
-            });
-        }
-        decode_warn!(
-            ctx,
-            asset_path,
-            class_name = &*clamp(class_name),
-            "no schema found for class; skipping unversioned properties"
-        );
-        return Ok(Vec::new());
+    if schema.is_empty() {
+        return Err(schema_missing(struct_name, asset_path));
     }
-
     let header = UnversionedHeader::read(cur, asset_path)?;
+    walk(cur, &header, schema, view, ctx, asset_path, depth)?.into_complete(asset_path)
+}
 
+/// [`AssetParseFault::UnversionedSchemaMissing`] for `class_name`.
+fn schema_missing(class_name: &str, asset_path: &str) -> PaksmithError {
+    PaksmithError::AssetParse {
+        asset_path: asset_path.to_string(),
+        fault: AssetParseFault::UnversionedSchemaMissing {
+            class_name: class_name.to_string(),
+        },
+    }
+}
+
+/// Decode the slots `header` marks, laid out by `all_props`:
+/// [`Usmap::get_all_properties`]'s slice, sorted by `absolute_index` as
+/// the header walk requires.
+///
+/// # Errors
+///
+/// Any fault [`is_partial_tree_stop`] does not accept; one it accepts
+/// ends the walk, at any depth, as its [`UnversionedBlock::stop`].
+fn walk(
+    cur: &mut Cursor<&[u8]>,
+    header: &UnversionedHeader,
+    all_props: &[ResolvedProperty],
+    view: &mut UsmapView<'_>,
+    ctx: &AssetContext,
+    asset_path: &str,
+    depth: usize,
+) -> crate::Result<UnversionedBlock> {
     // `is_serialized`'s `frag_idx` cursor advances forward only and
     // wants monotonic input. Callers pass `get_all_properties`'s cached
     // slice, pre-sorted by `absolute_index` (#370), so iteration is
@@ -344,34 +437,22 @@ pub(crate) fn read_unversioned_properties(
                     value,
                 });
             }
-            // Only catch at the outermost frame. Catching at any inner
-            // frame (nested struct, array element) would return a
-            // partial subtree with the cursor parked mid-payload —
-            // subsequent properties would then read garbage off the
-            // tail bytes of the failed read. Propagating through inner
-            // frames lets the outermost decoder break cleanly *for the
-            // whole export* the moment any nested decode aborts.
-            //
-            // Both `UnversionedTypeNotSupported` (an unsupported property
-            // type) and `UnversionedSchemaMissing` (nested struct whose
-            // schema isn't in the .usmap) trigger the same partial-tree stop:
-            // each represents "cannot safely advance the cursor".
-            Err(e) if is_partial_tree_stop(&e) && depth == 0 => {
-                decode_warn!(
-                    ctx,
-                    asset_path,
-                    class_name = &*clamp(class_name),
-                    property = &*clamp(&mapped_prop.name),
-                    error = e.to_string(),
-                    "unversioned property cannot be decoded; stopping read"
-                );
-                break;
+            // A nested frame's stop reaches here as the struct read's
+            // `Err`, so the export's walk stops at the enclosing slot
+            // rather than reading on from mid-payload.
+            Err(error) if is_partial_tree_stop(&error) => {
+                let property = Arc::clone(&mapped_prop.name);
+                let stop = WalkStop::Fault { property, error };
+                return Ok(UnversionedBlock::stopped(result, stop));
             }
             Err(e) => return Err(e),
         }
     }
 
-    Ok(result)
+    Ok(UnversionedBlock {
+        properties: result,
+        stop: None,
+    })
 }
 
 fn is_partial_tree_stop(e: &PaksmithError) -> bool {
@@ -587,7 +668,7 @@ fn read_unversioned_value(
 ) -> crate::Result<PropertyValue> {
     use MappedPropertyType as MT;
     // Depth gate for the array recursion path (struct nesting hits the
-    // mirror gate at the top of `read_unversioned_properties`). Without
+    // mirror gate at the top of `read_unversioned_struct`). Without
     // this, an adversarial `Array<Array<Array<...>>>` chain could blow
     // the Rust stack — each level here is a regular function call that
     // never hits the schema-walk gate.
@@ -700,7 +781,7 @@ fn read_unversioned_value(
             // missing schema fires `UnversionedSchemaMissing` →
             // partial-tree stop.
             StructLayout::Schema(schema) => PropertyValue::Struct {
-                properties: read_unversioned_properties(
+                properties: read_unversioned_struct(
                     cur,
                     struct_name,
                     schema,
@@ -1046,7 +1127,8 @@ mod tests {
         with_derived_budget,
     };
 
-    /// An export root read with a fresh [`UsmapView`] per call.
+    /// An export root read as a generic tree, with a fresh [`UsmapView`]
+    /// per call.
     fn read_unversioned_properties(
         cur: &mut Cursor<&[u8]>,
         class_name: &str,
@@ -1055,8 +1137,8 @@ mod tests {
         asset_path: &str,
     ) -> crate::Result<Vec<Property>> {
         let view = &mut UsmapView::new(usmap);
-        let all_props = usmap.get_all_properties(class_name);
-        super::read_unversioned_properties(cur, class_name, all_props, view, ctx, asset_path, 0)
+        read_unversioned_root(cur, &Arc::from(class_name), view, ctx, asset_path)
+            .map(|block| block.into_prefix(ctx, asset_path, class_name))
     }
 
     fn two_prop_header_bytes() -> Vec<u8> {
@@ -1192,7 +1274,7 @@ mod tests {
         // wire stream still encodes values in ascending slot order
         // (Health at slot 0, Color at slot 2) — that's the asset's
         // FUnversionedHeader convention. Without the defensive sort
-        // in `read_unversioned_properties`, the `is_serialized`
+        // of the schema's entries, the `is_serialized`
         // cursor would advance past slot 0 on the first iteration
         // and reject the second call as in-the-skip-range.
         let hero = ClassSchema {
@@ -1353,6 +1435,107 @@ mod tests {
         read_unversioned_properties(&mut Cursor::new(&bytes[..]), class, &usmap, ctx, "t")
     }
 
+    /// `class` read as an export root against `usmap`, with the walk's end
+    /// and the cursor's final position.
+    fn read_root(class: &str, usmap: &Usmap, wire: &[u8]) -> (UnversionedBlock, u64) {
+        let mut cur = Cursor::new(wire);
+        let view = &mut UsmapView::new(usmap);
+        let block = read_unversioned_root(&mut cur, &Arc::from(class), view, &make_ctx(&[]), "t")
+            .expect("read_unversioned_root");
+        (block, cur.position())
+    }
+
+    /// The export-level slot and the fault that stopped a walk.
+    fn fault_of(stop: Option<WalkStop>) -> (Arc<str>, PaksmithError) {
+        match stop {
+            Some(WalkStop::Fault { property, error }) => (property, error),
+            _ => panic!("no fault stopped the walk"),
+        }
+    }
+
+    /// `class Outer { A: Int32, S: Inner, B: Int32 }`, where
+    /// `struct Inner { G: g }`.
+    fn nested_usmap(g: MappedPropertyType) -> Usmap {
+        use MappedPropertyType::Int32;
+        let s = MappedPropertyType::Struct {
+            struct_name: Arc::from("Inner"),
+        };
+        usmap_of(&[
+            ("Inner", &[("G", 0, g)]),
+            ("Outer", &[("A", 0, Int32), ("S", 1, s), ("B", 2, Int32)]),
+        ])
+    }
+
+    #[test]
+    fn a_complete_walk_has_no_stop() {
+        let usmap = single_prop_usmap(MappedPropertyType::Int32);
+        let wire = [&0x0300u16.to_le_bytes()[..], &42i32.to_le_bytes()].concat();
+        let (block, end) = read_root("C", &usmap, &wire);
+        assert!(block.stop.is_none());
+        assert_eq!(end, 6);
+        assert_eq!(block.properties[0].value, PropertyValue::Int(42));
+    }
+
+    /// A nested struct whose walk stops ends the export's walk at the
+    /// struct's slot: the sibling after it does not decode from the bytes
+    /// the struct left unread.
+    #[test]
+    fn a_nested_stop_ends_the_outer_walk() {
+        let usmap = nested_usmap(MappedPropertyType::Unknown(6));
+        let wire = [
+            &0x0700u16.to_le_bytes()[..],
+            &5i32.to_le_bytes(),
+            &0x0300u16.to_le_bytes(),
+            &9i32.to_le_bytes(),
+        ]
+        .concat();
+
+        let (block, end) = read_root("Outer", &usmap, &wire);
+        let names: Vec<_> = block.properties.iter().map(Property::name).collect();
+        assert_eq!(names, ["A"]);
+        let (property, error) = fault_of(block.stop);
+        assert_eq!(&*property, "S");
+        assert!(
+            matches!(
+                error,
+                PaksmithError::AssetParse {
+                    fault: AssetParseFault::UnversionedTypeNotSupported { type_byte: 6, .. },
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+        assert_eq!(end, 8);
+    }
+
+    /// A root with no schema keeps only a reference to its class name: the
+    /// fault, which copies it, is built for a caller that asks for one.
+    #[test]
+    fn a_missing_class_schema_copies_no_name_until_asked() {
+        let usmap = single_prop_usmap(MappedPropertyType::Int32);
+        let class = Arc::from("Gone");
+        let wire = 0x0300u16.to_le_bytes();
+        let mut cur = Cursor::new(&wire[..]);
+        let view = &mut UsmapView::new(&usmap);
+        let block = read_unversioned_root(&mut cur, &class, view, &make_ctx(&[]), "t").unwrap();
+
+        let Some(WalkStop::SchemaMissing { class_name }) = &block.stop else {
+            panic!("the schema is not missing");
+        };
+        assert!(Arc::ptr_eq(class_name, &class));
+        let error = block.into_complete("t").unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                PaksmithError::AssetParse {
+                    asset_path,
+                    fault: AssetParseFault::UnversionedSchemaMissing { class_name },
+                } if asset_path == "t" && class_name == "Gone"
+            ),
+            "{error:?}"
+        );
+    }
+
     /// The missing-schema warning names the class; a long name reaches
     /// it clamped and escaped.
     #[tracing_test::traced_test]
@@ -1409,6 +1592,7 @@ mod tests {
             logs_assert(lines_counted("no schema found for class", 1));
             logs_assert(lines_counted("stopping read", 1));
         }
+        assert!(logs_contain(r#"class_name="Cls" property="Prop""#));
     }
 
     #[test]
@@ -2613,7 +2797,7 @@ mod tests {
 
     /// Each recursion in the Array/Set/Map arms
     /// (`read_element(.., depth + 1)`) and the Struct arm
-    /// (`read_unversioned_properties(.., depth + 1)`) MUST increment
+    /// (`read_unversioned_struct(.., depth + 1)`) MUST increment
     /// depth, or a nested value escapes `MAX_PROPERTY_DEPTH`
     /// (stack-overflow risk). Called near the
     /// cap so one further level trips it, isolating each `+ 1` (kills the
