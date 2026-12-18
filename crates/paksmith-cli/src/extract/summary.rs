@@ -285,6 +285,7 @@ mod tests {
 
     fn skipped(guid: Option<&str>) -> crate::archive_set::SkippedRecord {
         crate::archive_set::SkippedRecord {
+            source: "Paks/d\u{1b}[2J.pak".into(),
             archive: "Paks/d\u{1b}[2J.pak".into(),
             reason: "no_key",
             guid: guid.map(str::to_string),

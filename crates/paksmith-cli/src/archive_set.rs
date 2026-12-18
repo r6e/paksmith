@@ -393,6 +393,9 @@ fn open_skipping(
 /// An archive a run left out, and why.
 #[derive(Debug, Serialize)]
 pub(crate) struct SkippedRecord {
+    /// The archive's path, for matching; [`Self::archive`] displays it.
+    #[serde(skip)]
+    pub(crate) source: PathBuf,
     pub(crate) archive: String,
     /// [`paksmith_core::container::SkipReason::as_str`]'s token.
     pub(crate) reason: &'static str,
@@ -406,6 +409,7 @@ pub(crate) struct SkippedRecord {
 impl From<&SkipNotice> for SkippedRecord {
     fn from(notice: &SkipNotice) -> Self {
         Self {
+            source: notice.source().to_path_buf(),
             archive: notice.source().display().to_string(),
             reason: notice.reason().as_str(),
             guid: notice.guid().map(|g| KeyGuid::from_bytes(g).to_hex()),
@@ -449,6 +453,7 @@ mod tests {
         assert!(notices.incomplete());
         let notices = RunNotices {
             skipped: vec![SkippedRecord {
+                source: "a.pak".into(),
                 archive: "a.pak".into(),
                 reason: "unreadable",
                 guid: None,
@@ -467,6 +472,22 @@ mod tests {
         assert_eq!(Policy::of(Mode::Set, false), Policy::Skip);
     }
 
+    /// A record keeps a non-UTF-8 archive path whole beside its display.
+    #[cfg(unix)]
+    #[test]
+    fn a_skip_record_keeps_its_source_path() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pak = dir.path().join(OsStr::from_bytes(b"x\xff.pak"));
+        let options = OpenOptions::new();
+        let opened = open_archives(std::slice::from_ref(&pak), &options, |_, _| Ok(None)).unwrap();
+        let record = SkippedRecord::from(&opened.skipped[0]);
+        assert_eq!(record.source, pak);
+        assert_eq!(record.archive, pak.display().to_string());
+    }
+
     /// An encrypted index opened with no key is left out as `no_key` with
     /// its zero GUID.
     #[test]
@@ -479,6 +500,9 @@ mod tests {
         assert_eq!(record.archive, pak.display().to_string());
         assert_eq!(record.reason, "no_key");
         assert_eq!(record.guid, Some("00".repeat(16)));
+        let json = serde_json::to_value(&record).unwrap();
+        let keys: Vec<_> = json.as_object().unwrap().keys().cloned().collect();
+        assert_eq!(keys, ["archive", "error", "guid", "reason"]);
         assert!(
             record.error.starts_with("decryption failed"),
             "{}",

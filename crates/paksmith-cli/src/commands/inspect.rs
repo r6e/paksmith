@@ -204,15 +204,12 @@ fn named_mount<'s>(opened: &'s OpenedSet, wanted: &Path) -> paksmith_core::Resul
         Err(invalid(reason))
     };
     let skips = &opened.notices.skipped;
-    if let Some(s) = skips.iter().find(|s| Path::new(&s.archive) == wanted) {
+    if let Some(s) = skips.iter().find(|s| s.source == wanted) {
         return left_out(s);
     }
     let named = |path: &Path| path.file_name() == Some(wanted.as_os_str());
     let matched: Vec<&Mount> = mounts.iter().filter(|m| named(m.source())).collect();
-    let skipped: Vec<_> = skips
-        .iter()
-        .filter(|s| named(Path::new(&s.archive)))
-        .collect();
+    let skipped: Vec<_> = skips.iter().filter(|s| named(&s.source)).collect();
     let how_many = match (&matched[..], &skipped[..]) {
         ([mount], []) => return Ok(mount),
         ([], [s]) => return left_out(s),
@@ -220,7 +217,7 @@ fn named_mount<'s>(opened: &'s OpenedSet, wanted: &Path) -> paksmith_core::Resul
         _ => "several",
     };
     let mut archives = mount_sources(&opened.set);
-    archives.extend(skipped.iter().map(|s| PathBuf::from(&s.archive)));
+    archives.extend(skipped.iter().map(|s| s.source.clone()));
     let archives = crate::profile_paks::join_display(&archives);
     let reason = format!(
         "`{}` names {how_many} of the archives: {archives}",
@@ -236,6 +233,52 @@ mod tests {
     use clap::Parser;
 
     use crate::commands::Command;
+
+    /// A set with nothing mounted that left out each of `paths`, its error
+    /// naming its place in `paths`.
+    #[cfg(unix)]
+    fn left_out(paths: &[PathBuf]) -> crate::archive_set::OpenedSet {
+        let skip = |(i, source): (usize, &PathBuf)| crate::archive_set::SkippedRecord {
+            source: source.clone(),
+            archive: source.display().to_string(),
+            reason: "unreadable",
+            guid: None,
+            error: format!("e{i}"),
+        };
+        crate::archive_set::OpenedSet {
+            mode: crate::archive_set::Mode::Set,
+            inputs: paksmith_core::asset::ParseInputs::default(),
+            set: std::sync::Arc::new(paksmith_core::container::MountedSet::new(Vec::new())),
+            notices: crate::archive_set::RunNotices {
+                skipped: paths.iter().enumerate().map(skip).collect(),
+                ..Default::default()
+            },
+        }
+    }
+
+    /// `--archive` matches a skipped archive by its own path or file name,
+    /// not its lossy display: a non-UTF-8 name says why it was left out, and
+    /// one that displays the same as another matches neither.
+    #[cfg(unix)]
+    #[test]
+    fn archive_matches_a_non_utf8_skipped_archive_exactly() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        use paksmith_core::PaksmithError;
+
+        let name = |bytes: &[u8]| PathBuf::from(OsStr::from_bytes(bytes));
+        let (first, second) = (name(b"Paks/x\xff.pak"), name(b"Paks/x\xfe.pak"));
+        let opened = left_out(&[first.clone(), second]);
+        let reason = |wanted: &PathBuf| match super::named_mount(&opened, wanted) {
+            Err(PaksmithError::InvalidArgument { reason, .. }) => reason,
+            other => panic!("{:?}", other.map(|m| m.source().to_path_buf())),
+        };
+        assert!(reason(&first).ends_with("left out: unreadable: e0"));
+        assert!(reason(&name(b"x\xfe.pak")).ends_with("left out: unreadable: e1"));
+        assert!(reason(&name(b"x\xfd.pak")).contains("names none of"));
+        assert!(reason(&PathBuf::from("x\u{FFFD}.pak")).contains("names none of"));
+    }
 
     /// The archive paths and the asset `inspect` parses from `args`.
     fn parse(args: &[&str]) -> Result<(Vec<PathBuf>, String), clap::Error> {
