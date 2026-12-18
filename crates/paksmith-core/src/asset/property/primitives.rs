@@ -888,6 +888,7 @@ mod tests {
             bulk_reads: Arc::default(),
             decode_warnings: Arc::default(),
             payload_base: None,
+            class_default_object: false,
         }
     }
 

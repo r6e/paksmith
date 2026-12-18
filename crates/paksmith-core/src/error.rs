@@ -4668,7 +4668,8 @@ pub enum AssetWireField {
     /// The `bSerializeGuid` bool32 `UObject::Serialize` writes after a top-level
     /// export's root property block (the tagged `None` terminator, or the
     /// unversioned values) and before class-specific binary fields, gating an
-    /// optional 16-byte object `FGuid`. Shared by every typed reader's
+    /// optional 16-byte object `FGuid`, and that `FGuid` when it would run past
+    /// the export. Shared by every typed reader's
     /// `read_object_guid_tail` step — Phase 3g1.
     ObjectGuidTail,
     // ===== Phase 3g render data (UStaticMesh.Deserialize tail + FStaticMeshRenderData) =====

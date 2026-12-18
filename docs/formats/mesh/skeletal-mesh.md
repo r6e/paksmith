@@ -303,7 +303,9 @@ cursor.position() == total_len
 the `UObject` object-GUID tail (the `bSerializeGuid` bool + optional `FGuid`) is
 consumed **early** in `read_typed` (at the end of segment 1, before segment 2
 begins), so segment 2 — the LODs + the post-loop tail — runs all the way to the
-payload end with nothing trailing.
+payload end with nothing trailing. An export flagged `RF_ClassDefaultObject`
+(0x10) has no tail, and a set flag with fewer than 16 bytes before the export
+end is a fault.[^4]
 
 Any mismatch produces `AssetParseFault::SkeletalLodCursorDesync { position, expected }`,
 which the package walker catches and uses to degrade the asset to `Asset::Generic`
@@ -890,3 +892,5 @@ for the rationale.
 [^2]: `gildor/UEViewer` (Gildor's UModel) — `Unreal/UnrealMesh/UnMesh4.cpp`. Secondary oracle for cooked `FStaticLODModel` LOD header layout (`SerializeRenderItem` field order, `RequiredBones` position, `UseNewCookedFormat` boundary). Consulted to cross-validate CUE4Parse field ordering for the PR3/PR4 wire facts.
 
 [^3]: `FabianFG/CUE4Parse/CUE4Parse/UE4/Versions/FAnimObjectVersion.cs@cf74fc32fe1b40e9fd3440032508c5e1d50cf58d` L24 (`IncreaseBoneIndexLimitPerChunk` = 4) and L75-L77 (fallback: UE 4.21-4.24 → `StoreMarkerNamesOnSkeleton`, 2; UE 4.25 → `NotifyAndSyncMarkerGuids`, 7); `CUE4Parse/UE4/Versions/FUE5ReleaseStreamObjectVersion.cs` L57 (`AddClothMappingLODBias` = 15) and L214-L215 (fallback: before UE 5.0 → `BeforeCustomVersionWasAdded`; UE 5.0 → `SerializeFloatPinDefaultValuesAsSinglePrecision`, 36); `CUE4Parse/UE4/Assets/Exports/SkeletalMesh/FSkeletalMeshVertexClothBuffer.cs` L20-L23 (4 more bytes per `ClothIndexMapping` entry); `CUE4Parse/UE4/Versions/FSkeletalMeshCustomVersion.cs` L42 (`SplitModelAndRenderData` = 12) and L84-L85 (fallback: UE 4.18 → `CompactClothVertexBuffer`, 10; UE 4.19 → `DeprecateSectionDisabledFlag`, 15).
+
+[^4]: `FabianFG/CUE4Parse/CUE4Parse/UE4/Assets/Exports/UObject.cs@18d2b8bce789143dbd30fe67c35e28c394ff05f4` L215 (no tail for an `RF_ClassDefaultObject` export) and L221-L222 (`Unexpected EOF in ObjectGuid` when the set flag leaves fewer than 16 bytes); `CUE4Parse/UE4/Assets/Exports/EObjectFlags.cs` L20 (`RF_ClassDefaultObject = 0x10`).

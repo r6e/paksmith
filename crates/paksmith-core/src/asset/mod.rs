@@ -1140,6 +1140,11 @@ pub struct AssetContext {
     /// stitched buffer, so in-stream bulk payloads record their position;
     /// set per typed export by the package read. `None` records none.
     pub(crate) payload_base: Option<u64>,
+    /// Whether the export a typed reader decodes is a class default object,
+    /// which has no object-GUID tail; set per typed export like
+    /// `payload_base`. Any site handing a typed reader a context must set it
+    /// per export: the default, `false`, reads the tail.
+    pub(crate) class_default_object: bool,
 }
 
 impl AssetContext {
@@ -1177,6 +1182,7 @@ impl AssetContext {
             bulk_reads: Arc::default(),
             decode_warnings: Arc::default(),
             payload_base: None,
+            class_default_object: false,
         }
     }
 

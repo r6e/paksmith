@@ -57,8 +57,8 @@ impl PropertySource<'_, '_> {
     /// Read the head every typed export reader starts with: the root
     /// property block ([`Self::read_root_properties`]), then the object-GUID
     /// tail ([`super::read_object_guid_tail`]), whose GUID no reader keeps.
-    /// CUE4Parse reads that tail after either kind of block
-    /// (`UObject.cs:215-226`).
+    /// CUE4Parse reads that tail after either kind of block, except for a
+    /// class default object (`UObject.cs:215-226`).
     ///
     /// # Errors
     /// Whatever [`Self::read_root_properties`] or the GUID-tail read returns.
@@ -69,8 +69,10 @@ impl PropertySource<'_, '_> {
         asset_path: &str,
     ) -> crate::Result<Vec<Property>> {
         let props = self.read_root_properties(cur, ctx, asset_path)?;
-        let export_end = cur.get_ref().len() as u64;
-        let _object_guid = super::read_object_guid_tail(cur, export_end, asset_path)?;
+        if !ctx.class_default_object {
+            let export_end = cur.get_ref().len() as u64;
+            let _object_guid = super::read_object_guid_tail(cur, export_end, asset_path)?;
+        }
         Ok(props)
     }
 }

@@ -887,6 +887,7 @@ impl Package {
             bulk_reads: Arc::default(),
             decode_warnings: Arc::default(),
             payload_base: None,
+            class_default_object: false,
         };
 
         // Phase 2f: dispatch the unversioned (schema-driven) property
@@ -1386,6 +1387,7 @@ impl Package {
             bulk_reads: Arc::default(),
             decode_warnings: Arc::default(),
             payload_base: None,
+            class_default_object: false,
         }
     }
 }
@@ -1568,6 +1570,7 @@ fn read_payloads(
             let mark = ctx.derived_strings.mark();
             let export_ctx = AssetContext {
                 payload_base: u64::try_from(e.serial_offset).ok(),
+                class_default_object: e.is_class_default_object(),
                 ..ctx.clone()
             };
             match read_typed(
@@ -1842,6 +1845,40 @@ mod tests {
             read_payloads(&bytes, &pkg.exports, &ctx, "x.uasset"),
             limit,
         );
+    }
+
+    /// A typed export whose object-GUID flag is set with under 16 bytes left
+    /// fails its typed read and parses generic; a class default object has
+    /// no tail, so its DataTable stays typed.
+    #[test]
+    fn object_guid_tail_short_falls_back_and_a_cdo_reads_none() {
+        let mut spec = MinimalPackageSpec::default();
+        spec.names.names[2] = crate::asset::FName::new("DataTable");
+        let mut short = vec![0; 8]; // None
+        short.extend_from_slice(&1i32.to_le_bytes()); // bSerializeGuid, no FGuid
+        short.extend_from_slice(&0i32.to_le_bytes()); // NumRows
+        let cdo = vec![0; 12]; // None, NumRows
+        let mut export = spec.exports.exports[0];
+        export.serial_size = 16;
+        let mut cdo_export = export;
+        cdo_export.serial_size = 12;
+        // The flag's wire value, per CUE4Parse `EObjectFlags.cs`.
+        assert_eq!(crate::asset::export_table::RF_CLASS_DEFAULT_OBJECT, 0x10);
+        cdo_export.object_flags = crate::asset::export_table::RF_CLASS_DEFAULT_OBJECT;
+        spec.exports.exports = vec![export, cdo_export];
+        spec.payloads = vec![short, cdo];
+        let MinimalPackage { bytes, .. } = build_minimal(spec);
+
+        let pkg = Package::read_from(&bytes, None, None, "x.uasset").unwrap();
+        assert!(
+            matches!(
+                pkg.payloads[0],
+                crate::asset::Asset::Generic(PropertyBag::Tree { .. })
+            ),
+            "{:?}",
+            pkg.payloads[0]
+        );
+        assert!(matches!(pkg.payloads[1], crate::asset::Asset::DataTable(_)));
     }
 
     /// One package read resolves an enum's value table and a class's schema

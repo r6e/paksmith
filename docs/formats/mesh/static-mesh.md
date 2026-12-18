@@ -109,13 +109,15 @@ Properties terminate with the standard `"None"` tag.
 
 `base.Deserialize` (`UObject::Serialize`) first writes the **object-GUID tail**
 immediately after the tagged-property `None` terminator: a `bSerializeGuid`
-bool32 and, when set, a 16-byte object `FGuid`. `UStaticMesh.Deserialize` then
+bool32 and, when set, a 16-byte object `FGuid`. An export flagged
+`RF_ClassDefaultObject` (0x10) has no tail, and a set flag with fewer than 16
+bytes before the export end is a fault.[^10] `UStaticMesh.Deserialize` then
 reads the fields below. `FStaticMeshRenderData` is **not** the next field after
 `BodySetup` — several more `UStaticMesh`-level fields precede it.[^1]
 
 | field | size | endian | type | semantics |
 |-------|------|--------|------|-----------|
-| object-GUID tail | 4 (+16) | LE | `u32` (bool) + optional `FGuid` | `UObject::Serialize`'s `bSerializeGuid` + conditional 16-byte object GUID, before any class-specific field. |
+| object-GUID tail | 4 (+16) | LE | `u32` (bool) + optional `FGuid` | `UObject::Serialize`'s `bSerializeGuid` + conditional 16-byte object GUID, before any class-specific field. Absent on an `RF_ClassDefaultObject` export; a set flag with fewer than 16 bytes left is a fault.[^10] |
 | `FStripDataFlags` | variable | — | strip-flags struct | Governs which subsections are omitted from cooked output. |
 | `bCooked` | 4 | LE | `u32` (bool) | Expected `1` for cooked content. Guards whether `FStaticMeshRenderData` follows. |
 | `BodySetup` | 4 | LE | `FPackageIndex` | Reference to collision `UBodySetup`. |
@@ -373,3 +375,4 @@ deferred; the pre-4.23 legacy path needs a real fixture for verification.
 [^7]: `gildor2/UEViewer/Unreal/UnrealMesh/UnMesh4.cpp@a0bfb468d42be831b126632fd8a0ae6b3614f981` L2834-L2840 (`bFloatCooked` iff `Ar.Game >= GAME_UE4(20)`); `Unreal/UE4Version.h` L87-L88 (`VER_UE4_19` and `VER_UE4_20` = 516) and L395-L397 (`UE4.19 = 25`, `UE4.20 = 26`, `IncreaseNormalPrecision = 26`).
 [^8]: `FabianFG/CUE4Parse/CUE4Parse/UE4/Versions/VersionContainer.cs@cf74fc32fe1b40e9fd3440032508c5e1d50cf58d` L86 (`StaticMesh.HasVisibleInRayTracing = Game >= GAME_UE4_26`).
 [^9]: `FabianFG/CUE4Parse/CUE4Parse/UE4/Assets/Exports/StaticMesh/FStaticMeshRenderData.cs@77b94fa26cde08d34e80be2ced29c8f8885ff0a7` L75-L77 (`FNaniteResources` read iff `Ar.Game >= GAME_UE5_0`).
+[^10]: `FabianFG/CUE4Parse/CUE4Parse/UE4/Assets/Exports/UObject.cs@18d2b8bce789143dbd30fe67c35e28c394ff05f4` L215 (no tail for an `RF_ClassDefaultObject` export) and L221-L222 (`Unexpected EOF in ObjectGuid` when the set flag leaves fewer than 16 bytes); `CUE4Parse/UE4/Assets/Exports/EObjectFlags.cs` L20 (`RF_ClassDefaultObject = 0x10`).
