@@ -310,7 +310,7 @@ fn archive_naming_a_skipped_archive_says_why() {
 fn archive_name_shared_with_a_skipped_archive_names_several() {
     let dir = tempdir().unwrap();
     let mounted = write_file(dir.path(), "c.pak", &holder(ASSET));
-    let skipped = write_file(dir.path(), "sub/c.pak", b"not a pak");
+    let skipped = write_file(&dir.path().join("sub"), "c.pak", b"not a pak");
     let run =
         |pick: &OsStr| stderr_of(&json_run(&pick_args(&[dir.path().as_os_str()], pick)).code(2));
     let stderr = run("c.pak".as_ref());
