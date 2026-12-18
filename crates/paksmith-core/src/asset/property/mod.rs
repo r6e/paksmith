@@ -20,6 +20,7 @@ use crate::error::{AssetParseFault, AssetWireField, PaksmithError};
 pub mod bag;
 pub mod containers;
 pub mod primitives;
+pub(crate) mod source;
 pub mod tag;
 pub mod text;
 pub(crate) mod unversioned;

@@ -49,7 +49,8 @@ use crate::asset::import_table::{ImportTable, ObjectImport};
 use crate::asset::mappings::Usmap;
 use crate::asset::name_table::NameTable;
 use crate::asset::property::PropertyBag;
-use crate::asset::property::unversioned::{UsmapView, read_unversioned_properties};
+use crate::asset::property::source::PropertySource;
+use crate::asset::property::unversioned::UsmapView;
 use crate::asset::summary::{PKG_UNVERSIONED_PROPERTIES, PackageSummary};
 use crate::asset::{AssetContext, decode_warn, ends_package_read};
 use crate::container::{Mount, MountedSet};
@@ -932,7 +933,6 @@ impl Package {
                     asset_path,
                 )?;
                 let export_slice = carve_export_slice(bytes, export, asset_path)?;
-                let schema = view.class_properties(&class_name, asset_path)?;
 
                 // Typed dispatch is VERSIONED-ONLY. The registered typed
                 // readers (DataTable, Texture2D, …) parse the *tagged*
@@ -953,15 +953,11 @@ impl Package {
                 // fallback) — an unversioned parse error usually signals a
                 // wrong/mismatched `.usmap`, which should fail loudly
                 // rather than silently degrade.
-                let props = read_unversioned_properties(
-                    &mut export_cur,
-                    &class_name,
-                    schema,
-                    &mut view,
-                    &ctx,
-                    asset_path,
-                    0,
-                )?;
+                let props = PropertySource::Unversioned {
+                    view: &mut view,
+                    class_name: &class_name,
+                }
+                .read_root_properties(&mut export_cur, &ctx, asset_path)?;
                 payloads.push(super::Asset::Generic(PropertyBag::tree(props)));
             }
             // Unversioned bodies never reach typed dispatch (they're
@@ -1626,21 +1622,13 @@ fn read_payloads(
         // allocator path and would abort on OOM — violating
         // CLAUDE.md's "no panics in core" invariant). The hot
         // success path stays allocation-free.
-        // UE5 >= 1011: per-object serialization-control byte precedes
-        // the export root's tagged stream (#643). Read inside the
-        // fallible block so its errors degrade to Opaque exactly like
-        // a tag-level parse error would.
-        let bag = match (|| {
-            let mut cur = Cursor::new(export_slice);
-            crate::asset::property::read_class_serialization_control(&mut cur, ctx, asset_path)?;
-            crate::asset::property::read_properties(
-                &mut cur,
-                ctx,
-                0,
-                export_slice.len() as u64,
-                asset_path,
-            )
-        })() {
+        // A fault in the UE5 >= 1011 control byte the tagged source reads
+        // first (#643) degrades to Opaque like a tag-level one.
+        let bag = match PropertySource::Tagged.read_root_properties(
+            &mut Cursor::new(export_slice),
+            ctx,
+            asset_path,
+        ) {
             Ok(props) => {
                 tracing::debug!(
                     asset = &*clamp_path(asset_path),
