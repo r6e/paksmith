@@ -421,8 +421,9 @@ none `--game`/`--detect` supplies a profile's archives
 (`--game hero inspect Game/Content/A.uasset`). In a set the archive mounted
 last that holds the asset serves it, its `.uexp` and bulk companions coming
 from another archive when it holds none, and the document's additive
-`archive` key names it (the table's `pak:` line). One archive path's
-document has no `archive` key.
+`archive` key names it (the table's `pak:` line). A loose file's `archive`
+and `pak:` line name its `--loose` `DIR`, as `list`'s rows do. One archive
+path's document has no `archive` key.
 
 ## Testing
 
