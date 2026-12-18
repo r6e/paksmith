@@ -185,7 +185,16 @@ pub struct ObjectExport {
     pub create_before_create_count: i32,
 }
 
+/// `EObjectFlags::RF_ClassDefaultObject` (CUE4Parse `EObjectFlags.cs`).
+pub(crate) const RF_CLASS_DEFAULT_OBJECT: u32 = 0x10;
+
 impl ObjectExport {
+    /// Whether this export is its class's default object, whose body
+    /// carries no object-GUID tail.
+    pub(crate) fn is_class_default_object(&self) -> bool {
+        self.object_flags & RF_CLASS_DEFAULT_OBJECT != 0
+    }
+
     /// Read one record. The wire shape is version-dependent for UE5
     /// fields; pass the resolved [`AssetVersion`] from the package
     /// summary.

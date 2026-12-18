@@ -349,20 +349,22 @@ pub(crate) fn read_class_serialization_control<R: Read>(
 /// top-level export's root property block (the tagged `None` terminator, or the
 /// unversioned values), before any class-specific binary fields. Per CUE4Parse
 /// `UObject.Deserialize`, a UE4.0+ non-CDO export reads a `bSerializeGuid`
-/// bool32; when it is set **and** ≥16 bytes remain before `export_end`, it then
-/// reads the 16-byte object `FGuid`.
+/// bool32 and, when it is set, the 16-byte object `FGuid`.
 ///
-/// paksmith's input floor (UE4.14+ cooked, non-CDO exports) is always in that
-/// gated range, so the bool32 is unconditionally present. Every typed top-level
-/// export reader reads it through [`source::PropertySource::read_export_head`],
-/// right after the property block, so the cursor lands on the class-specific
-/// binary segment rather than 4 (+16) bytes short.
+/// paksmith's input floor (UE4.14+) is always in that gated range, so the
+/// bool32 is present on every non-CDO export; the caller skips this call for a
+/// class default object. Every typed top-level export reader reads it through
+/// [`source::PropertySource::read_export_head`], right after the property
+/// block, so the cursor lands on the class-specific binary segment rather than
+/// 4 (+16) bytes short.
 /// Returns the FGuid when one was serialized (callers that don't need it
 /// discard it).
 ///
 /// # Errors
 /// [`PaksmithError::AssetParse`] with [`AssetParseFault::InvalidBool32`] on a
-/// non-0/1 flag, or [`PaksmithError::Io`] on EOF.
+/// non-0/1 flag, or with [`AssetParseFault::UnexpectedEof`] when a set flag
+/// leaves fewer than 16 bytes before `export_end`; [`PaksmithError::Io`] on
+/// EOF.
 pub(crate) fn read_object_guid_tail<R: Read + Seek>(
     reader: &mut R,
     export_end: u64,
@@ -373,12 +375,11 @@ pub(crate) fn read_object_guid_tail<R: Read + Seek>(
     if !serialize_guid {
         return Ok(None);
     }
-    // CUE4Parse reads the FGuid only when ≥16 bytes remain before `export_end`
-    // (`Ar.Position + 16 <= validPos`); otherwise the flag is honored but no
-    // guid is consumed.
+    // CUE4Parse: `Ar.Position + 16 > validPos` throws "Unexpected EOF in
+    // ObjectGuid" (`UObject.cs:221-222`).
     let pos = reader.stream_position()?;
     if pos.saturating_add(16) > export_end {
-        return Ok(None);
+        return Err(unexpected_eof(asset_path, AssetWireField::ObjectGuidTail));
     }
     Ok(Some(crate::asset::guid::FGuid::read_from(reader)?))
 }
@@ -792,21 +793,41 @@ mod tests {
         assert_eq!(cur.position(), 20);
     }
 
+    /// A set flag needs 16 bytes before `export_end`, wherever the buffer
+    /// itself ends: CUE4Parse fails "Unexpected EOF in ObjectGuid" short of
+    /// them (`UObject.cs:221-222`).
     #[test]
-    fn object_guid_tail_present_but_short_skips_the_fguid() {
-        // bSerializeGuid = 1 but < 16 bytes remain → None (CUE4Parse validPos
-        // guard); the FGuid is NOT read, only the bool32 is consumed.
+    fn object_guid_tail_needs_sixteen_bytes_before_export_end() {
         let mut buf = Vec::new();
         crate::asset::wire::write_bool32(&mut buf, true).unwrap();
-        buf.extend_from_slice(&[0x22; 8]); // 8 < 16
-        let len = buf.len() as u64;
-        let mut cur = Cursor::new(buf.as_slice());
-        assert!(
-            read_object_guid_tail(&mut cur, len, "x.uasset")
-                .unwrap()
-                .is_none()
+        buf.extend_from_slice(&[0x22; 32]);
+        let read = |export_end| {
+            let mut cur = Cursor::new(buf.as_slice());
+            (
+                read_object_guid_tail(&mut cur, export_end, "x.uasset"),
+                cur.position(),
+            )
+        };
+        let (fits, pos) = read(20);
+        assert_eq!(
+            (fits.unwrap(), pos),
+            (Some(crate::asset::guid::FGuid::from_bytes([0x22; 16])), 20)
         );
-        assert_eq!(cur.position(), 4);
+        for export_end in [19, 12] {
+            let (err, _) = read(export_end);
+            assert!(
+                matches!(
+                    err,
+                    Err(PaksmithError::AssetParse {
+                        fault: AssetParseFault::UnexpectedEof {
+                            field: AssetWireField::ObjectGuidTail,
+                        },
+                        ..
+                    })
+                ),
+                "export_end {export_end}: {err:?}"
+            );
+        }
     }
 
     #[test]
