@@ -26,6 +26,37 @@ use crate::asset::{
     version::AssetVersion,
 };
 
+/// A `.usmap` class entry for [`usmap_of`]: a property, its slot and its
+/// type.
+#[cfg(test)]
+pub(crate) type SlotOf<'a> = (&'a str, u16, crate::asset::mappings::MappedPropertyType);
+
+/// A `.usmap` of `classes`, each a name and its entries, with
+/// `prop_count` one past its last entry's slot, so entries must be in
+/// ascending slot order.
+#[cfg(test)]
+pub(crate) fn usmap_of(classes: &[(&str, &[SlotOf<'_>])]) -> crate::asset::mappings::Usmap {
+    use crate::asset::mappings::{ClassSchema, MappedProperty, Usmap};
+    let schemas = classes.iter().map(|&(name, slots)| {
+        let properties = slots
+            .iter()
+            .map(|(prop, schema_index, prop_type)| MappedProperty {
+                name: Arc::from(*prop),
+                schema_index: *schema_index,
+                array_index: 0,
+                prop_type: prop_type.clone(),
+            });
+        let schema = ClassSchema {
+            name: name.to_string(),
+            super_type: None,
+            prop_count: slots.last().map_or(0, |slot| slot.1.saturating_add(1)),
+            properties: properties.collect(),
+        };
+        (name.to_string(), schema)
+    });
+    Usmap::from_parts(schemas.collect(), std::collections::HashMap::new()).expect("from_parts")
+}
+
 /// Build an `AssetContext` whose name table is the given list of
 /// strings (in wire order), with empty import/export tables and the
 /// default `AssetVersion`. Sufficient for almost every property
