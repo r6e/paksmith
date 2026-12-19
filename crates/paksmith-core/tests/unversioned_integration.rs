@@ -405,8 +405,8 @@ mod tests {
     /// declared index, not the property's position in
     /// `get_all_properties` (which is `0` for the only element). The
     /// audit-flagged bug #358 used `enumerate()` position; a regression
-    /// to that shape would call `is_serialized(0, ..)` against a
-    /// fragment whose first slot is `3`, return `false`, and silently
+    /// to that shape would look slot `0` up against a
+    /// fragment whose first slot is `3`, find nothing, and silently
     /// drop the property.
     ///
     /// This test would have failed when #358 was live; the existing
@@ -494,13 +494,10 @@ mod tests {
     /// order (`[2, 0, 4]`) — Beta is declared first despite having a
     /// higher `schema_index` than Alpha. The wire format itself
     /// always emits fragments in ascending slot order (`[0, 2, 4]`),
-    /// but `Usmap::get_all_properties` returns
-    /// declaration-order — so the decoder must sort by
-    /// `absolute_index` before walking the header's forward-only
-    /// cursor. Without the defensive sort inside
-    /// the decoder, `is_serialized`'s `frag_idx`
-    /// would land past the slot the caller is asking about and
-    /// silently drop properties.
+    /// so `Usmap::get_all_properties` returns entries sorted by
+    /// `absolute_index`. Without that sort the walk's slot cursor
+    /// would pass an entry's slot before reaching the entry and
+    /// silently drop the property.
     ///
     /// This is the adversarial case the wire format can't normally
     /// produce, but a hand-crafted `.usmap` can. Regression coverage
@@ -537,7 +534,7 @@ mod tests {
         assert_eq!(
             props.len(),
             3,
-            "all 3 props should decode under defensive sort"
+            "all 3 props should decode from sorted entries"
         );
         let by_name = |needle: &str| -> &Property {
             props

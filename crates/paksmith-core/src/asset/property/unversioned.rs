@@ -90,11 +90,10 @@ pub fn max_fragments_per_header() -> usize {
 /// `zero_mask_base` is the **bit index into [`UnversionedHeader::
 /// zero_mask`] of this fragment's first value slot**, populated only
 /// when `has_zeros == true` (`0` otherwise; the field is unused for
-/// fragments without a zero mask). Issue #392 surfaced that the
-/// previous "advance once per `is_serialized` call" cursor drifted
-/// under sparse-schema iteration; the per-fragment base lets
-/// `is_serialized` compute the correct bit by adding `schema_idx -
-/// first_num` regardless of which declared slots the caller visits.
+/// fragments without a zero mask). Issue #392 surfaced that a cursor
+/// advanced once per looked-up slot drifted under sparse-schema
+/// iteration; the per-fragment base gives each slot its bit whichever
+/// slots the schema declares.
 #[derive(Debug, Clone)]
 #[allow(
     dead_code,
@@ -208,48 +207,35 @@ impl<'a> UnversionedHeader<'a> {
         self.fragments.iter().any(|frag| frag.value_num > 0)
     }
 
-    /// Returns `true` if the property at `schema_idx` has a serialised
-    /// value (not zero / default).
-    ///
-    /// `frag_idx` is a forward-only cursor — pass by mutable reference
-    /// so the caller can advance through consecutive schema indices in
-    /// one pass.
-    ///
-    /// The zero-mask bit index is computed **per slot** as
-    /// `frag.zero_mask_base + (schema_idx - frag.first_num)`, not as
-    /// a per-call cursor. Issue #392 surfaced that the previous
-    /// per-call advancement drifted when a single `has_zeros=true`
-    /// fragment covered slots the caller skipped (e.g., a schema
-    /// with declared slots `[0, 2]` under a 3-slot fragment).
-    pub fn is_serialized(&self, schema_idx: u16, frag_idx: &mut usize) -> bool {
-        let schema_idx = u32::from(schema_idx);
-        while *frag_idx < self.fragments.len() {
-            let frag = &self.fragments[*frag_idx];
-            let value_start = frag.first_num;
-            let value_end = frag.first_num + u32::from(frag.value_num);
-
-            if schema_idx < value_start {
-                return false; // in the skip range before this fragment
-            }
-            if schema_idx < value_end {
-                if frag.has_zeros {
-                    let slot_offset = schema_idx - frag.first_num;
-                    let bit_idx = (frag.zero_mask_base + slot_offset) as usize;
-                    // A set bit marks a zero slot. The mask covers every
-                    // zero-masked slot, so no bit is missing; CUE4Parse
-                    // reads a missing one as clear (`GetOrFalse`).
-                    let zero = self
-                        .zero_mask
-                        .get(bit_idx / 8)
-                        .is_some_and(|byte| (byte >> (bit_idx % 8)) & 1 == 1);
-                    return !zero;
-                }
-                return true;
-            }
-            *frag_idx += 1;
-        }
-        false
+    /// The slots the fragments mark, in order, as CUE4Parse's `FIterator`
+    /// walks them (`FIterator.cs:24-64`).
+    pub fn slots(&self) -> impl Iterator<Item = HeaderSlot> + '_ {
+        self.fragments.iter().flat_map(move |frag| {
+            (0..u32::from(frag.value_num)).map(move |offset| HeaderSlot {
+                index: frag.first_num + offset,
+                non_zero: !(frag.has_zeros && self.is_zero(frag.zero_mask_base + offset)),
+            })
+        })
     }
+
+    /// Whether zero-mask bit `bit` is set, marking a zero slot. The mask
+    /// covers every zero-masked slot, so no bit is missing; CUE4Parse
+    /// reads a missing one as clear (`GetOrFalse`).
+    fn is_zero(&self, bit: u32) -> bool {
+        let bit = bit as usize;
+        self.zero_mask
+            .get(bit / 8)
+            .is_some_and(|byte| (byte >> (bit % 8)) & 1 == 1)
+    }
+}
+
+/// A schema slot a header marks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct HeaderSlot {
+    /// The slot's absolute index across the class's inheritance chain.
+    pub index: u32,
+    /// Whether a value follows; a zero-masked slot has none.
+    pub non_zero: bool,
 }
 
 /// How an unversioned walk ended: what it decoded, and why it stopped
@@ -418,15 +404,17 @@ fn walk(
     asset_path: &str,
     depth: usize,
 ) -> crate::Result<UnversionedBlock> {
-    // `is_serialized`'s `frag_idx` cursor advances forward only and
-    // wants monotonic input. Callers pass `get_all_properties`'s cached
-    // slice, pre-sorted by `absolute_index` (#370), so iteration is
-    // monotonic by construction — no per-export defensive sort is
-    // needed.
+    // A merge of the header's slots with the entries, both in slot order:
+    // callers pass `get_all_properties`'s cached slice, pre-sorted by
+    // `absolute_index` (#370), so no per-export defensive sort is needed.
     let mut result: Vec<Property> = Vec::new();
-    let mut frag_idx = 0usize;
+    let mut slots = header.slots().peekable();
 
     for resolved in all_props {
+        // No later entry has a slot to read.
+        if slots.peek().is_none() {
+            break;
+        }
         // `absolute_index` is the wire absolute slot index after the
         // child-first-concat inheritance offset (see
         // [`Usmap::get_all_properties`]). The unversioned wire
@@ -434,8 +422,12 @@ fn walk(
         // absolute indices — using `resolved.property.schema_index`
         // directly would mis-decode every inherited class where
         // child + parent overlap at the same per-class index.
-        let schema_idx = resolved.absolute_index;
-        if !header.is_serialized(schema_idx, &mut frag_idx) {
+        let index = u32::from(resolved.absolute_index);
+        while slots.next_if(|slot| slot.index < index).is_some() {}
+        if !slots
+            .peek()
+            .is_some_and(|slot| slot.index == index && slot.non_zero)
+        {
             continue;
         }
         let mapped_prop = &resolved.property;
@@ -1177,14 +1169,11 @@ mod tests {
     }
 
     #[test]
-    fn header_is_serialized_all_present() {
+    fn header_slots_all_present() {
         let bytes = two_prop_header_bytes();
         let mut cur = Cursor::new(bytes.as_slice());
         let hdr = UnversionedHeader::read(&mut cur, "test.uasset").unwrap();
-        let mut fi = 0usize;
-        assert!(hdr.is_serialized(0, &mut fi));
-        assert!(hdr.is_serialized(1, &mut fi));
-        assert!(!hdr.is_serialized(2, &mut fi)); // past end → default
+        assert_eq!(slots_of(&hdr), [(0, true), (1, true)]);
     }
 
     #[test]
@@ -1196,11 +1185,7 @@ mod tests {
         let hdr = UnversionedHeader::read(&mut cur, "test.uasset").unwrap();
         assert_eq!(hdr.fragments[0].first_num, 1);
         assert_eq!(hdr.fragments[0].value_num, 1);
-        let mut fi = 0usize;
-        // schema index 0 is in skip range → not serialised
-        assert!(!hdr.is_serialized(0, &mut fi));
-        // schema index 1 is the one value → serialised
-        assert!(hdr.is_serialized(1, &mut fi));
+        assert_eq!(slots_of(&hdr), [(1, true)]);
     }
 
     #[test]
@@ -1213,20 +1198,26 @@ mod tests {
         let hdr = UnversionedHeader::read(&mut cur, "test.uasset").unwrap();
         assert_eq!(hdr.zero_mask.len(), 1);
         assert_eq!(hdr.fragments[0].zero_mask_base, 0);
-        let mut fi = 0usize;
-        assert!(hdr.is_serialized(0, &mut fi));
-        assert!(!hdr.is_serialized(1, &mut fi));
+        assert_eq!(slots_of(&hdr), [(0, true), (1, false)]);
     }
 
-    /// A zero-masked fragment's mask bits count from its first value slot,
-    /// not from slot 0: skip 1, slots 1 and 2, mask bit 0 set.
+    /// `hdr`'s slots as `(index, non_zero)` pairs.
+    fn slots_of(hdr: &UnversionedHeader) -> Vec<(u32, bool)> {
+        hdr.slots()
+            .map(|slot| (slot.index, slot.non_zero))
+            .collect()
+    }
+
+    /// Slots follow CUE4Parse's `FIterator` (`FIterator.cs:24-64`): each
+    /// fragment's skip, then its values, the zero mask indexed across the
+    /// zero-masked fragments only. Mask `0b111` zeroes the first
+    /// fragment's two slots and the third fragment's first.
     #[test]
-    fn a_zero_mask_after_a_skip_starts_at_the_first_value_slot() {
-        let wire = [0x81, 0x05, 0x01];
+    fn slots_follow_fiterator_order() {
+        let wire = [0x81, 0x04, 0x00, 0x02, 0x82, 0x05, 0x07];
         let hdr = UnversionedHeader::read(&mut Cursor::new(&wire[..]), "t").unwrap();
-        let mut fi = 0usize;
-        assert!(!hdr.is_serialized(1, &mut fi));
-        assert!(hdr.is_serialized(2, &mut fi));
+        let expected = [(1, false), (2, false), (3, true), (6, false), (7, true)];
+        assert_eq!(slots_of(&hdr), expected);
     }
 
     #[test]
@@ -1300,10 +1291,9 @@ mod tests {
         // descending order (Color at 2 first, then Health at 0). The
         // wire stream still encodes values in ascending slot order
         // (Health at slot 0, Color at slot 2) — that's the asset's
-        // FUnversionedHeader convention. Without the defensive sort
-        // of the schema's entries, the `is_serialized`
-        // cursor would advance past slot 0 on the first iteration
-        // and reject the second call as in-the-skip-range.
+        // FUnversionedHeader convention. Without the sorted entries
+        // `get_all_properties` returns, the walk's slot cursor would
+        // advance past slot 0 on the first entry and skip the second.
         let hero = ClassSchema {
             name: "Hero".to_string(),
             super_type: None,
@@ -3200,7 +3190,7 @@ mod tests {
     fn read_unversioned_properties_handles_two_has_zeros_fragments() {
         // End-to-end pin: two `has_zeros=true` fragments across a
         // sparse schema. Verifies that `zero_mask_base` accumulates
-        // correctly between fragments AND that `is_serialized` reads
+        // correctly between fragments AND that `slots` reads
         // from the right bit position for the second fragment's
         // slots.
         //
@@ -3283,10 +3273,10 @@ mod tests {
         // slots was reading the wrong zero-mask bit when the schema
         // walk skipped slot 1.
         //
-        // Old behavior: `zero_mask_idx` advanced once per `is_serialized`
-        // call. Walking slot 0 then slot 2 read bits [0, 1] — but slot
-        // 2's actual mask bit is [2], not [1]. With `zero_mask = 0b010`
-        // (slot 1 zero, slots 0 and 2 non-zero), the old code returned
+        // Old behavior: a mask cursor advanced once per looked-up slot
+        // read bits [0, 1] for slots 0 and 2 — but slot 2's actual mask
+        // bit is [2], not [1]. With `zero_mask = 0b010` (slot 1 zero,
+        // slots 0 and 2 non-zero), the old code returned
         // `false` for slot 2, dropping its decoded value AND leaving
         // its wire bytes orphaned in the stream — every subsequent
         // property would mis-decode.
