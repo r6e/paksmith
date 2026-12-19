@@ -3104,14 +3104,13 @@ pub enum AssetParseFault {
         /// The schema name of the property where decoding stopped.
         property_name: String,
     },
-    /// A nested `StructProperty` encountered during unversioned
-    /// decoding refers to a class whose schema is missing from the
-    /// loaded `.usmap`. The struct's `FUnversionedHeader` cannot be
-    /// safely skipped — its length is schema-defined — so the parser
-    /// stops the property walk rather than mis-positioning the cursor
-    /// onto subsequent property bytes.
+    /// An export's class, or a nested `StructProperty`'s struct, has no
+    /// schema in the loaded `.usmap`, or one that lists no properties. Its
+    /// property block cannot be safely skipped — its length is
+    /// schema-defined — so the parser stops the property walk rather than
+    /// mis-positioning the cursor onto subsequent property bytes.
     UnversionedSchemaMissing {
-        /// The class name whose schema lookup returned no properties.
+        /// The class or struct whose schema lookup returned no properties.
         class_name: String,
     },
     /// Below UE5 1012 (`PROPERTY_TAG_COMPLETE_TYPE_NAME`, which elides the
@@ -3957,8 +3956,8 @@ impl fmt::Display for AssetParseFault {
             ),
             Self::UnversionedSchemaMissing { class_name } => write!(
                 f,
-                "no unversioned schema found for class `{class_name}` (a nested struct \
-                 cannot be decoded without its schema; supply a .usmap covering this class)",
+                "no unversioned schema found for class `{class_name}`, or one with no properties \
+                 (its values cannot be decoded without them; supply a .usmap that lists them)",
                 class_name = clamp(class_name),
             ),
             Self::ArrayOfStructHeaderMissing { array_name } => write!(
@@ -10105,8 +10104,8 @@ mod tests {
         .to_string();
         assert_eq!(
             s,
-            "no unversioned schema found for class `Hero` (a nested struct \
-             cannot be decoded without its schema; supply a .usmap covering this class)"
+            "no unversioned schema found for class `Hero`, or one with no properties \
+             (its values cannot be decoded without them; supply a .usmap that lists them)"
         );
     }
 

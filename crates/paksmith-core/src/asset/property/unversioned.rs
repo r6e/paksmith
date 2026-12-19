@@ -502,7 +502,7 @@ enum StructLayout<'u> {
     /// A typed engine struct's custom-binary decoder.
     Typed(RegisteredStruct),
     /// Any other struct's `.usmap` properties, empty when the `.usmap`
-    /// has none.
+    /// lacks the struct or lists it with no properties.
     Schema(&'u [ResolvedProperty]),
 }
 
