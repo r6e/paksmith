@@ -139,6 +139,10 @@ decides, and the engine version when it records none:
 |--------|---------------|--------|
 | `Vector_NetQuantize`, `Vector_NetQuantize10`, `Vector_NetQuantize100`, `Vector_NetQuantizeNormal` | before UE5, with no custom version | below 5.0: no UE5 file version |
 | `NiagaraVariable`, `NiagaraVariableBase`, `NiagaraDataChannelVariable`, `NiagaraVariableWithOffset` | from `FNiagaraCustomVersion` 64 | 4.26: UE4 file version 522 |
+| `WorldConditionQueryDefinition` | from `FWorldConditionCustomVersion` 1, its own property list, then a 4-byte bool and, if that is set, a property list of `WorldConditionQuerySharedDefinition` | 5.1: UE5 file version 1008 |
+| `PCGPoint` | from `FFortniteReleaseBranchCustomObjectVersion` 13 | 5.4: 1012 |
+| `StateTreeInstanceData` | from `FStateTreeInstanceStorageCustomVersion` 1, a property list of `StateTreeInstanceStorage` | 5.4: 1012 |
+| `ManagedArrayCollection` | from `FFortniteMainBranchObjectVersion` 175 | 5.6: 1017 |
 
 A `.usmap` entry's `schema_index` is the index of its first slot
 within its own class, not the property's position in the file. The
@@ -159,7 +163,7 @@ Slots that `prop_count` counts but no entry covers are gaps.
 | 5 (`NameProperty`) | `Name` | 8 bytes ([`FName`](../primitive/fname.md): `i32` index + `i32` number) |
 | 7 (`DoubleProperty`) | `Double` | 8 bytes LE |
 | 8 (`ArrayProperty`) | `Array` | `i32` element count LE + `count` element bodies |
-| 9 (`StructProperty`) | `TypedStruct` / `Struct` | registered engine structs (`Vector`, `Vector2D`, `Vector4`, `Rotator`, `Quat`, `Color`, `LinearColor`, `Box`, `Box2D`) are the same custom-binary blob as the tagged path, read at natural (version-deterministic, LWC-gated) width; every other engine struct with its own binary layout in the package's version, or with more bytes after its property list (`Guid`, `DateTime`, `SoftObjectPath`, `GameplayTagContainer` and the rest of CUE4Parse's `FScriptStruct` list[^11] but the version-dependent ones under Known divergences), is not decoded and triggers `UnversionedNativeStructUnsupported`; all other struct names are a nested `FUnversionedHeader` + bodies for the struct's `.usmap` schema |
+| 9 (`StructProperty`) | `TypedStruct` / `Struct` | registered engine structs (`Vector`, `Vector2D`, `Vector4`, `Rotator`, `Quat`, `Color`, `LinearColor`, `Box`, `Box2D`) are the same custom-binary blob as the tagged path, read at natural (version-deterministic, LWC-gated) width; every other engine struct with its own binary layout in the package's version, or with more bytes after its property list (`Guid`, `DateTime`, `SoftObjectPath`, `GameplayTagContainer` and the rest of CUE4Parse's `FScriptStruct` list[^11]), is not decoded and triggers `UnversionedNativeStructUnsupported`; all other struct names are a nested `FUnversionedHeader` + bodies for the struct's `.usmap` schema |
 | 10 (`StrProperty`) | `Str` | [`FString`](../primitive/fstring.md) (4-byte length prefix + UTF-8/UTF-16 bytes) |
 | 11 (`TextProperty`) | `Text` | `FText` (see [`text.md`](text.md)) |
 | 17 (`SoftObjectProperty`) | `SoftObjectPath` | [`FName`](../primitive/fname.md) (8 bytes) + [`FString`](../primitive/fstring.md), or `FTopLevelAssetPath` (2 FNames, 16 bytes) + `FString` at UE5 ≥ 1007 (see [`primitives.md`](primitives.md)) |
@@ -396,11 +400,11 @@ tests can read the live value without duplicating the literal.
   - A slot at absolute index 65,535 or above is one no entry covers, since the `.usmap` loader clamps an absolute index past `u16::MAX` to 65,535. CUE4Parse indexes slots as an `int`[^10].
   - A zero-masked slot with no `.usmap` entry is skipped without a warning; CUE4Parse logs one[^10].
   - A last fragment with `value_num = 0` after the header's values marks no slot and is accepted. CUE4Parse throws on it (`FabianFG/CUE4Parse/CUE4Parse/UE4/Assets/Objects/Unversioned/FIterator.cs@18d2b8bce789143dbd30fe67c35e28c394ff05f4` L46-L49).
-  - An engine struct with its own binary layout that paksmith has no decoder for stops the walk, even when the `.usmap` describes its fields; CUE4Parse decodes it[^11]. So do `CacheEventTrack`, `ChaosClothSimulationLodModel`, `ClothLODData`, `ClothLODDataCommon`, `ClothTetherData` and `GroomDataflowSettings`, which are a property list of their own name with more bytes after it; a `CacheEventTrack` with no event struct has none, and stops too.
+  - An engine struct with its own binary layout that paksmith has no decoder for stops the walk, even when the `.usmap` describes its fields; CUE4Parse decodes it[^11]. So do `CacheEventTrack`, `ChaosClothSimulationLodModel`, `ClothLODData`, `ClothLODDataCommon`, `ClothTetherData`, `GroomDataflowSettings` and, from UE 5.1, `WorldConditionQueryDefinition`, which are a property list of their own name with more bytes after it; a `CacheEventTrack` with no event struct has none, and stops too.
   - Engine struct names, the decoded ones' among them, match ignoring ASCII case, since real `.usmap` files spell `Uint64Vector` what CUE4Parse matches exactly as `UInt64Vector`.
   - CUE4Parse reads `MovieSceneFloatChannel` and `MovieSceneDoubleChannel` before their binary layout as a property list of `MovieSceneChannel`[^11]; paksmith stops at each, rather than return another struct's properties under its name.
   - CUE4Parse also reads game-specific structs natively (`FabianFG/CUE4Parse/CUE4Parse/UE4/Assets/Objects/FScriptStruct.cs@18d2b8bce789143dbd30fe67c35e28c394ff05f4` from L230); paksmith has no list of them and walks their `.usmap` schema, which misreads them.
-  - CUE4Parse also picks the layout of `ManagedArrayCollection`, `PCGPoint`, `StateTreeInstanceData` and `WorldConditionQueryDefinition` by version[^11]. paksmith walks their `.usmap` schema at every version, which misreads their binary layout.
+  - CUE4Parse reads `StateTreeInstanceData` from its UE 5.4 layout on as a property list of another struct, `StateTreeInstanceStorage`[^11]; paksmith stops at it, for the same reason as at the channels.
   - A UE5 Early Access package has no UE5 file version, so paksmith takes it for UE 4.27 and stops at `Vector_NetQuantize*`, which CUE4Parse, told the engine version, walks.
   - CUE4Parse reads `MovieSceneTrackIdentifiers` as binary for one game (`FScriptStruct.cs` L154[^11]), which paksmith does not tell apart, so it walks the `.usmap` schema.
   - A nested struct whose `.usmap` schema is missing or lists no properties stops the walk before its header is read, even when the header has no values. CUE4Parse reads a nested struct's header first and needs no schema for an empty one[^10]. paksmith stops because the struct may be one with its own binary layout, a game's own for example, whose first bytes are no header.

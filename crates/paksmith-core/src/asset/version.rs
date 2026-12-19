@@ -383,6 +383,11 @@ pub(crate) const VER_UE5_PROPERTY_TAG_COMPLETE_TYPE_NAME: i32 = 1012;
 /// (referenced nowhere else in that codebase).
 pub(crate) const VER_UE5_ASSETREGISTRY_PACKAGEBUILDDEPENDENCIES: i32 = 1013;
 
+/// UE 5.6 (`OS_SUB_OBJECT_SHADOW_SERIALIZATION`), which ships exactly this
+/// version; the summary refuses it, so only a hand-built context has it.
+/// Source: CUE4Parse `EUnrealEngineObjectUE5Version` and `EGame.GetVersion`.
+pub(crate) const VER_UE5_OS_SUB_OBJECT_SHADOW_SERIALIZATION: i32 = 1017;
+
 /// Resolved version snapshot for one parsed asset. Threaded by `&` or
 /// `Copy` into every downstream parser. Cheap to copy (5 × i32).
 ///
@@ -555,6 +560,12 @@ mod tests {
         assert_eq!(
             VER_UE5_ASSETREGISTRY_PACKAGEBUILDDEPENDENCIES,
             VER_UE5_PROPERTY_TAG_COMPLETE_TYPE_NAME + 1
+        );
+        // After METADATA_SERIALIZATION_OFFSET, VERSE_CELLS and
+        // PACKAGE_SAVED_HASH.
+        assert_eq!(
+            VER_UE5_OS_SUB_OBJECT_SHADOW_SERIALIZATION,
+            VER_UE5_ASSETREGISTRY_PACKAGEBUILDDEPENDENCIES + 4
         );
     }
 

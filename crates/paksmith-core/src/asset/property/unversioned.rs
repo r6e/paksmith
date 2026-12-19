@@ -22,7 +22,13 @@ use std::sync::{Arc, LazyLock};
 
 use byteorder::{LE, ReadBytesExt};
 
-use crate::asset::custom_version::{NIAGARA_CUSTOM_VERSION_GUID, VARIABLES_USE_TYPE_DEF_REGISTRY};
+use crate::asset::custom_version::{
+    ADD_MANAGED_ARRAY_COLLECTION_PROPERTY_SERIALIZATION, FORTNITE_MAIN_BRANCH_OBJECT_VERSION_GUID,
+    FORTNITE_RELEASE_BRANCH_CUSTOM_OBJECT_VERSION_GUID, NIAGARA_CUSTOM_VERSION_GUID,
+    PCG_POINT_STRUCTURED_SERIALIZER, STATE_TREE_ADDED_CUSTOM_SERIALIZATION,
+    STATE_TREE_INSTANCE_STORAGE_CUSTOM_VERSION_GUID, STRUCT_SHARED_DEFINITION,
+    VARIABLES_USE_TYPE_DEF_REGISTRY, WORLD_CONDITION_CUSTOM_VERSION_GUID,
+};
 use crate::asset::name_table::allocation_address;
 use crate::asset::package_index::PackageIndex;
 use crate::asset::property::bag::MAX_PROPERTY_DEPTH;
@@ -33,6 +39,10 @@ use crate::asset::property::text::{FTextHistory, read_ftext};
 use crate::asset::property::{MAX_COLLECTION_ELEMENTS, Property, read_fname_pair};
 use crate::asset::read_asset_fstring;
 use crate::asset::structs::RegisteredStruct;
+use crate::asset::version::{
+    VER_UE5_ADD_SOFTOBJECTPATH_LIST, VER_UE5_OS_SUB_OBJECT_SHADOW_SERIALIZATION,
+    VER_UE5_PROPERTY_TAG_COMPLETE_TYPE_NAME,
+};
 use crate::asset::{AssetContext, decode_warn, ends_package_read};
 use crate::error::{
     AssetParseFault, AssetWireField, BoundsUnit, CollectionKind, PaksmithError,
@@ -601,6 +611,33 @@ fn is_native(struct_name: &str, ctx: &AssetContext) -> bool {
             VARIABLES_USE_TYPE_DEF_REGISTRY,
             // Object version 522, which UE 4.26 also writes.
             file.is_ue4_27_or_later(),
+        )
+    } else if among("PCGPoint") {
+        versions.at_least(
+            FORTNITE_RELEASE_BRANCH_CUSTOM_OBJECT_VERSION_GUID,
+            PCG_POINT_STRUCTURED_SERIALIZER,
+            file.ue5_at_least(VER_UE5_PROPERTY_TAG_COMPLETE_TYPE_NAME),
+        )
+    } else if among("StateTreeInstanceData") {
+        // From here a property list of `StateTreeInstanceStorage`. Walking
+        // that schema under this struct's name would yield properties it
+        // does not have, so the walk stops.
+        versions.at_least(
+            STATE_TREE_INSTANCE_STORAGE_CUSTOM_VERSION_GUID,
+            STATE_TREE_ADDED_CUSTOM_SERIALIZATION,
+            file.ue5_at_least(VER_UE5_PROPERTY_TAG_COMPLETE_TYPE_NAME),
+        )
+    } else if among("WorldConditionQueryDefinition") {
+        versions.at_least(
+            WORLD_CONDITION_CUSTOM_VERSION_GUID,
+            STRUCT_SHARED_DEFINITION,
+            file.ue5_at_least(VER_UE5_ADD_SOFTOBJECTPATH_LIST),
+        )
+    } else if among("ManagedArrayCollection") {
+        versions.at_least(
+            FORTNITE_MAIN_BRANCH_OBJECT_VERSION_GUID,
+            ADD_MANAGED_ARRAY_COLLECTION_PROPERTY_SERIALIZATION,
+            file.ue5_at_least(VER_UE5_OS_SUB_OBJECT_SHADOW_SERIALIZATION),
         )
     } else {
         among(NATIVE_STRUCTS)
@@ -1938,7 +1975,30 @@ mod tests {
             assert!(native(&name, (522, None), None), "{name}");
             assert!(!native(&name, (522, Some(1000)), None), "{name}");
         }
-        let gates = [(NIAGARA, NIAGARA_CUSTOM_VERSION_GUID, 64)];
+        let ue5 = |names, before, from| (names, (522, Some(before)), (522, Some(from)));
+        let gates = [
+            (NIAGARA, NIAGARA_CUSTOM_VERSION_GUID, 64),
+            (
+                ue5("PCGPoint", 1009, 1012),
+                FORTNITE_RELEASE_BRANCH_CUSTOM_OBJECT_VERSION_GUID,
+                13,
+            ),
+            (
+                ue5("StateTreeInstanceData", 1009, 1012),
+                STATE_TREE_INSTANCE_STORAGE_CUSTOM_VERSION_GUID,
+                1,
+            ),
+            (
+                ue5("WorldConditionQueryDefinition", 1004, 1008),
+                WORLD_CONDITION_CUSTOM_VERSION_GUID,
+                1,
+            ),
+            (
+                ue5("ManagedArrayCollection", 1013, 1017),
+                FORTNITE_MAIN_BRANCH_OBJECT_VERSION_GUID,
+                175,
+            ),
+        ];
         for ((names, before, from), guid, threshold) in gates {
             for name in names.split(' ') {
                 assert!(!native(name, before, None), "{name} {before:?}");
