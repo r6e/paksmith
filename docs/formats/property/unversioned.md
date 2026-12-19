@@ -67,7 +67,7 @@ Each export's property stream opens with a run of `u16` fragments
 | 8 | `0x0100` | `is_last` | If set, this is the final fragment; the header ends here. |
 | 15:9 | `0xfe00` (shift 9) | `value_num` | Number of schema slots that have serialised (non-skip) values in this fragment. |
 
-The reader accumulates a running `cumulative_first: u16` cursor to
+The reader accumulates a running `cumulative_first` cursor to
 compute each fragment's `first_num` (the absolute schema-slot index
 of the fragment's first value):
 
@@ -79,7 +79,7 @@ cumulative_first += skip_num + value_num
 Reading continues until `is_last = 1`. The wire format does not
 bound the fragment count itself; an implementation cap belongs in
 §*Implementation hardening* (see `MAX_FRAGMENTS_PER_HEADER` and the
-accumulator-saturation rows in the table).
+accumulator-width rows in the table).
 
 ### Zero-mask byte run
 
@@ -103,9 +103,8 @@ convention.
 
 `total_zero_count` accumulates the per-fragment value counts across
 `has_zeros` fragments and bounds the byte run length per the table
-above. The wire format does not bound this accumulator; saturation
-semantics for the reader are documented in §*Implementation
-hardening*.
+above. The wire format does not bound this accumulator; its width
+is documented in §*Implementation hardening*.
 
 ### Per-property bodies
 
@@ -282,8 +281,8 @@ hardening*.
 | `MAX_USMAP_HEAP_BYTES` | 512 MiB | Bounds the sum the per-section caps leave open, since one file can fill several sections at once: an estimate of the decompressed buffer and of each table parsed from it, charged before each is allocated, refuses a load that would pass it. |
 | `MAX_INHERITANCE_DEPTH` | 64 | Breaks cyclic `super_type` chains in `.usmap`; a malicious cycle would otherwise loop forever in `get_all_properties`. |
 | `MAX_PROPERTY_DEPTH` | 128 | Shared with the tagged path; prevents stack overflow from adversarial `Struct<Struct<...>>` or `Array<Array<...>>` nesting. |
-| `cumulative_first` saturation | `u16::MAX` | Reader MUST accumulate via `saturating_add(skip_num + value_num)`. Adversarial input could otherwise overflow `u16` after roughly `65_535 / 254 ≈ 258` fragments — plain wrapping arithmetic would re-address slot 0 and silently corrupt the property tree. After saturation, a reader SHOULD treat any further schema-slot lookups as not-serialised (default-skip), since the saturated cursor sits beyond every legitimate schema slot index. |
-| `total_zero_count` saturation | `u16::MAX` | Reader MUST also use saturating accumulation. After saturation, out-of-range zero-mask lookups (bits past the parsed buffer) SHOULD default to "zero/default" (i.e. body absent — cursor stays parked), NOT "serialised". Defaulting to "serialised" would attempt a body read from a truncated zero-mask region; defaulting to "default-skip" leaves the cursor undisturbed and lets the next legitimate property tag align. |
+| `cumulative_first` width | 32 bits | A header can address slots past `u16::MAX`: 259 fragments of 254 slots already do. A 16-bit cursor that wraps re-addresses slot 0, and one that saturates drops every value at or past slot 65,535. Under `MAX_FRAGMENTS_PER_HEADER`, 32 bits cannot overflow. CUE4Parse counts slots in an `int`[^10]. |
+| `total_zero_count` width | 32 bits | Sizes the zero mask exactly. A 16-bit count saturates at 517 fragments of 127 zero-masked slots and sizes the mask short, so every byte after it reads from the wrong offset. A mask can then reach about 1 MiB: check it against the bytes left in the export before allocating it. |
 
 Additional implementation hardening notes:
 
@@ -401,4 +400,4 @@ tests can read the live value without duplicating the literal.
 [^7]: `FabianFG/CUE4Parse/CUE4Parse/MappingsProvider/Usmap/UsmapArchiveExtensions.cs@77b94fa26cde08d34e80be2ced29c8f8885ff0a7` L8, L11-L15 — `ReadName` returns no name for the index `-1` (`InvalidNameIndex`); `UsmapProperties.cs` L8 at the same revision reads the super type with it.
 [^8]: `FabianFG/CUE4Parse/CUE4Parse/MappingsProvider/Usmap/UsmapProperties.cs@77b94fa26cde08d34e80be2ced29c8f8885ff0a7` L13-L21 — each entry fills `ArraySize` slots from its index, and an `ArraySize` of 0 fills none; L10-L11 and L24 keep `prop_count` without comparing it to the entry count. `CUE4Parse/MappingsProvider/MappingsSchema.cs` L37-L46 at the same revision looks a header index up in the class's own slots, then, at or past `prop_count`, in its superclass's at the index less `prop_count`. In `atenfyr/UAssetAPI` at `b4e8a012939295a6fd890ddc64e57ea78b709b95`, `UAssetAPI.Tests/TestAssets/TestJson/Outriders.usmap`'s schema `Weapon` lists 81 entries under `prop_count` 80, and `UAssetAPI.Tests/TestAssets/TestUE5_3/RON/ReadyOrNot.usmap`'s `ReadyOrNotBackend` lists 10 under 9; each has one `array_size` 0 entry.
 [^9]: `FabianFG/CUE4Parse/CUE4Parse/MappingsProvider/Usmap/UsmapParser.cs@77b94fa26cde08d34e80be2ced29c8f8885ff0a7` L69-L73 — with no compression the two sizes must be equal, and `ReadExactly` reads `compressed_size` bytes. Its archive is an OffiUtils `RandomAccessStream` (`CUE4Parse/UE4/Readers/FArchive.cs` L19 at the same revision; `Directory.Packages.props` at the same revision pins OffiUtils 3.2.0, whose `NotOfficer/Utils/src/OffiUtils/RandomAccessStream.cs@3c6391fac38e2de58eb6bcfa399bba78645bce4f` L6 derives it from `System.IO.Stream`), so .NET's `Stream.ReadExactly` throws on a short read (Microsoft Learn, `System.IO.Stream.ReadExactly`). `AstroTechies/unrealmodding/unreal_asset/unreal_asset_base/src/unversioned/mod.rs@f4df5d8e75b1e184832384d1865f0b696b90a614` L270-L271 reads `compressed_size` bytes with `read_exact`.
-[^10]: `FabianFG/CUE4Parse/CUE4Parse/UE4/Assets/Exports/UObject.cs@18d2b8bce789143dbd30fe67c35e28c394ff05f4` L347-L363 — `DeserializePropertiesUnversioned` reads the `FUnversionedHeader`, returns at once when it has no values (L350-L351), and only then looks the class's mappings up, throwing when it has none (L362). `FUnversionedHeader.cs` (L14, L38, L43) at the same revision has values when any fragment's `ValueNum` is non-zero; `CUE4Parse/UE4/Assets/Objects/FStructFallback.cs` (L22-L25) reads a nested unversioned struct through the same function; `CUE4Parse/UE4/Assets/AbstractUePackage.cs` (L89) skips an export whose `SerialSize` is 0.
+[^10]: `FabianFG/CUE4Parse/CUE4Parse/UE4/Assets/Exports/UObject.cs@18d2b8bce789143dbd30fe67c35e28c394ff05f4` L347-L363 — `DeserializePropertiesUnversioned` reads the `FUnversionedHeader`, returns at once when it has no values (L350-L351), and only then looks the class's mappings up, throwing when it has none (L362). `FUnversionedHeader.cs` (L14, L38, L43) at the same revision has values when any fragment's `ValueNum` is non-zero; `CUE4Parse/UE4/Assets/Objects/FStructFallback.cs` (L22-L25) reads a nested unversioned struct through the same function; `CUE4Parse/UE4/Assets/AbstractUePackage.cs` (L89) skips an export whose `SerialSize` is 0. `CUE4Parse/UE4/Assets/Objects/Unversioned/FIterator.cs` (L9) at the same revision keeps the slot cursor in an `int`, and `FUnversionedHeader.cs` (L21-L22) the zero-masked and unmasked counts.

@@ -1258,10 +1258,7 @@ impl Usmap {
                 // classes × u16::MAX prop_count each), but the
                 // absolute slot index `is_serialized` consumes is
                 // u16. Saturating cast to u16 surfaces an obviously-
-                // truncated index rather than wrapping silently —
-                // such a class would already be unreachable through
-                // the `FUnversionedHeader` (whose `value_num` is
-                // u16-bounded) and decoding would fail downstream.
+                // truncated index rather than wrapping silently.
                 #[allow(
                     clippy::cast_possible_truncation,
                     reason = "min(u16::MAX) clamps the u32 into u16 range; the cast is lossless after the clamp"

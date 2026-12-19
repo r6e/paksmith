@@ -17,7 +17,7 @@
 //! `unreal_asset_base::unversioned::header::UnversionedHeaderFragment`.
 
 use std::collections::HashMap;
-use std::io::{Cursor, Read};
+use std::io::{BufRead, Cursor};
 use std::sync::{Arc, LazyLock};
 
 use byteorder::{LE, ReadBytesExt};
@@ -50,13 +50,14 @@ const HAS_ZEROS_MASK: u16 = 0x0080;
 const IS_LAST_MASK: u16 = 0x0100;
 const VALUE_NUM_SHIFT: u16 = 9;
 
-/// Maximum fragment count per `FUnversionedHeader`. The header's
-/// `first_num`/`cumulative_first` cursors are `u16`, so no legitimate
-/// header addresses more than `u16::MAX` schema slots and therefore
-/// can't legitimately need more than `u16::MAX` fragments. Without
+/// Maximum fragment count per `FUnversionedHeader`. A `.usmap` slot
+/// index is a `u16`, so no legitimate header addresses more than
+/// `u16::MAX` schema slots and therefore can't legitimately need more
+/// than `u16::MAX` fragments. The cap also keeps the header's `u32`
+/// slot and zero-mask sums from overflowing. Without
 /// this cap, an export payload filled with `is_last=0` `u16`s grows
 /// the fragments vector unbounded — at `MAX_PAYLOAD_BYTES = 256 MiB`
-/// that's ~128M fragments × ~8 bytes each ≈ 1 GiB heap, a clean OOM
+/// that's ~128M fragments × 12 bytes each ≈ 1.5 GiB heap, a clean OOM
 /// vector. Caught by Task 5 R1 security review.
 ///
 /// Exposed to integration tests via [`max_fragments_per_header`] so
@@ -102,29 +103,29 @@ pub fn max_fragments_per_header() -> usize {
 pub(super) struct Fragment {
     pub skip_num: u8,
     pub value_num: u8,
-    pub first_num: u16,
+    pub first_num: u32,
     pub has_zeros: bool,
     pub is_last: bool,
-    pub zero_mask_base: u16,
+    pub zero_mask_base: u32,
 }
 
 /// Parsed `FUnversionedHeader`: a list of fragments + the raw
 /// zero-mask byte run (Lsb0 bit ordering, indexed across `has_zeros`
 /// fragments in encounter order).
 #[derive(Debug, Clone)]
-pub(super) struct UnversionedHeader {
+pub(super) struct UnversionedHeader<'a> {
     pub fragments: Vec<Fragment>,
-    /// Raw zero-mask bytes. Bit ordering is Lsb0: bit 0 of byte 0 is
+    /// Raw zero-mask bytes, borrowed from the export. Bit ordering is Lsb0: bit 0 of byte 0 is
     /// the first `has_zeros`-fragment value slot.
-    pub zero_mask: Vec<u8>,
+    pub zero_mask: &'a [u8],
 }
 
-impl UnversionedHeader {
+impl<'a> UnversionedHeader<'a> {
     /// Read fragments until `is_last`, then the zero-mask bytes (if any).
-    pub fn read(cur: &mut Cursor<&[u8]>, asset_path: &str) -> crate::Result<Self> {
+    pub fn read(cur: &mut Cursor<&'a [u8]>, asset_path: &str) -> crate::Result<Self> {
         let mut fragments: Vec<Fragment> = Vec::new();
-        let mut cumulative_first: u16 = 0;
-        let mut total_zero_count: u16 = 0;
+        let mut cumulative_first: u32 = 0;
+        let mut total_zero_count: u32 = 0;
 
         loop {
             let packed = cur
@@ -134,9 +135,8 @@ impl UnversionedHeader {
             let has_zeros = (packed & HAS_ZEROS_MASK) != 0;
             let is_last = (packed & IS_LAST_MASK) != 0;
             let value_num = (packed >> VALUE_NUM_SHIFT) as u8;
-            let first_num = cumulative_first.saturating_add(u16::from(skip_num));
-            cumulative_first =
-                cumulative_first.saturating_add(u16::from(skip_num) + u16::from(value_num));
+            let first_num = cumulative_first + u32::from(skip_num);
+            cumulative_first = first_num + u32::from(value_num);
 
             // `zero_mask_base` is the running tally of has_zeros-fragment
             // value slots BEFORE this fragment — i.e., the bit index of
@@ -146,7 +146,7 @@ impl UnversionedHeader {
             // `total_zero_count + value_num`.
             let zero_mask_base = if has_zeros {
                 let base = total_zero_count;
-                total_zero_count = total_zero_count.saturating_add(u16::from(value_num));
+                total_zero_count += u32::from(value_num);
                 base
             } else {
                 0
@@ -179,18 +179,21 @@ impl UnversionedHeader {
 
         let zero_mask = if total_zero_count > 0 {
             let byte_count = if total_zero_count <= 8 {
-                1usize
+                1
             } else if total_zero_count <= 16 {
-                2usize
+                2
             } else {
-                usize::from(total_zero_count).div_ceil(32) * 4
+                (total_zero_count as usize).div_ceil(32) * 4
             };
-            let mut mask = vec![0u8; byte_count];
-            cur.read_exact(&mut mask)
-                .map_err(|_| truncated_at(asset_path, AssetWireField::UnversionedZeroMask))?;
+            let body: &'a [u8] = cur.get_ref();
+            let mask = usize::try_from(cur.position())
+                .ok()
+                .and_then(|start| body.get(start..)?.get(..byte_count))
+                .ok_or_else(|| truncated_at(asset_path, AssetWireField::UnversionedZeroMask))?;
+            cur.consume(byte_count);
             mask
         } else {
-            Vec::new()
+            &[]
         };
 
         Ok(UnversionedHeader {
@@ -219,15 +222,11 @@ impl UnversionedHeader {
     /// fragment covered slots the caller skipped (e.g., a schema
     /// with declared slots `[0, 2]` under a 3-slot fragment).
     pub fn is_serialized(&self, schema_idx: u16, frag_idx: &mut usize) -> bool {
+        let schema_idx = u32::from(schema_idx);
         while *frag_idx < self.fragments.len() {
             let frag = &self.fragments[*frag_idx];
             let value_start = frag.first_num;
-            // saturating_add: `first_num` is `u16`, `value_num` is `u8`; an
-            // adversarial header with `first_num` near u16::MAX could overflow
-            // a plain `+` in debug. Saturating to u16::MAX keeps the check
-            // structurally correct (schema_idx < u16::MAX is the same
-            // disjunction we want).
-            let value_end = frag.first_num.saturating_add(u16::from(frag.value_num));
+            let value_end = frag.first_num + u32::from(frag.value_num);
 
             if schema_idx < value_start {
                 return false; // in the skip range before this fragment
@@ -235,18 +234,15 @@ impl UnversionedHeader {
             if schema_idx < value_end {
                 if frag.has_zeros {
                     let slot_offset = schema_idx - frag.first_num;
-                    let bit_idx = usize::from(frag.zero_mask_base) + usize::from(slot_offset);
-                    // Out-of-bounds fallback is `u8::MAX` (all bits set =
-                    // "zero/default") rather than `0` (= "serialised"). A
-                    // bit_idx past the parsed zero_mask buffer is only
-                    // reachable on an adversarial header that saturated
-                    // `total_zero_count` (~257+ fragments × 255 slots); the
-                    // safer arm is to treat the missing slot as default-
-                    // skip, leaving the wire cursor parked rather than
-                    // mis-decoding garbage.
-                    let byte = self.zero_mask.get(bit_idx / 8).copied().unwrap_or(u8::MAX);
-                    let bit = (byte >> (bit_idx % 8)) & 1;
-                    return bit == 0; // 0 = non-zero = serialised; 1 = zero = default
+                    let bit_idx = (frag.zero_mask_base + slot_offset) as usize;
+                    // A set bit marks a zero slot. The mask covers every
+                    // zero-masked slot, so no bit is missing; CUE4Parse
+                    // reads a missing one as clear (`GetOrFalse`).
+                    let zero = self
+                        .zero_mask
+                        .get(bit_idx / 8)
+                        .is_some_and(|byte| (byte >> (bit_idx % 8)) & 1 == 1);
+                    return !zero;
                 }
                 return true;
             }
@@ -1143,7 +1139,7 @@ mod tests {
     use crate::asset::mappings::ClassSchema;
     use crate::asset::property::primitives::{MapEntry, PropertyValue};
     use crate::asset::property::test_utils::{
-        assert_derived_budget_exceeded, make_ctx, make_ctx_with_import, usmap_of,
+        SlotOf, assert_derived_budget_exceeded, make_ctx, make_ctx_with_import, usmap_of,
         with_derived_budget,
     };
 
@@ -1220,6 +1216,17 @@ mod tests {
         let mut fi = 0usize;
         assert!(hdr.is_serialized(0, &mut fi));
         assert!(!hdr.is_serialized(1, &mut fi));
+    }
+
+    /// A zero-masked fragment's mask bits count from its first value slot,
+    /// not from slot 0: skip 1, slots 1 and 2, mask bit 0 set.
+    #[test]
+    fn a_zero_mask_after_a_skip_starts_at_the_first_value_slot() {
+        let wire = [0x81, 0x05, 0x01];
+        let hdr = UnversionedHeader::read(&mut Cursor::new(&wire[..]), "t").unwrap();
+        let mut fi = 0usize;
+        assert!(!hdr.is_serialized(1, &mut fi));
+        assert!(hdr.is_serialized(2, &mut fi));
     }
 
     #[test]
@@ -3344,6 +3351,81 @@ mod tests {
             usize::try_from(cur.position()).unwrap(),
             bytes.len(),
             "all wire bytes must be consumed; orphaned bytes would mis-decode any subsequent property"
+        );
+    }
+
+    /// `n` copies of the fragment `packed`, for a caller to end with one
+    /// marked last.
+    fn fragments(packed: u16, n: usize) -> Vec<u8> {
+        packed.to_le_bytes().repeat(n)
+    }
+
+    /// Zero-masked slots past `u16::MAX` size the mask exactly: 517
+    /// fragments of 127 zero-masked slots need 65,659 bits, 8,208 bytes.
+    #[test]
+    fn a_zero_count_past_u16_reads_the_exact_mask() {
+        let mut wire = fragments(0xFE80, 516);
+        wire.extend(0xFF80u16.to_le_bytes());
+        wire.extend([0xFF; 8208 + 4]);
+        let mut cur = Cursor::new(wire.as_slice());
+        let header = UnversionedHeader::read(&mut cur, "t").unwrap();
+        assert_eq!(
+            (cur.position(), header.zero_mask.len()),
+            (1034 + 8208, 8208)
+        );
+    }
+
+    /// A value run across slot `u16::MAX` reaches it: skips of 65,530
+    /// slots, then ten values, the sixth of them slot 65,535's.
+    #[test]
+    fn a_value_run_past_u16_reads_slot_65535() {
+        let names = ["A", "B", "C", "D", "E", "Last"];
+        let slots: Vec<SlotOf<'_>> = (65530..=u16::MAX)
+            .zip(names)
+            .map(|(slot, name)| (name, slot, MappedPropertyType::Int32))
+            .collect();
+        let mut wire = fragments(0x007F, 515);
+        wire.extend([0x7D, 0x00, 0x00, 0x15]);
+        wire.extend((0..10i32).flat_map(i32::to_le_bytes));
+        let (block, _) = read_root("C", &usmap_of(&[("C", &slots)]), &wire);
+        let last = block.properties.last().map(|p| (p.name(), &p.value));
+        assert_eq!(block.properties.len(), 6);
+        assert_eq!(last, Some(("Last", &PropertyValue::Int(5))));
+    }
+
+    /// Slots past `u16::MAX` keep their own index: a value after skips of
+    /// 65,536 slots is slot 65,536's, not slot 65,535's.
+    #[test]
+    fn a_skip_past_u16_does_not_alias_slot_65535() {
+        let mut wire = fragments(0x007F, 516);
+        wire.extend([0x04, 0x00, 0x00, 0x03]);
+        let header = UnversionedHeader::read(&mut Cursor::new(&wire[..]), "t").unwrap();
+        assert_eq!(
+            header.fragments.last().map(|frag| frag.first_num),
+            Some(65536)
+        );
+    }
+
+    /// The zero mask must fit in the export: 20 zero-masked slots need 4
+    /// bytes.
+    #[test]
+    fn a_mask_one_byte_short_is_truncated() {
+        let wire = [0x80, 0x29, 0xFF, 0xFF, 0xFF, 0xFF];
+        let mut cur = Cursor::new(&wire[..]);
+        assert!(UnversionedHeader::read(&mut cur, "t").is_ok());
+        assert_eq!(cur.position(), 6);
+        let err = UnversionedHeader::read(&mut Cursor::new(&wire[..5]), "t").unwrap_err();
+        assert!(
+            matches!(
+                err,
+                PaksmithError::AssetParse {
+                    fault: AssetParseFault::UnexpectedEof {
+                        field: AssetWireField::UnversionedZeroMask
+                    },
+                    ..
+                }
+            ),
+            "{err:?}"
         );
     }
 
