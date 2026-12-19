@@ -199,6 +199,12 @@ impl UnversionedHeader {
         })
     }
 
+    /// Whether any slot has a value, zero-masked or not: CUE4Parse's
+    /// `HasValues` (`FUnversionedHeader.cs:14, 38, 43`).
+    pub fn has_values(&self) -> bool {
+        self.fragments.iter().any(|frag| frag.value_num > 0)
+    }
+
     /// Returns `true` if the property at `schema_idx` has a serialised
     /// value (not zero / default).
     ///
@@ -328,8 +334,12 @@ impl UnversionedBlock {
 
 /// Read the unversioned property block of an export whose class is
 /// `class_name`, against `view`, which every export of a package read
-/// shares. A class with no schema, `PackageIndex::Null`'s `""` among
-/// them, stops the walk before its header.
+/// shares.
+///
+/// The header comes first, as in CUE4Parse (`UObject.cs:349-363`): an
+/// empty export or a header with no values completes with no schema. A
+/// class with no schema, `PackageIndex::Null`'s `""` among them, stops
+/// the walk at a header with values or one that cannot be read.
 ///
 /// # Errors
 ///
@@ -341,19 +351,29 @@ pub(crate) fn read_unversioned_root(
     ctx: &AssetContext,
     asset_path: &str,
 ) -> crate::Result<UnversionedBlock> {
+    let empty = UnversionedBlock {
+        properties: Vec::new(),
+        stop: None,
+    };
+    if cur.get_ref().is_empty() {
+        return Ok(empty);
+    }
+    let header = UnversionedHeader::read(cur, asset_path);
+    if header.as_ref().is_ok_and(|header| !header.has_values()) {
+        return Ok(empty);
+    }
     let schema = view.class_properties(class_name, asset_path)?;
     if schema.is_empty() {
         let class_name = Arc::clone(class_name);
         let stop = WalkStop::SchemaMissing { class_name };
         return Ok(UnversionedBlock::stopped(Vec::new(), stop));
     }
-    let header = UnversionedHeader::read(cur, asset_path)?;
-    walk(cur, &header, schema, view, ctx, asset_path, 0)
+    walk(cur, &header?, schema, view, ctx, asset_path, 0)
 }
 
 /// Read a nested struct `struct_name` laid out by `schema`, at `depth`.
-/// A missing schema is an error, not an empty struct: the struct's length
-/// is schema-defined.
+/// A missing schema is an error before the header is read: the struct may
+/// have its own binary layout, whose bytes are no header.
 ///
 /// # Errors
 ///
@@ -1420,7 +1440,55 @@ mod tests {
     /// the missing-schema skip.
     fn read_without_schema(class: &str, ctx: &AssetContext) -> crate::Result<Vec<Property>> {
         let usmap = usmap_of(&[]);
-        read_unversioned_properties(&mut Cursor::new(&[][..]), class, &usmap, ctx, "t")
+        let wire = [0x00, 0x03, 0xEE, 0xEE, 0xEE, 0xEE]; // 1 serialized property
+        read_unversioned_properties(&mut Cursor::new(&wire[..]), class, &usmap, ctx, "t")
+    }
+
+    /// A header with no values needs no schema, as in CUE4Parse
+    /// (`UObject.cs:349-351`): the read completes past the header.
+    #[tracing_test::traced_test]
+    #[test]
+    fn an_unmapped_class_with_an_empty_header_completes() {
+        let (block, end) = read_root("Cls", &usmap_of(&[]), &[0x00, 0x01, 0xEE, 0xEE]);
+        assert_eq!(block.properties, [] as [Property; 0]);
+        assert!(block.stop.is_none());
+        assert_eq!(end, 2);
+        assert!(!logs_contain("no schema found"));
+    }
+
+    /// The class schema is looked up only for a header with values.
+    #[cfg(feature = "__test_utils")]
+    #[test]
+    fn a_root_with_no_values_looks_up_no_class_schema() {
+        let usmap = single_prop_usmap(MappedPropertyType::Int32);
+        let lookups = |wire: &[u8]| {
+            let before = class_schema_lookups();
+            let (block, _) = read_root("C", &usmap, wire);
+            assert!(block.stop.is_none());
+            class_schema_lookups() - before
+        };
+        assert_eq!(lookups(&[]), 0);
+        assert_eq!(lookups(&[0x00, 0x01]), 0);
+        assert_eq!(lookups(&[0x00, 0x03, 7, 0, 0, 0]), 1);
+    }
+
+    /// Without a schema, a header with values, one whose only values are
+    /// zero-masked, and one cut short all stop the walk as a missing
+    /// schema, which the generic path logs and reads as an empty tree.
+    #[test]
+    fn an_unmapped_class_with_values_stops() {
+        let headers: [&[u8]; 3] = [&[0x00, 0x03, 0xEE, 0xEE], &[0x80, 0x03, 0x01], &[0x00]];
+        for wire in headers {
+            let (block, _) = read_root("Cls", &usmap_of(&[]), wire);
+            assert_eq!(block.properties, [] as [Property; 0]);
+            assert!(
+                matches!(
+                    &block.stop,
+                    Some(WalkStop::SchemaMissing { class_name }) if &**class_name == "Cls"
+                ),
+                "{wire:02x?}"
+            );
+        }
     }
 
     /// `class` read at depth 0 with its one property, `prop`, of a type the
