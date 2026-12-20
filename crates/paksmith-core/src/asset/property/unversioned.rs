@@ -1929,15 +1929,28 @@ mod tests {
             0x00, 0x03, 0x11, 0x22, 0x33, 0x44, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0,
         ];
         let wire = [&0x0500u16.to_le_bytes()[..], &body].concat();
-        let read = |name| {
-            let (block, end) = read_root("C", &struct_usmap(name), &wire);
+        let read = |usmap| {
+            let (block, end) = read_root("C", &usmap, &wire);
             assert!(block.stop.is_none());
             (block.properties, end)
         };
-        let (props, end) = read("Vector");
+        let without_schema = |name| {
+            let value = MappedPropertyType::Struct {
+                struct_name: Arc::from(name),
+            };
+            let int = MappedPropertyType::Int32;
+            usmap_of(&[("C", &[("G", 0, value), ("N", 1, int)])])
+        };
+        let (props, end) = read(struct_usmap("Vector"));
         assert!(matches!(props[0].value, PropertyValue::TypedStruct(_)));
         assert_eq!((&props[1].value, end), (&PropertyValue::Int(7), 18));
-        assert_eq!(read("vector"), (props, end));
+        for usmap in [
+            struct_usmap("vector"),
+            without_schema("Vector"),
+            without_schema("vector"),
+        ] {
+            assert_eq!(read(usmap), (props.clone(), end));
+        }
     }
 
     /// The layout CUE4Parse picks on each side of every version gate: the
