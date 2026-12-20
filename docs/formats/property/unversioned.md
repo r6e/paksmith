@@ -133,7 +133,7 @@ carries nothing, it only warns[^10].
 
 Some engine structs are a property list in some versions and their own
 binary layout in others[^11]. The package's recorded custom version
-decides, and the engine version when it records none:
+decides, and the engine version when it records none or a negative one:
 
 | Struct | Binary layout | Engine |
 |--------|---------------|--------|

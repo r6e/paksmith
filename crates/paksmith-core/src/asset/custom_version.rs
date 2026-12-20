@@ -468,9 +468,11 @@ impl CustomVersionContainer {
     }
 
     /// Whether the recorded version for `guid` is at least `threshold`, or
-    /// `unrecorded` when the container has no entry for it.
+    /// `unrecorded` when the container has no entry for it or a negative
+    /// one, which CUE4Parse's custom-version `Get`s also pass over.
     pub(crate) fn at_least(&self, guid: FGuid, threshold: i32, unrecorded: bool) -> bool {
         self.version_for(guid)
+            .filter(|&version| version >= 0)
             .map_or(unrecorded, |version| version >= threshold)
     }
 

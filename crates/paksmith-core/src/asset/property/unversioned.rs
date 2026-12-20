@@ -590,8 +590,8 @@ const NIAGARA_VARIABLES: &str = "\
 /// Whether `struct_name` serializes its own binary layout, or more bytes
 /// after its property list, in this package. A struct some version reads
 /// as a property list alone is native on one side of its gate: the
-/// recorded custom version when the package has one, the file version
-/// otherwise, as CUE4Parse's `Get` picks.
+/// recorded custom version when the package has one that is not negative,
+/// the file version otherwise, as CUE4Parse's `Get` picks.
 ///
 /// Names compare without case, as engine names do: real `.usmap` files have
 /// `Uint64Vector` where CUE4Parse has `UInt64Vector`.
@@ -1955,7 +1955,8 @@ mod tests {
 
     /// The layout CUE4Parse picks on each side of every version gate: the
     /// recorded custom version decides when the package has one, whatever
-    /// its file version, and the file version does otherwise.
+    /// its file version, and the file version does otherwise, or when the
+    /// recorded one is negative.
     #[test]
     fn gated_structs_pick_their_layout_by_version() {
         type FileVersion = (i32, Option<i32>);
@@ -2018,6 +2019,8 @@ mod tests {
                 assert!(native(name, from, None), "{name} {from:?}");
                 assert!(!native(name, from, Some((guid, threshold - 1))), "{name}");
                 assert!(native(name, before, Some((guid, threshold))), "{name}");
+                assert!(native(name, from, Some((guid, -1))), "{name}");
+                assert!(!native(name, before, Some((guid, -1))), "{name}");
                 let lower = name.to_ascii_lowercase();
                 assert!(native(&lower, from, None), "{lower}");
             }

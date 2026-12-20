@@ -55,7 +55,7 @@ pub(super) fn ue4_20_mesh_layout(ctx: &AssetContext) -> bool {
 }
 
 /// Whether the package's recorded `FRenderingObjectVersion` is at least
-/// `threshold`, or `unrecorded` when it records none.
+/// `threshold`, or `unrecorded` when it records none or a negative one.
 fn rendering_at_least(ctx: &AssetContext, threshold: i32, unrecorded: bool) -> bool {
     ctx.custom_versions
         .at_least(RENDERING_OBJECT_VERSION_GUID, threshold, unrecorded)
