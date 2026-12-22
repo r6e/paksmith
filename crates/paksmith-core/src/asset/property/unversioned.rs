@@ -510,6 +510,7 @@ fn is_partial_tree_stop(e: &PaksmithError) -> bool {
             fault: AssetParseFault::UnversionedTypeNotSupported { .. }
                 | AssetParseFault::UnversionedSchemaMissing { .. }
                 | AssetParseFault::UnversionedSlotUnmapped { .. }
+                | AssetParseFault::UnversionedNativeStructUnsupported { .. }
                 | AssetParseFault::TextHistoryUnsupportedInElement { .. }
                 // An unsupported FText format-argument type (Gender /
                 // unknown) has an unknowable payload width — same
@@ -525,6 +526,51 @@ fn is_partial_tree_stop(e: &PaksmithError) -> bool {
             ..
         }
     )
+}
+
+/// Engine structs a walk of their own `.usmap` schema can misread at any
+/// version (CUE4Parse `FScriptStruct.cs:78-222`), less the ones the
+/// typed registry decodes. Most have a binary layout; a few, such as
+/// `CacheEventTrack`, follow their property list with more bytes.
+/// Space-separated and sorted, ignoring case.
+const NATIVE_STRUCTS: &str = "\
+    AnimationAttributeIdentifier AttributeCurve Box2f Box3f CacheEventTrack CapsuleShape \
+    ChaosClothSimulationLodModel ClothLODData ClothLODDataCommon ClothTetherData \
+    ColorMaterialInput CompressedRichCurve ControlRigOverrideContainer \
+    DataCacheDuplicatedObjectData DateTime DeprecateSlateVector2D EdGraphPinType \
+    ExpressionInput FontCharacter FontData FrameNumber GameplayTagContainer \
+    GroomDataflowSettings Guid InstancedOverridablePropertyBag InstancedPropertyBag \
+    InstancedStruct InstancedStructArray InstancedStructContainer Int32Point Int32Vector2 \
+    Int64Point Int64Vector Int64Vector2 Int64Vector4 IntPoint IntVector IntVector2 IntVector4 \
+    KeyHandleMap LevelSequenceObjectReferenceMap MaterialAttributesInput \
+    MaterialLayersFunctionsTree MaterialOverrideNanite Matrix Matrix44f MidiEvent \
+    MovieSceneDoubleChannel MovieSceneDoubleValue MovieSceneEvalTemplatePtr \
+    MovieSceneEvaluationFieldEntityTree MovieSceneEvaluationKey MovieSceneEventParameters \
+    MovieSceneFloatChannel MovieSceneFloatValue MovieSceneFrameRange MovieSceneSegment \
+    MovieSceneSegmentIdentifier MovieSceneSequenceID MovieSceneSequenceInstanceDataPtr \
+    MovieSceneSubSectionFieldData MovieSceneSubSequenceTree MovieSceneTimeWarpVariant \
+    MovieSceneTrackFieldData MovieSceneTrackIdentifier MovieSceneTrackImplementationPtr \
+    NameCurveKey NavAgentSelector NiagaraDataInterfaceGPUParamInfo PannerDetails \
+    PCGDataPtrWrapper PCGPointArray PerPlatformBool PerPlatformERigLogicCalculationType \
+    PerPlatformERigLogicFloatingPointType PerPlatformFloat PerPlatformFrameRate \
+    PerPlatformFString PerPlatformInt PerQualityLevelFloat PerQualityLevelInt Plane Plane4d \
+    Plane4f Quat4d Quat4f RawAnimSequenceTrack RichCurveKey RigVMPropertyBag Rotator3d \
+    Rotator3f ScalarMaterialInput SectionEvaluationDataTree ShaderValueTypeHandle \
+    SimpleCurveKey SkeletalMeshSamplingLODBuiltData SkeletalMeshSamplingRegionBuiltData \
+    SmartName SoftClassPath SoftObjectPath Sphere Sphere3d Sphere3f Spline \
+    StringAssetReference StringClassReference StringCurveKey Timespan Transform3f TwoVectors \
+    TypedParameter Uint32Point Uint32Vector4 UInt64Point UInt64Vector UInt64Vector2 \
+    UInt64Vector4 UintVector UintVector2 UintVector4 UniqueNetIdRepl \
+    UniversalObjectLocatorFragment Vector2f Vector2MaterialInput Vector3d Vector3f Vector4d \
+    Vector4f VectorMaterialInput";
+
+/// Whether `struct_name` is in [`NATIVE_STRUCTS`]. Names compare without
+/// case, as engine names do: real `.usmap` files have `Uint64Vector` where
+/// CUE4Parse has `UInt64Vector`.
+fn is_native(struct_name: &str) -> bool {
+    NATIVE_STRUCTS
+        .split(' ')
+        .any(|native| native.eq_ignore_ascii_case(struct_name))
 }
 
 /// The `.usmap` one package read decodes against, resolving each enum's
@@ -550,6 +596,8 @@ type NameMemo<V> = HashMap<usize, (Arc<str>, V)>;
 enum StructLayout<'u> {
     /// A typed engine struct's custom-binary decoder.
     Typed(RegisteredStruct),
+    /// An engine struct in [`NATIVE_STRUCTS`], which has no decoder yet.
+    Native,
     /// Any other struct's `.usmap` properties, empty when the `.usmap`
     /// lacks the struct or lists it with no properties.
     Schema(&'u [ResolvedProperty]),
@@ -641,11 +689,12 @@ impl<'u> UsmapView<'u> {
     }
 
     /// The layout of the struct `struct_name` names: the typed registry's
-    /// decoder when it has one, its name matched ignoring case, otherwise
-    /// the `.usmap` schema. Registered engine structs ("Vector", "Box", …)
-    /// serialize as the same custom binary in unversioned mode as in the
-    /// tagged path, since CUE4Parse's `FScriptStruct` dispatches on struct
-    /// name only (#640).
+    /// decoder when it has one, then [`StructLayout::Native`] for a name in
+    /// [`NATIVE_STRUCTS`], otherwise the `.usmap` schema. The first two
+    /// match names ignoring case ([`is_native`]). Registered engine structs
+    /// ("Vector", "Box", …) serialize as the same custom binary in
+    /// unversioned mode as in the tagged path, since CUE4Parse's
+    /// `FScriptStruct` dispatches on struct name only (#640).
     ///
     /// # Errors
     ///
@@ -664,10 +713,13 @@ impl<'u> UsmapView<'u> {
             |name| {
                 #[cfg(feature = "__test_utils")]
                 STRUCT_LAYOUT_LOOKUPS.with(|lookups| lookups.update(|n| n + 1));
-                crate::asset::structs::lookup_ignoring_case(name).map_or_else(
-                    || StructLayout::Schema(usmap.get_all_properties(name)),
-                    StructLayout::Typed,
-                )
+                if let Some(entry) = crate::asset::structs::lookup_ignoring_case(name) {
+                    StructLayout::Typed(entry)
+                } else if is_native(name) {
+                    StructLayout::Native
+                } else {
+                    StructLayout::Schema(usmap.get_all_properties(name))
+                }
             },
         )
     }
@@ -826,10 +878,18 @@ fn read_unversioned_value(
                 let typed = (entry.decoder)(cur, ctx, expected_end, asset_path)?;
                 PropertyValue::TypedStruct(Box::new(typed))
             }
-            // Unregistered struct: recurse the usmap property-list
-            // schema (CUE4Parse's `FStructFallback` equivalent). A
-            // missing schema fires `UnversionedSchemaMissing` →
-            // partial-tree stop.
+            StructLayout::Native => {
+                return Err(PaksmithError::AssetParse {
+                    asset_path: asset_path.to_string(),
+                    fault: AssetParseFault::UnversionedNativeStructUnsupported {
+                        struct_name: struct_name.to_string(),
+                    },
+                });
+            }
+            // Neither registered nor native: recurse the usmap
+            // property-list schema (CUE4Parse's `FStructFallback`
+            // equivalent). An empty one fires `UnversionedSchemaMissing`
+            // → partial-tree stop.
             StructLayout::Schema(schema) => PropertyValue::Struct {
                 properties: read_unversioned_struct(
                     cur,
@@ -1762,6 +1822,30 @@ mod tests {
         ])
     }
 
+    /// An engine struct with its own binary layout stops the walk at its
+    /// slot even when the `.usmap` describes it: its bytes are not a
+    /// property list. `Uint64Vector2` is how real `.usmap` files spell it.
+    #[test]
+    fn a_native_struct_with_a_schema_stops() {
+        let wire = [&0x0500u16.to_le_bytes()[..], &[0x07; 16], &[0; 4]].concat();
+        for native in ["Guid", "Uint64Vector2"] {
+            let (block, end) = read_root("C", &struct_usmap(native), &wire);
+            assert_eq!((block.properties, end), (vec![], 2), "{native}");
+            let (property, error) = fault_of(block.stop);
+            assert_eq!(property.as_deref(), Some("G"));
+            assert!(
+                matches!(
+                    &error,
+                    PaksmithError::AssetParse {
+                        fault: AssetParseFault::UnversionedNativeStructUnsupported { struct_name },
+                        ..
+                    } if struct_name == native
+                ),
+                "{error:?}"
+            );
+        }
+    }
+
     /// A struct the typed registry decodes is decoded under any spelling,
     /// with a `.usmap` schema for it or not: its bytes are the same.
     #[test]
@@ -1779,6 +1863,26 @@ mod tests {
         assert!(matches!(props[0].value, PropertyValue::TypedStruct(_)));
         assert_eq!((&props[1].value, end), (&PropertyValue::Int(7), 18));
         assert_eq!(read("vector"), (props, end));
+    }
+
+    /// The native list is sorted ignoring case, without blanks or
+    /// duplicates, and names no struct the typed registry decodes.
+    #[test]
+    fn native_structs_are_sorted_and_disjoint_from_the_registry() {
+        let names: Vec<_> = NATIVE_STRUCTS.split(' ').collect();
+        assert_eq!(names.len(), 129);
+        let folded: Vec<_> = names.iter().map(|name| name.to_ascii_lowercase()).collect();
+        assert!(folded.windows(2).all(|w| w[0] < w[1]), "{names:?}");
+        assert!(
+            names
+                .iter()
+                .all(|name| !name.is_empty() && name.trim() == *name)
+        );
+        let typed: Vec<_> = names
+            .iter()
+            .filter(|name| crate::asset::structs::lookup_ignoring_case(name).is_some())
+            .collect();
+        assert_eq!(typed, [] as [&&str; 0]);
     }
 
     /// The missing-schema warning names the class; a long name reaches

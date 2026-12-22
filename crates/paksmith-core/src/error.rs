@@ -3124,6 +3124,15 @@ pub enum AssetParseFault {
         /// The slot's absolute index across the inheritance chain.
         slot: u32,
     },
+    /// An unversioned value is an engine struct that serializes its own
+    /// binary layout (a `Guid`, a `DateTime`, a `SoftObjectPath`, …)
+    /// rather than a property list alone, and paksmith has no decoder for
+    /// it yet. Its width is unknown, so the parser stops the property walk
+    /// rather than reading the struct's bytes as a `.usmap` schema.
+    UnversionedNativeStructUnsupported {
+        /// The struct's name.
+        struct_name: String,
+    },
     /// Below UE5 1012 (`PROPERTY_TAG_COMPLETE_TYPE_NAME`, which elides the
     /// header), an `ArrayProperty` whose `inner_type == "StructProperty"`
     /// declared in its outer tag must be followed (per the
@@ -3976,6 +3985,12 @@ impl fmt::Display for AssetParseFault {
                 "unversioned slot {slot} of class `{class_name}` has a value but no .usmap \
                  entry (the mappings are likely for another build of the game)",
                 class_name = clamp(class_name),
+            ),
+            Self::UnversionedNativeStructUnsupported { struct_name } => write!(
+                f,
+                "unversioned struct `{struct_name}` has an engine binary layout \
+                 that is not yet decoded in unversioned mode",
+                struct_name = clamp(struct_name),
             ),
             Self::ArrayOfStructHeaderMissing { array_name } => write!(
                 f,
@@ -6305,6 +6320,12 @@ mod tests {
                 "CLS",
                 AssetParseFault::UnversionedSchemaMissing {
                     class_name: hostile_name("CLS"),
+                },
+            ),
+            (
+                "STRUCT",
+                AssetParseFault::UnversionedNativeStructUnsupported {
+                    struct_name: hostile_name("STRUCT"),
                 },
             ),
             (
@@ -10144,6 +10165,19 @@ mod tests {
             s,
             "unversioned slot 70000 of class `Hero` has a value but no .usmap \
              entry (the mappings are likely for another build of the game)"
+        );
+    }
+
+    #[test]
+    fn asset_parse_display_unversioned_native_struct_unsupported() {
+        let s = AssetParseFault::UnversionedNativeStructUnsupported {
+            struct_name: "Guid".to_string(),
+        }
+        .to_string();
+        assert_eq!(
+            s,
+            "unversioned struct `Guid` has an engine binary layout \
+             that is not yet decoded in unversioned mode"
         );
     }
 
