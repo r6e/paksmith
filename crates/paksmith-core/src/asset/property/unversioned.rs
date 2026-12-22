@@ -22,6 +22,7 @@ use std::sync::{Arc, LazyLock};
 
 use byteorder::{LE, ReadBytesExt};
 
+use crate::asset::custom_version::{NIAGARA_CUSTOM_VERSION_GUID, VARIABLES_USE_TYPE_DEF_REGISTRY};
 use crate::asset::name_table::allocation_address;
 use crate::asset::package_index::PackageIndex;
 use crate::asset::property::bag::MAX_PROPERTY_DEPTH;
@@ -530,9 +531,10 @@ fn is_partial_tree_stop(e: &PaksmithError) -> bool {
 
 /// Engine structs a walk of their own `.usmap` schema can misread at any
 /// version (CUE4Parse `FScriptStruct.cs:78-222`), less the ones the
-/// typed registry decodes. Most have a binary layout; a few, such as
-/// `CacheEventTrack`, follow their property list with more bytes.
-/// Space-separated and sorted, ignoring case.
+/// typed registry decodes; [`is_native`] adds the ones only some versions
+/// misread. Most have a binary layout; a few, such as `CacheEventTrack`,
+/// follow their property list with more bytes. Space-separated and sorted,
+/// ignoring case.
 const NATIVE_STRUCTS: &str = "\
     AnimationAttributeIdentifier AttributeCurve Box2f Box3f CacheEventTrack CapsuleShape \
     ChaosClothSimulationLodModel ClothLODData ClothLODDataCommon ClothTetherData \
@@ -564,13 +566,45 @@ const NATIVE_STRUCTS: &str = "\
     UniversalObjectLocatorFragment Vector2f Vector2MaterialInput Vector3d Vector3f Vector4d \
     Vector4f VectorMaterialInput";
 
-/// Whether `struct_name` is in [`NATIVE_STRUCTS`]. Names compare without
-/// case, as engine names do: real `.usmap` files have `Uint64Vector` where
-/// CUE4Parse has `UInt64Vector`.
-fn is_native(struct_name: &str) -> bool {
-    NATIVE_STRUCTS
-        .split(' ')
-        .any(|native| native.eq_ignore_ascii_case(struct_name))
+/// Native below UE5 (CUE4Parse `VersionContainer.cs:75`). UE5 Early Access
+/// writes no UE5 version, so its packages pass for UE 4.27's and stop: that
+/// loses the values after one, where UE5's side would misread UE 4.26 and
+/// 4.27.
+const VECTOR_NET_QUANTIZE: &str = "\
+    Vector_NetQuantize Vector_NetQuantize10 Vector_NetQuantize100 Vector_NetQuantizeNormal";
+
+/// Native from UE 4.26 (CUE4Parse `FNiagaraVariableBase.cs:16-22`).
+const NIAGARA_VARIABLES: &str = "\
+    NiagaraDataChannelVariable NiagaraVariable NiagaraVariableBase NiagaraVariableWithOffset";
+
+/// Whether `struct_name` serializes its own binary layout, or more bytes
+/// after its property list, in this package. A struct some version reads
+/// as a property list alone is native on one side of its gate: the
+/// recorded custom version when the package has one, the file version
+/// otherwise, as CUE4Parse's `Get` picks.
+///
+/// Names compare without case, as engine names do: real `.usmap` files have
+/// `Uint64Vector` where CUE4Parse has `UInt64Vector`.
+fn is_native(struct_name: &str, ctx: &AssetContext) -> bool {
+    let among = |names: &str| {
+        names
+            .split(' ')
+            .any(|name| name.eq_ignore_ascii_case(struct_name))
+    };
+    let versions = &ctx.custom_versions;
+    let file = ctx.version;
+    if among(VECTOR_NET_QUANTIZE) {
+        !file.is_ue5()
+    } else if among(NIAGARA_VARIABLES) {
+        versions.at_least(
+            NIAGARA_CUSTOM_VERSION_GUID,
+            VARIABLES_USE_TYPE_DEF_REGISTRY,
+            // Object version 522, which UE 4.26 also writes.
+            file.is_ue4_27_or_later(),
+        )
+    } else {
+        among(NATIVE_STRUCTS)
+    }
 }
 
 /// The `.usmap` one package read decodes against, resolving each enum's
@@ -596,7 +630,7 @@ type NameMemo<V> = HashMap<usize, (Arc<str>, V)>;
 enum StructLayout<'u> {
     /// A typed engine struct's custom-binary decoder.
     Typed(RegisteredStruct),
-    /// An engine struct in [`NATIVE_STRUCTS`], which has no decoder yet.
+    /// An engine struct [`is_native`] accepts, which has no decoder yet.
     Native,
     /// Any other struct's `.usmap` properties, empty when the `.usmap`
     /// lacks the struct or lists it with no properties.
@@ -689,12 +723,13 @@ impl<'u> UsmapView<'u> {
     }
 
     /// The layout of the struct `struct_name` names: the typed registry's
-    /// decoder when it has one, then [`StructLayout::Native`] for a name in
-    /// [`NATIVE_STRUCTS`], otherwise the `.usmap` schema. The first two
-    /// match names ignoring case ([`is_native`]). Registered engine structs
-    /// ("Vector", "Box", …) serialize as the same custom binary in
-    /// unversioned mode as in the tagged path, since CUE4Parse's
-    /// `FScriptStruct` dispatches on struct name only (#640).
+    /// decoder when it has one, then [`StructLayout::Native`] for one
+    /// [`is_native`] in `ctx`'s package, the only package this view reads,
+    /// otherwise the `.usmap` schema. The first two match names ignoring
+    /// case. Registered engine structs ("Vector", "Box", …) serialize as
+    /// the same custom binary in unversioned mode as in the tagged path,
+    /// since CUE4Parse's `FScriptStruct` reads them the same way in both
+    /// modes (#640).
     ///
     /// # Errors
     ///
@@ -702,6 +737,7 @@ impl<'u> UsmapView<'u> {
     fn struct_layout(
         &mut self,
         struct_name: &Arc<str>,
+        ctx: &AssetContext,
         asset_path: &str,
     ) -> crate::Result<StructLayout<'u>> {
         let usmap = self.usmap;
@@ -715,7 +751,7 @@ impl<'u> UsmapView<'u> {
                 STRUCT_LAYOUT_LOOKUPS.with(|lookups| lookups.update(|n| n + 1));
                 if let Some(entry) = crate::asset::structs::lookup_ignoring_case(name) {
                     StructLayout::Typed(entry)
-                } else if is_native(name) {
+                } else if is_native(name, ctx) {
                     StructLayout::Native
                 } else {
                     StructLayout::Schema(usmap.get_all_properties(name))
@@ -860,7 +896,7 @@ fn read_unversioned_value(
                 sub_path,
             }
         }
-        MT::Struct { struct_name } => match view.struct_layout(struct_name, asset_path)? {
+        MT::Struct { struct_name } => match view.struct_layout(struct_name, ctx, asset_path)? {
             // The unversioned reader has no per-property `tag.size`; the
             // decoder's `expected_end` is computed from the registry's
             // version-deterministic `wire_size` (the natural width),
@@ -1230,11 +1266,13 @@ mod tests {
     use std::collections::HashMap;
     use std::io::Cursor;
 
+    use crate::asset::FGuid;
+    use crate::asset::custom_version::{CustomVersion, CustomVersionContainer};
     use crate::asset::mappings::ClassSchema;
     use crate::asset::property::primitives::{MapEntry, PropertyValue};
     use crate::asset::property::test_utils::{
-        SlotOf, assert_derived_budget_exceeded, make_ctx, make_ctx_with_import, usmap_of,
-        with_derived_budget,
+        SlotOf, assert_derived_budget_exceeded, make_ctx, make_ctx_with_import,
+        make_ctx_with_version_and_names, usmap_of, with_derived_budget,
     };
 
     /// An export root read as a generic tree, with a fresh [`UsmapView`]
@@ -1863,6 +1901,79 @@ mod tests {
         assert!(matches!(props[0].value, PropertyValue::TypedStruct(_)));
         assert_eq!((&props[1].value, end), (&PropertyValue::Int(7), 18));
         assert_eq!(read("vector"), (props, end));
+    }
+
+    /// The layout CUE4Parse picks on each side of every version gate: the
+    /// recorded custom version decides when the package has one, whatever
+    /// its file version, and the file version does otherwise.
+    #[test]
+    fn gated_structs_pick_their_layout_by_version() {
+        type FileVersion = (i32, Option<i32>);
+        const NIAGARA: (&str, FileVersion, FileVersion) = (
+            "NiagaraVariable NiagaraVariableBase NiagaraDataChannelVariable \
+             NiagaraVariableWithOffset",
+            (518, None),
+            (522, None),
+        );
+        let native = |name: &str, (ue4, ue5): FileVersion, recorded: Option<(FGuid, i32)>| {
+            let mut ctx = make_ctx_with_version_and_names(ue4, ue5, &["None"]);
+            let versions = recorded.map(|(guid, version)| CustomVersion { guid, version });
+            ctx.custom_versions = Arc::new(CustomVersionContainer {
+                versions: versions.into_iter().collect(),
+            });
+            let usmap = struct_usmap(name);
+            let mut view = UsmapView::new(&usmap);
+            match view.struct_layout(&Arc::from(name), &ctx, "t").unwrap() {
+                StructLayout::Native => true,
+                StructLayout::Schema(schema) => {
+                    assert_eq!(schema.len(), 4);
+                    false
+                }
+                StructLayout::Typed(_) => panic!("{name} is typed"),
+            }
+        };
+
+        for name in ["", "10", "100", "Normal"].map(|suffix| format!("Vector_NetQuantize{suffix}"))
+        {
+            assert!(native(&name, (522, None), None), "{name}");
+            assert!(!native(&name, (522, Some(1000)), None), "{name}");
+        }
+        let gates = [(NIAGARA, NIAGARA_CUSTOM_VERSION_GUID, 64)];
+        for ((names, before, from), guid, threshold) in gates {
+            for name in names.split(' ') {
+                assert!(!native(name, before, None), "{name} {before:?}");
+                assert!(native(name, from, None), "{name} {from:?}");
+                assert!(!native(name, from, Some((guid, threshold - 1))), "{name}");
+                assert!(native(name, before, Some((guid, threshold))), "{name}");
+                let lower = name.to_ascii_lowercase();
+                assert!(native(&lower, from, None), "{lower}");
+            }
+        }
+    }
+
+    /// Either side of a gate on one export: the schema side decodes the
+    /// struct and what follows it, the native side stops before both.
+    #[test]
+    fn a_gated_struct_reads_by_schema_before_its_gate() {
+        let usmap = struct_usmap("NiagaraVariable");
+        // The export's header, the struct's (one value, X), X, then N.
+        let wire = [
+            &0x0500u16.to_le_bytes()[..],
+            &0x0300u16.to_le_bytes(),
+            &7i32.to_le_bytes(),
+            &42i32.to_le_bytes(),
+        ]
+        .concat();
+        let read = |ue4| {
+            let ctx = make_ctx_with_version_and_names(ue4, None, &["None"]);
+            let mut cur = Cursor::new(&wire[..]);
+            let props = read_unversioned_properties(&mut cur, "C", &usmap, &ctx, "t").unwrap();
+            (props, cur.position())
+        };
+        let (props, end) = read(518);
+        assert_eq!((props.len(), end), (2, 12));
+        assert_eq!(props[1].value, PropertyValue::Int(42));
+        assert_eq!(read(522), (vec![], 2));
     }
 
     /// The native list is sorted ignoring case, without blanks or

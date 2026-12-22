@@ -301,6 +301,20 @@ pub const RELEASE_OBJECT_VERSION_GUID: FGuid = FGuid::from_bytes([
 /// value; uses [`RELEASE_OBJECT_VERSION_GUID`]).
 pub const ADD_SKELETAL_MESH_SECTION_DISABLE: i32 = 12;
 
+/// `FNiagaraCustomVersion` GUID. Cited via CUE4Parse `FNiagaraCustomVersion.cs` @ `18d2b8bc`
+/// (`new(0xFCF57AFA, 0x50764283, 0xB9A9E658, 0xFFA02D32)`).
+pub(crate) const NIAGARA_CUSTOM_VERSION_GUID: FGuid = FGuid::from_bytes([
+    0xFA, 0x7A, 0xF5, 0xFC, // A = 0xFCF57AFA (LE)
+    0x83, 0x42, 0x76, 0x50, // B = 0x50764283 (LE)
+    0x58, 0xE6, 0xA9, 0xB9, // C = 0xB9A9E658 (LE)
+    0x32, 0x2D, 0xA0, 0xFF, // D = 0xFFA02D32 (LE)
+]);
+
+/// `FNiagaraCustomVersion::VariablesUseTypeDefRegistry` (position 64), from
+/// which the `FNiagaraVariable` family serializes natively. Stock UE 4.25
+/// records 61 and 4.26 records 66.
+pub(crate) const VARIABLES_USE_TYPE_DEF_REGISTRY: i32 = 64;
+
 /// One row in the custom-version table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CustomVersion {
@@ -406,6 +420,13 @@ impl CustomVersionContainer {
             .iter()
             .find(|cv| cv.guid == guid)
             .map(|cv| cv.version)
+    }
+
+    /// Whether the recorded version for `guid` is at least `threshold`, or
+    /// `unrecorded` when the container has no entry for it.
+    pub(crate) fn at_least(&self, guid: FGuid, threshold: i32, unrecorded: bool) -> bool {
+        self.version_for(guid)
+            .map_or(unrecorded, |version| version >= threshold)
     }
 
     /// Write the container. Test- and fixture-gen-only via the
@@ -692,6 +713,21 @@ mod tests {
         assert_eq!(INCREASED_SKIN_WEIGHT_PRECISION, 90);
         // FUE5ReleaseStreamObjectVersion::RemovingTessellation = 3.
         assert_eq!(REMOVING_TESSELLATION, 3);
+    }
+
+    /// The GUIDs against CUE4Parse's `new FGuid(A, B, C, D)` words, and the
+    /// enum positions, which counting each CUE4Parse enum by script gives.
+    #[test]
+    fn gated_struct_layout_guids_and_positions() {
+        let guids = [(
+            NIAGARA_CUSTOM_VERSION_GUID,
+            [0xFCF5_7AFA, 0x5076_4283, 0xB9A9_E658, 0xFFA0_2D32],
+        )];
+        for (guid, words) in guids {
+            let bytes = words.map(u32::to_le_bytes).concat();
+            assert_eq!(guid, FGuid::from_bytes(bytes.try_into().unwrap()));
+        }
+        assert_eq!(VARIABLES_USE_TYPE_DEF_REGISTRY, 64);
     }
 
     #[test]

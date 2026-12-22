@@ -58,8 +58,7 @@ pub(super) fn ue4_20_mesh_layout(ctx: &AssetContext) -> bool {
 /// `threshold`, or `unrecorded` when it records none.
 fn rendering_at_least(ctx: &AssetContext, threshold: i32, unrecorded: bool) -> bool {
     ctx.custom_versions
-        .version_for(RENDERING_OBJECT_VERSION_GUID)
-        .map_or(unrecorded, |rendering| rendering >= threshold)
+        .at_least(RENDERING_OBJECT_VERSION_GUID, threshold, unrecorded)
 }
 
 /// Wrap a parse `fault` with the asset path.
