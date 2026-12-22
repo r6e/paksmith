@@ -113,6 +113,17 @@ mod tests {
         );
     }
 
+    /// An export with no bytes has no header to read: an empty tree, as
+    /// CUE4Parse skips it (`AbstractUePackage.cs:89`), not a failed
+    /// package.
+    #[test]
+    fn a_zero_byte_unversioned_export_reads_empty() {
+        let MinimalPackage { bytes, .. } = build_minimal_ue4_27_unversioned("Hero", Vec::new());
+        let pkg = Package::read_from(&bytes, None, Some(&hero_usmap()), "test/Hero.uasset")
+            .expect("Package::read_from");
+        assert_eq!(prop_tree(&pkg), [] as [Property; 0]);
+    }
+
     /// `Usmap::get_all_properties` walks the inheritance chain. The
     /// minimal Hero schema has `super_type: None` (the parser maps the
     /// wire "None" sentinel to `None`), so the walk stops after Hero's
