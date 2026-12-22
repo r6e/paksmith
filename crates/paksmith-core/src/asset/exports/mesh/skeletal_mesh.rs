@@ -1208,9 +1208,9 @@ fn read_streamed_data<R: Read>(
 ///    cooked ceiling) + N × `FPackageIndex`, discarded.
 /// 4. UV-channel `SkipFixedArray(4)` — `i32` count + `count × 4` bytes, gated
 ///    `FRenderingObjectVersion` PRESENT-and-`< TextureStreamingMeshUVChannelData`.
-///    `is_some_and` so an ABSENT version does NOT fire; the 4.24 gate guarantees
-///    present `>= 36 > 10`, so this never fires for paksmith's range — kept for
-///    cursor-math completeness only.
+///    An ABSENT or negative version does NOT fire; the 4.24 gate guarantees a
+///    present one is `>= 36 > 10`, so this never fires for paksmith's range —
+///    kept for cursor-math completeness only.
 ///
 /// Sentinel: segment-2 (the LODs + this tail) runs to the export payload end
 /// (the `UObject` object-GUID tail was consumed early in [`read_typed`]). A
@@ -1239,11 +1239,11 @@ fn read_lod_post_loop_tail(
     for _ in 0..dummy_count {
         let _ = read_package_index(cur, asset_path, AssetWireField::SkelDummyObjCount)?;
     }
-    if ctx
-        .custom_versions
-        .version_for(RENDERING_OBJECT_VERSION_GUID)
-        .is_some_and(|v| v < TEXTURE_STREAMING_MESH_UV_CHANNEL_DATA)
-    {
+    if !ctx.custom_versions.at_least(
+        RENDERING_OBJECT_VERSION_GUID,
+        TEXTURE_STREAMING_MESH_UV_CHANNEL_DATA,
+        true,
+    ) {
         let n = read::read_capped_count(
             cur,
             asset_path,
@@ -1309,10 +1309,9 @@ fn read_lod_post_loop_tail(
 /// distinct `SerializeRenderItem_Legacy` header (UE4.19–4.23; this is the
 /// skeletal-LOD `SplitModelAndRenderData` split, NOT the UE4.16 split-asset
 /// `.uexp` cooking split) → returns
-/// [`crate::PaksmithError::UnsupportedFeature`]; an absent version
-/// proceeds, relying on the strict `bool32`
-/// reads + the section reader's caps as the natural backstop against a
-/// legacy-as-new mis-parse.
+/// [`crate::PaksmithError::UnsupportedFeature`]; an absent or negative
+/// version proceeds, relying on the strict `bool32` reads + the section
+/// reader's caps as the natural backstop against a legacy-as-new mis-parse.
 ///
 /// **Multi-LOD iteration (PR4 + PR5a/b/c):** `read_typed` loops over EVERY
 /// `LODModels[i]`. For each LOD it reads the header (sections + required /
@@ -1461,14 +1460,15 @@ pub(crate) fn read_typed(
         // `cooked` block so a non-cooked mesh isn't rejected for a pre-4.24
         // rendering version it never uses. Discriminator: FRenderingObjectVersion
         // >= MaterialShaderMapIdSerialization. Present-and-below → reject;
-        // present-and-at/above → proceed; ABSENT → proceed, relying on
-        // the strict bool32 reads
-        // (bIsLODCookedOut / bInlined) + the section reader's caps/strict-bools as
-        // the natural backstop against a legacy-as-new mis-parse.
-        let rendering_ver = ctx
-            .custom_versions
-            .version_for(RENDERING_OBJECT_VERSION_GUID);
-        if rendering_ver.is_some_and(|v| v < MATERIAL_SHADER_MAP_ID_SERIALIZATION) {
+        // present-and-at/above → proceed; ABSENT or negative → proceed,
+        // relying on the strict bool32 reads (bIsLODCookedOut / bInlined) +
+        // the section reader's caps/strict-bools as the natural backstop
+        // against a legacy-as-new mis-parse.
+        if !ctx.custom_versions.at_least(
+            RENDERING_OBJECT_VERSION_GUID,
+            MATERIAL_SHADER_MAP_ID_SERIALIZATION,
+            true,
+        ) {
             return Err(PaksmithError::UnsupportedFeature {
                 context: "pre-UE4.24 legacy cooked skeletal LOD layout \
                           (SerializeRenderItem_Legacy) not supported"
@@ -2406,6 +2406,12 @@ mod tests {
     /// `GlobalStripFlags` byte. The `bCooked` byte is NOT appended — the gate
     /// tests fault before it, and the success path appends its own.
     fn build_payload_through_skeleton(strip_global: u8) -> Vec<u8> {
+        payload_through_skeleton(strip_global, true)
+    }
+
+    /// [`build_payload_through_skeleton`], with the material's
+    /// `FMeshUVChannelInfo` only when `uv_info`.
+    fn payload_through_skeleton(strip_global: u8, uv_info: bool) -> Vec<u8> {
         let mut payload = Vec::new();
         // Segment 1: empty tagged-property stream + object-GUID tail.
         crate::asset::property::test_utils::write_object_end(&mut payload);
@@ -2420,7 +2426,9 @@ mod tests {
         payload.extend_from_slice(&0i32.to_le_bytes()); // Material FPackageIndex
         fname(&mut payload, 1); // MaterialSlotName "Mat0"
         payload.extend_from_slice(&0i32.to_le_bytes()); // bSerializeImported = 0
-        mesh_uv_channel_info(&mut payload);
+        if uv_info {
+            mesh_uv_channel_info(&mut payload);
+        }
         // FReferenceSkeleton (2 bones at FName 2/3).
         two_bone_reference_skeleton(&mut payload, 2, 3);
         payload
@@ -4161,20 +4169,28 @@ mod tests {
     /// ends after `dummyObjs` with NO UV array on the wire; the cursor must still
     /// land at `total_len`. Pins the `<` against `<=`/`==` (a `<=` mutant would
     /// try to read a UV count that isn't there → land off total_len → Err).
+    /// A negative version counts as no stamp, as in CUE4Parse's `Get()`, and
+    /// does not fire the skip either.
     #[test]
     fn read_lod_post_loop_tail_uv_skip_absent_at_threshold() {
         // rendering == 10 → the strict `< 10` gate does NOT fire; no UV array.
-        let ctx = lod_typed_ctx(&["None"], TEXTURE_STREAMING_MESH_UV_CHANNEL_DATA);
-        let mut tail = Vec::new();
-        tail.push(1u8); // numInlinedLODs
-        tail.push(1u8); // numNonOptionalLODs
-        tail.extend_from_slice(&0i32.to_le_bytes()); // dummyObjs count = 0; tail ends here
-        let total_len = tail.len() as u64;
+        for rendering in [TEXTURE_STREAMING_MESH_UV_CHANNEL_DATA, -1] {
+            let ctx = lod_typed_ctx(&["None"], rendering);
+            let mut tail = Vec::new();
+            tail.push(1u8); // numInlinedLODs
+            tail.push(1u8); // numNonOptionalLODs
+            tail.extend_from_slice(&0i32.to_le_bytes()); // dummyObjs count = 0; tail ends here
+            let total_len = tail.len() as u64;
 
-        let mut cur = Cursor::new(tail.as_slice());
-        read_lod_post_loop_tail(&mut cur, &ctx, total_len, "Mesh.uasset")
-            .expect("at version == 10 the UV skip must NOT fire; tail ends after dummyObjs");
-        assert_eq!(cur.position(), total_len, "no UV skip at the threshold");
+            let mut cur = Cursor::new(tail.as_slice());
+            read_lod_post_loop_tail(&mut cur, &ctx, total_len, "Mesh.uasset")
+                .unwrap_or_else(|e| panic!("rendering {rendering}: no UV skip expected: {e:?}"));
+            assert_eq!(
+                cur.position(),
+                total_len,
+                "rendering {rendering}: no UV skip"
+            );
+        }
     }
 
     /// Append a complete inlined LOD-0 streamed blob matching the `lod_typed_ctx`
@@ -4418,6 +4434,26 @@ mod tests {
             }
             other => panic!("expected UnsupportedFeature, got {other:?}"),
         }
+    }
+
+    /// A negative `FRenderingObjectVersion` counts as no stamp, as in
+    /// CUE4Parse's `Get()`, so the pre-4.24 gate lets the mesh through. The
+    /// material reader reads either as pre-UV-info, where CUE4Parse falls
+    /// back to the engine version (see skeletal-mesh.md).
+    #[test]
+    fn read_typed_accepts_negative_rendering_version() {
+        let ctx = lod_typed_ctx(&["None", "Mat0", "Root", "Hip"], -1);
+        let mut payload =
+            payload_through_skeleton(crate::asset::wire::STRIP_FLAG_EDITOR_DATA, false);
+        payload.extend_from_slice(&1i32.to_le_bytes()); // bCooked = true
+        push_lod_models(&mut payload, 0); // count=0 + the post-loop tail
+
+        let (asset, _bulk) = read_typed(&payload, &ctx, "Mesh.uasset").expect("negative parse");
+        let Asset::SkeletalMesh(data) = asset else {
+            panic!("expected Asset::SkeletalMesh, got {asset:?}");
+        };
+        assert!(data.cooked);
+        assert!(data.lods.is_empty(), "count==0 → no LODs");
     }
 
     #[test]
@@ -4810,9 +4846,8 @@ mod tests {
     }
 
     /// The 4.24 gate proceeds when `FRenderingObjectVersion` is ABSENT
-    /// from the custom-version container. The `is_some_and` gate
-    /// must NOT reject a `None` version; pins it against an `is_some_and`→
-    /// `is_none_or` mutant.
+    /// from the custom-version container; pins the gate's `unrecorded`
+    /// branch.
     ///
     /// Because the rendering GUID is omitted, `read_skeletal_material`'s
     /// `UVChannelData` gate (`rendering >= 10`) is also OFF, so the material is
@@ -4861,30 +4896,16 @@ mod tests {
             None,
         );
 
-        let mut payload = Vec::new();
-        // Segment 1.
-        crate::asset::property::test_utils::write_object_end(&mut payload);
-        // FStripDataFlags: editor data stripped (cooked path), class 0.
-        payload.extend_from_slice(&[crate::asset::wire::STRIP_FLAG_EDITOR_DATA, 0x00]);
-        // ImportedBounds (UE4 28B).
-        for v in [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0] {
-            payload.extend_from_slice(&v.to_le_bytes());
-        }
-        // SkeletalMaterials: count 1 + one 16-byte material (NO UVChannelData,
-        // since the rendering gate is OFF): FPackageIndex(4) + SlotName(8) +
-        // bSerializeImported=0(4).
-        payload.extend_from_slice(&1i32.to_le_bytes());
-        payload.extend_from_slice(&0i32.to_le_bytes()); // Material FPackageIndex
-        fname(&mut payload, 1); // MaterialSlotName "Mat0"
-        payload.extend_from_slice(&0i32.to_le_bytes()); // bSerializeImported = 0
-        // FReferenceSkeleton (2 bones at FName 2/3).
-        two_bone_reference_skeleton(&mut payload, 2, 3);
+        // The material is the 16-byte variant: no UVChannelData, since the
+        // rendering gate is OFF.
+        let mut payload =
+            payload_through_skeleton(crate::asset::wire::STRIP_FLAG_EDITOR_DATA, false);
         // bCooked = true.
         payload.extend_from_slice(&1i32.to_le_bytes());
         // LODModels count = 0 → proves the gate did not reject (no LOD body).
         payload.extend_from_slice(&0i32.to_le_bytes());
-        // Post-loop tail: absent FRenderingObjectVersion → the UV-channel skip's
-        // is_some_and gate does NOT fire, so the tail ends after dummyObjs.
+        // Post-loop tail: absent FRenderingObjectVersion → the UV-channel skip
+        // does NOT fire, so the tail ends after dummyObjs.
         push_lod_tail(&mut payload, 0);
 
         let (asset, _bulk) =

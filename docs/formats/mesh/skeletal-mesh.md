@@ -211,9 +211,9 @@ split 4.23 from 4.24; both CUE4Parse and UEViewer ultimately gate
 `UseNewCookedFormat` on an out-of-band engine version; paksmith refuses
 them at the summary. For a versioned package, paksmith degrades
 `FRenderingObjectVersion` present-and-below-threshold to `UnsupportedFeature`;
-when `FRenderingObjectVersion` is absent from the custom versions, it proceeds with the
-new format and relies on the strict-bool backstop to reject a legacy-as-new
-mis-parse.
+when `FRenderingObjectVersion` is absent from the custom versions or negative,
+it proceeds with the new format and relies on the strict-bool backstop to
+reject a legacy-as-new mis-parse.
 
 #### Streamed blob, the LOD loop, and the BuffersSize seek
 
@@ -283,13 +283,12 @@ export payload ends. Source: oracle `USkeletalMesh.Deserialize` @ `cf74fc32`.[^1
 | 2 | `numInlinedLODs` | 1 | inside `UseNewCookedFormat` block (= always for UE4.24+) | `u8`; read and discarded |
 | 3 | `numNonOptionalLODs` | 1 | same | `u8`; read and discarded |
 | 4 | `dummyObjs` | 4 + N×4 | ungated | `i32` count (capped at `MAX_DUMMY_OBJECTS`) + N × `FPackageIndex`; consumed and discarded |
-| 5 | UV-channel skip | 4 + N×4 | `FRenderingObjectVersion` PRESENT **and** `< TextureStreamingMeshUVChannelData(10)` | `SkipFixedArray(4)`: `i32` count + `count × 4` bytes; **never fires** for UE4.24+ (`is_some_and` gate; the 4.24 boundary guarantees present → `≥ 36 > 10`); kept for cursor-math completeness |
+| 5 | UV-channel skip | 4 + N×4 | `FRenderingObjectVersion` PRESENT, not negative, **and** `< TextureStreamingMeshUVChannelData(10)` | `SkipFixedArray(4)`: `i32` count + `count × 4` bytes; **never fires** for UE4.24+ (the 4.24 boundary guarantees present → `≥ 36 > 10`); kept for cursor-math completeness |
 
 `FNaniteResources` is positionally inside the cooked block but gated on the
 `Game >= UE5.5` engine enum value, which the wire does not carry (see row 1).
-The UV-channel skip uses `is_some_and` (not `is_none_or`) so an ABSENT
-`FRenderingObjectVersion` does not fire the skip, matching CUE4Parse's
-cooked Game-map fallback which returns `≥ 10`.
+An ABSENT or negative `FRenderingObjectVersion` does not fire the UV-channel
+skip, matching CUE4Parse's cooked Game-map fallback which returns `≥ 10`.
 
 #### Cursor-landing sentinel
 
@@ -753,7 +752,7 @@ See `docs/security/allocation-caps.md` for the broader policy.
   matching offset MUST decode them as a new-format skin-weight
   header expecting 32 bytes of fixed-stride `WeightData` to follow.
 - **Cross-validation oracle:** CUE4Parse[^1] (sole oracle; see [`static-mesh.md`](static-mesh.md) Verification for details on why no Rust counterpart exists).
-- **Known divergences:** the deliberately UNVERIFIED contracts noted in the *Paksmith implementation* section below (the `BuffersSize` streamed-blob seek and the non-inlined LOD `element_count > 0` gate), pending a real cooked fixture to confirm against.
+- **Known divergences:** the deliberately UNVERIFIED contracts noted in the *Paksmith implementation* section below (the `BuffersSize` streamed-blob seek and the non-inlined LOD `element_count > 0` gate), pending a real cooked fixture to confirm against. An `FSkeletalMaterial` whose package records no `FEditorObjectVersion`, `FCoreObjectVersion`, `FRenderingObjectVersion` or `FFortniteMainBranchObjectVersion`, or a negative one, is read without the field that version gates; CUE4Parse falls back to the engine version instead, which reads `UVChannelData` from `GAME_UE4_14` on (CUE4Parse @ `18d2b8bce789143dbd30fe67c35e28c394ff05f4` `FSkeletalMaterial.cs` L55).
 
 ## Paksmith implementation
 

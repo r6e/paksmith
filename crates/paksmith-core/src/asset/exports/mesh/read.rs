@@ -25,8 +25,8 @@ use crate::error::{AssetParseFault, AssetWireField, BoundsUnit, PaksmithError};
 /// LOD's ray-tracing geometry array. 4.24 and 4.25 both write object version
 /// 518, so this reads the package's `FRenderingObjectVersion` (4.24 records 36,
 /// 4.25 records 43) and falls back to the object version when the package
-/// records none, as CUE4Parse and UEViewer fall back to their configured
-/// engine. Both gate `bForceOpaque` on
+/// records none or a negative one, as CUE4Parse and UEViewer fall back to
+/// their configured engine. Both gate `bForceOpaque` on
 /// [`STATIC_MESH_SECTION_FORCE_OPAQUE_FIELD`] and the other two on engine
 /// 4.25.
 pub(super) fn ue4_25_mesh_layout(ctx: &AssetContext) -> bool {
@@ -42,8 +42,8 @@ pub(super) fn ue4_25_mesh_layout(ctx: &AssetContext) -> bool {
 /// static-mesh `ScreenSize` entries as `FPerPlatformFloat`. 4.19 and
 /// 4.20 both write object version 516, so this reads the package's
 /// `FRenderingObjectVersion` (4.19 records 25, 4.20 records 26) and falls back
-/// to the object version when the package records none. CUE4Parse gates the
-/// `FPackedNormal` XOR on [`INCREASE_NORMAL_PRECISION`] and the
+/// to the object version when the package records none or a negative one.
+/// CUE4Parse gates the `FPackedNormal` XOR on [`INCREASE_NORMAL_PRECISION`] and the
 /// `FPackedRGBA16N` XOR and screen sizes on engine 4.20; UEViewer gates all
 /// three on engine 4.20.
 pub(super) fn ue4_20_mesh_layout(ctx: &AssetContext) -> bool {

@@ -318,8 +318,9 @@ See `docs/security/allocation-caps.md` for the broader policy.
   CUE4Parse gates both on `GAME_UE4_23`. The reader applies the
   distance-field block's class-strip bit (`0x01`) without a version gate;
   CUE4Parse applies it only from `GAME_UE4_21`. A 4.19 mesh that records
-  no `FRenderingObjectVersion` has its `ScreenSize` entries read as
-  `FPerPlatformFloat`, where CUE4Parse keys them on `GAME_UE4_20`[^6].
+  no `FRenderingObjectVersion`, or a negative one, has its `ScreenSize`
+  entries read as `FPerPlatformFloat`, where CUE4Parse keys them on
+  `GAME_UE4_20`[^6].
 
 ## Paksmith implementation
 
