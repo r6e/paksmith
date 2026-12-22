@@ -48,6 +48,11 @@ impl<V> NameRegistry<V> {
     pub(crate) fn contains_key(&self, name: &str) -> bool {
         self.get(name).is_some()
     }
+
+    #[cfg(test)]
+    pub(crate) fn values(&self) -> impl Iterator<Item = &V> {
+        self.entries.values()
+    }
 }
 
 #[cfg(test)]

@@ -500,7 +500,7 @@ fn walk(
         } else {
             // Charged once built, so a slot left out costs nothing; a
             // default is one value, built from no wire bytes.
-            match zero_value(mapped_prop, view, asset_path) {
+            match zero_value(mapped_prop, view, ctx, asset_path) {
                 Ok(None) => continue,
                 Ok(Some(value)) => view.charge_values(1, asset_path).map(|()| value),
                 Err(error) => Err(error),
@@ -985,15 +985,7 @@ fn read_unversioned_value(
             // typed-decode with a PER-ELEMENT boundary — sidestepping
             // the tagged path's whole-array `expected_end` hazard
             // (`containers::read_struct_property` doc).
-            StructLayout::Typed(entry) => {
-                // Plain add, matching the 3g/3h callers (`FBox::read_from`,
-                // `render_data.rs`): `position()` is bounded by the
-                // in-memory slice length and `wire_size` is <= 49, so the
-                // u64 add cannot overflow.
-                let expected_end = cur.position() + (entry.wire_size)(ctx);
-                let typed = (entry.decoder)(cur, ctx, expected_end, asset_path)?;
-                PropertyValue::TypedStruct(Box::new(typed))
-            }
+            StructLayout::Typed(entry) => decode_typed(entry, cur, ctx, asset_path)?,
             StructLayout::Native => {
                 return Err(PaksmithError::AssetParse {
                     asset_path: asset_path.to_string(),
@@ -1160,6 +1152,29 @@ fn read_unversioned_value(
     })
 }
 
+/// `entry`'s typed struct, decoded from `cur`.
+///
+/// # Errors
+///
+/// The decoder's.
+fn decode_typed(
+    entry: RegisteredStruct,
+    cur: &mut Cursor<&[u8]>,
+    ctx: &AssetContext,
+    asset_path: &str,
+) -> crate::Result<PropertyValue> {
+    // Plain add, matching the 3g/3h callers (`FBox::read_from`,
+    // `render_data.rs`): `position()` is bounded by the in-memory slice
+    // length and `wire_size` is <= 49, so the u64 add cannot overflow.
+    let expected_end = cur.position() + (entry.wire_size)(ctx);
+    let typed = (entry.decoder)(cur, ctx, expected_end, asset_path)?;
+    Ok(PropertyValue::TypedStruct(Box::new(typed)))
+}
+
+/// The bytes a zero-masked typed struct decodes from: wider than any
+/// registered struct, the widest being a UE5 `Box` at 49 bytes.
+static ZERO_STRUCT_BYTES: [u8; 64] = [0; 64];
+
 /// A shared `"None"`, the name a default `FName` holds, cloned by
 /// refcount like [`EMPTY_ARC_STR`].
 static NONE_ARC_STR: LazyLock<Arc<str>> = LazyLock::new(|| Arc::from("None"));
@@ -1198,15 +1213,18 @@ fn enum_value(
 /// The value a zero-masked slot of `prop` holds, which no wire bytes
 /// carry, as CUE4Parse's `ReadType.ZERO` tags build it
 /// (`UObject.cs:390-392`): a type's zero, an empty collection, an enum's
-/// ordinal 0. `None` for a type paksmith leaves out: a struct, or a type
-/// it cannot decode.
+/// ordinal 0, a decoded struct's all-zero value (`new X()`), any other
+/// struct empty. `None` for a type paksmith leaves out: an engine struct
+/// it has no decoder for, or a type it cannot decode.
 ///
 /// # Errors
 ///
-/// [`UsmapView::enum_values`]'s.
+/// [`UsmapView::enum_values`]'s and [`UsmapView::struct_layout`]'s, and
+/// a typed struct decoder's on zero bytes.
 fn zero_value(
     prop: &MappedProperty,
     view: &mut UsmapView<'_>,
+    ctx: &AssetContext,
     asset_path: &str,
 ) -> crate::Result<Option<PropertyValue>> {
     use MappedPropertyType as MT;
@@ -1252,7 +1270,18 @@ fn zero_value(
             value_type: intern_wire_name(mapped_type_wire_name(value)),
             entries: Vec::new(),
         },
-        MT::Struct { .. } | MT::Unknown(_) => return Ok(None),
+        MT::Struct { struct_name } => match view.struct_layout(struct_name, ctx, asset_path)? {
+            StructLayout::Typed(entry) => {
+                let zeros = &mut Cursor::new(&ZERO_STRUCT_BYTES[..]);
+                decode_typed(entry, zeros, ctx, asset_path)?
+            }
+            StructLayout::Native => return Ok(None),
+            StructLayout::Schema(_) => PropertyValue::Struct {
+                struct_name: Arc::clone(struct_name),
+                properties: Vec::new(),
+            },
+        },
+        MT::Unknown(_) => return Ok(None),
     }))
 }
 
@@ -2349,14 +2378,18 @@ mod tests {
         }
     }
 
-    /// A zero-masked slot of a type paksmith has no default for is left
-    /// out at no cost to the value budget, and the slot behind it decodes.
+    /// A zero-masked slot of a type paksmith has no default for, here an
+    /// undecodable type and an engine struct with no decoder, is left out
+    /// at no cost to the value budget, and the slot behind it decodes.
     #[test]
     fn a_zero_masked_slot_without_a_default_is_left_out() {
         use MappedPropertyType::{Int32, Unknown};
         // One fragment, has_zeros, last, two values; mask bit 0 (U) set.
         let wire = [&[0x80, 0x05, 0x01][..], &42i32.to_le_bytes()].concat();
-        for left_out in [Unknown(6), Unknown(0x30)] {
+        let guid = MappedPropertyType::Struct {
+            struct_name: Arc::from("Guid"),
+        };
+        for left_out in [Unknown(6), Unknown(0x30), guid] {
             let label = format!("{left_out:?}");
             let usmap = usmap_of(&[("C", &[("U", 0, left_out), ("N", 1, Int32)])]);
             // N's value is the only one the budget has room for.
@@ -2364,6 +2397,161 @@ mod tests {
             let read = named_values(&block.properties);
             assert_eq!(read, [("N", &PropertyValue::Int(42))], "{label}");
             assert!(block.stop.is_none(), "{label}");
+        }
+    }
+
+    /// Each registered typed struct's name with its all-zero value.
+    fn zero_typed_structs() -> [(&'static str, crate::asset::structs::TypedStructValue); 9] {
+        use crate::asset::structs::TypedStructValue as T;
+        use crate::asset::structs::box_::{FBox, FBox2D};
+        use crate::asset::structs::color::{FColor, FLinearColor};
+        use crate::asset::structs::quat::FQuat;
+        use crate::asset::structs::rotator::FRotator;
+        use crate::asset::structs::vector::{FVector, FVector2D, FVector4};
+        let v3 = FVector {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        };
+        let v2 = FVector2D { x: 0.0, y: 0.0 };
+        [
+            ("Vector", T::Vector(v3)),
+            ("Vector2D", T::Vector2D(v2)),
+            (
+                "Vector4",
+                T::Vector4(FVector4 {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 0.0,
+                    w: 0.0,
+                }),
+            ),
+            (
+                "Rotator",
+                T::Rotator(FRotator {
+                    pitch: 0.0,
+                    yaw: 0.0,
+                    roll: 0.0,
+                }),
+            ),
+            (
+                "Quat",
+                T::Quat(FQuat {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 0.0,
+                    w: 0.0,
+                }),
+            ),
+            (
+                "Color",
+                T::Color(FColor {
+                    r: 0,
+                    g: 0,
+                    b: 0,
+                    a: 0,
+                }),
+            ),
+            (
+                "LinearColor",
+                T::LinearColor(FLinearColor {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 0.0,
+                }),
+            ),
+            (
+                "Box",
+                T::Box(FBox {
+                    min: v3,
+                    max: v3,
+                    is_valid: false,
+                }),
+            ),
+            (
+                "Box2D",
+                T::Box2D(FBox2D {
+                    min: v2,
+                    max: v2,
+                    is_valid: false,
+                }),
+            ),
+        ]
+    }
+
+    /// A zero-masked struct with a decoder decodes to its all-zero value,
+    /// as CUE4Parse's `new X()` does: a Quat of all zeros rather than the
+    /// identity, and a Box that is not valid. Every registered struct takes
+    /// zero bytes, at UE4 widths and UE5's large-world ones.
+    #[test]
+    fn a_zero_masked_typed_struct_decodes_to_its_zero_value() {
+        use crate::asset::property::test_utils::make_ctx_with_version;
+        use crate::asset::structs::registered_structs;
+        let expected = zero_typed_structs();
+        assert_eq!(registered_structs().count(), expected.len());
+        let lwc = make_ctx_with_version(
+            522,
+            Some(crate::asset::version::VER_UE5_LARGE_WORLD_COORDINATES),
+        );
+        for ctx in [make_ctx(&[]), lwc] {
+            for entry in registered_structs() {
+                assert!((entry.wire_size)(&ctx) <= ZERO_STRUCT_BYTES.len() as u64);
+            }
+            for (name, value) in &expected {
+                let usmap = single_prop_usmap(MappedPropertyType::Struct {
+                    struct_name: Arc::from(*name),
+                });
+                let wire = all_zero_header(1);
+                let mut cur = Cursor::new(&wire[..]);
+                let view = &mut UsmapView::new(&usmap);
+                let block = read_unversioned_root(&mut cur, &Arc::from("C"), view, &ctx, "t")
+                    .expect("read_unversioned_root");
+                assert!(block.stop.is_none(), "{name}");
+                assert_eq!(cur.position(), wire.len() as u64, "{name}");
+                let read = named_values(&block.properties);
+                let typed = PropertyValue::TypedStruct(Box::new(value.clone()));
+                assert_eq!(read, [("P", &typed)], "{name}");
+            }
+        }
+    }
+
+    /// A zero-masked struct without a decoder decodes to an empty struct,
+    /// whether or not the `.usmap` describes it, as CUE4Parse's empty
+    /// `FStructFallback` does (`FScriptStruct.cs` L469).
+    #[test]
+    fn a_zero_masked_schema_struct_decodes_to_an_empty_struct() {
+        use MappedPropertyType::Int32;
+        let s = MappedPropertyType::Struct {
+            struct_name: Arc::from("Inner"),
+        };
+        let outer: &[SlotOf<'_>] = &[("A", 0, Int32), ("S", 1, s), ("B", 2, Int32)];
+        // One fragment, has_zeros, last, three values; mask bit 1 (S) set.
+        let wire = [
+            &[0x80, 0x07, 0x02][..],
+            &5i32.to_le_bytes(),
+            &9i32.to_le_bytes(),
+        ]
+        .concat();
+        let empty = PropertyValue::Struct {
+            struct_name: Arc::from("Inner"),
+            properties: Vec::new(),
+        };
+        let described = nested_usmap(Int32);
+        let undescribed = usmap_of(&[("Outer", outer)]);
+        for usmap in [described, undescribed] {
+            let (block, end) = read_root("Outer", &usmap, &wire);
+            let read = named_values(&block.properties);
+            assert_eq!(
+                read,
+                [
+                    ("A", &PropertyValue::Int(5)),
+                    ("S", &empty),
+                    ("B", &PropertyValue::Int(9)),
+                ]
+            );
+            assert!(block.stop.is_none());
+            assert_eq!(end, wire.len() as u64);
         }
     }
 
