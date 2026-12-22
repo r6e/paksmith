@@ -89,6 +89,21 @@ pub fn max_fragments_per_header() -> usize {
     MAX_FRAGMENTS_PER_HEADER
 }
 
+/// Maximum values one package's unversioned reads decode: properties at
+/// any depth plus collection elements, a map entry counting as two. A
+/// value costs as little as one wire byte, and a package holds many
+/// exports, so without this budget a package could build hundreds of
+/// millions of them.
+const MAX_UNVERSIONED_VALUES_PER_PACKAGE: usize = 1 << 24;
+
+/// Test-only accessor for `MAX_UNVERSIONED_VALUES_PER_PACKAGE`,
+/// re-exported at `asset::property` like [`max_fragments_per_header`].
+#[cfg(feature = "__test_utils")]
+#[must_use]
+pub fn max_unversioned_values_per_package() -> usize {
+    MAX_UNVERSIONED_VALUES_PER_PACKAGE
+}
+
 /// One `u16` fragment from an unversioned-property header.
 ///
 /// `first_num` is the schema index of the fragment's first VALUE
@@ -480,7 +495,10 @@ fn walk(
         }
         let mapped_prop = &resolved.property;
 
-        match read_unversioned_value(cur, mapped_prop, view, ctx, asset_path, depth) {
+        let value = view
+            .charge_values(1, asset_path)
+            .and_then(|()| read_unversioned_value(cur, mapped_prop, view, ctx, asset_path, depth));
+        match value {
             Ok(value) => {
                 result.push(Property {
                     // Refcount-bump clone (#365): MappedProperty.name
@@ -522,6 +540,9 @@ fn is_partial_tree_stop(e: &PaksmithError) -> bool {
                 | AssetParseFault::UnversionedSchemaMissing { .. }
                 | AssetParseFault::UnversionedSlotUnmapped { .. }
                 | AssetParseFault::UnversionedNativeStructUnsupported { .. }
+                // The budget bounds the package, so the walk keeps what it
+                // read.
+                | AssetParseFault::UnversionedValueBudgetExceeded { .. }
                 | AssetParseFault::TextHistoryUnsupportedInElement { .. }
                 // An unsupported FText format-argument type (Gender /
                 // unknown) has an unknowable payload width — same
@@ -648,12 +669,17 @@ fn is_native(struct_name: &str, ctx: &AssetContext) -> bool {
 /// value table, each struct's layout and each class's schema once per name
 /// allocation (#817; see [`memoize`]). Scoped to one read and mutated
 /// during it: not on [`AssetContext`], which is shared and `Sync`, nor on
-/// [`Usmap`], which outlives the read.
+/// [`Usmap`], which outlives the read. It also holds the read's value
+/// budget, so one view serves every export of a package.
 pub(crate) struct UsmapView<'u> {
     usmap: &'u Usmap,
     enum_tables: NameMemo<Option<&'u EnumTable>>,
     struct_layouts: NameMemo<StructLayout<'u>>,
     class_schemas: NameMemo<&'u [ResolvedProperty]>,
+    /// The values this package's reads may decode.
+    value_limit: usize,
+    /// The values they may still decode.
+    values_left: usize,
 }
 
 /// An enum's `.usmap` value names, by ordinal.
@@ -706,7 +732,32 @@ impl<'u> UsmapView<'u> {
             enum_tables: HashMap::new(),
             struct_layouts: HashMap::new(),
             class_schemas: HashMap::new(),
+            value_limit: MAX_UNVERSIONED_VALUES_PER_PACKAGE,
+            values_left: MAX_UNVERSIONED_VALUES_PER_PACKAGE,
         }
+    }
+
+    /// Count `n` more values against the package's budget, before they
+    /// are read.
+    ///
+    /// # Errors
+    ///
+    /// [`AssetParseFault::UnversionedValueBudgetExceeded`] once the
+    /// package's reads would pass `value_limit` values; the budget is
+    /// then spent.
+    fn charge_values(&mut self, n: usize, asset_path: &str) -> crate::Result<()> {
+        let Some(left) = self.values_left.checked_sub(n) else {
+            // Spent, so every later charge of one or more values fails.
+            self.values_left = 0;
+            return Err(PaksmithError::AssetParse {
+                asset_path: asset_path.to_string(),
+                fault: AssetParseFault::UnversionedValueBudgetExceeded {
+                    limit: self.value_limit,
+                },
+            });
+        };
+        self.values_left = left;
+        Ok(())
     }
 
     /// The value table of the enum `enum_name` names, or `None` when the
@@ -984,6 +1035,7 @@ fn read_unversioned_value(
                 AssetWireField::ArrayElementCount,
                 CollectionKind::Array,
             )?;
+            view.charge_values(count, asset_path)?;
             let mut elements: Vec<PropertyValue> = Vec::new();
             try_reserve_asset(
                 &mut elements,
@@ -1027,6 +1079,7 @@ fn read_unversioned_value(
                 AssetWireField::SetNumToRemove,
                 CollectionKind::SetNumToRemove,
             )?;
+            view.charge_values(removed, asset_path)?;
             for _ in 0..removed {
                 let _ = read_element(cur, &synthetic, view, ctx, asset_path, depth + 1)?;
             }
@@ -1036,6 +1089,7 @@ fn read_unversioned_value(
                 AssetWireField::SetElementCount,
                 CollectionKind::Set,
             )?;
+            view.charge_values(count, asset_path)?;
             let mut elements: Vec<PropertyValue> = Vec::new();
             try_reserve_asset(
                 &mut elements,
@@ -1070,6 +1124,7 @@ fn read_unversioned_value(
                 AssetWireField::MapNumToRemove,
                 CollectionKind::MapNumToRemove,
             )?;
+            view.charge_values(removed, asset_path)?;
             for _ in 0..removed {
                 let _ = read_element(cur, &key_synth, view, ctx, asset_path, depth + 1)?;
             }
@@ -1079,6 +1134,7 @@ fn read_unversioned_value(
                 AssetWireField::MapEntryCount,
                 CollectionKind::Map,
             )?;
+            view.charge_values(count.saturating_mul(2), asset_path)?;
             let mut entries: Vec<MapEntry> = Vec::new();
             try_reserve_asset(
                 &mut entries,
@@ -1838,6 +1894,222 @@ mod tests {
         );
         assert!(block.stop.is_none());
         assert_eq!(end, 10);
+    }
+
+    /// A view of `usmap` whose package budget is `limit` values.
+    fn capped_view(usmap: &Usmap, limit: usize) -> UsmapView<'_> {
+        let mut view = UsmapView::new(usmap);
+        view.value_limit = limit;
+        view.values_left = limit;
+        view
+    }
+
+    /// `class`'s export root read from `wire` under a package budget of
+    /// `limit` values.
+    fn read_root_capped(class: &str, usmap: &Usmap, wire: &[u8], limit: usize) -> UnversionedBlock {
+        let view = &mut capped_view(usmap, limit);
+        read_unversioned_root(
+            &mut Cursor::new(wire),
+            &Arc::from(class),
+            view,
+            &make_ctx(&[]),
+            "t",
+        )
+        .expect("read_unversioned_root")
+    }
+
+    /// Whether `error` is the value budget's fault for `limit`.
+    fn is_budget_fault(error: &PaksmithError, limit: usize) -> bool {
+        matches!(
+            error,
+            PaksmithError::AssetParse {
+                fault: AssetParseFault::UnversionedValueBudgetExceeded { limit: l },
+                ..
+            } if *l == limit
+        )
+    }
+
+    /// The names of `block`'s properties and the slot and fault its walk
+    /// stopped at.
+    fn budget_stop(block: UnversionedBlock) -> (Vec<String>, Option<Arc<str>>, PaksmithError) {
+        let names = block
+            .properties
+            .iter()
+            .map(|p| p.name().to_string())
+            .collect();
+        let (property, error) = fault_of(block.stop);
+        (names, property, error)
+    }
+
+    #[test]
+    fn the_value_budget_stops_the_walk_at_the_property_past_it() {
+        use MappedPropertyType::Int32;
+        let usmap = usmap_of(&[("C", &[("A", 0, Int32), ("B", 1, Int32), ("D", 2, Int32)])]);
+        let wire = [
+            &0x0700u16.to_le_bytes()[..],
+            &[1i32, 2, 3].map(i32::to_le_bytes).concat(),
+        ]
+        .concat();
+        let (names, property, error) = budget_stop(read_root_capped("C", &usmap, &wire, 2));
+        assert_eq!(names, ["A", "B"]);
+        assert_eq!(property.as_deref(), Some("D"));
+        assert!(is_budget_fault(&error, 2), "{error:?}");
+        assert!(read_root_capped("C", &usmap, &wire, 3).stop.is_none());
+    }
+
+    /// A nested struct's properties count against the budget, and the
+    /// struct property itself counts before them.
+    #[test]
+    fn the_value_budget_counts_nested_struct_properties() {
+        let usmap = nested_usmap(MappedPropertyType::Int32);
+        let inner = [&0x0300u16.to_le_bytes()[..], &7i32.to_le_bytes()].concat();
+        let wire = [
+            &0x0700u16.to_le_bytes()[..],
+            &5i32.to_le_bytes(),
+            &inner,
+            &9i32.to_le_bytes(),
+        ]
+        .concat();
+        for (limit, read, stopped_at) in [(2, &["A"][..], "S"), (3, &["A", "S"][..], "B")] {
+            let (names, property, error) =
+                budget_stop(read_root_capped("Outer", &usmap, &wire, limit));
+            assert_eq!(names, read, "limit {limit}");
+            assert_eq!(property.as_deref(), Some(stopped_at), "limit {limit}");
+            assert!(is_budget_fault(&error, limit), "limit {limit}: {error:?}");
+        }
+        assert!(read_root_capped("Outer", &usmap, &wire, 4).stop.is_none());
+    }
+
+    /// Collection elements count against the budget before they are
+    /// read: an Array's elements, a Set's removed and kept elements, and
+    /// a Map's removed keys and its entries' keys and values.
+    #[test]
+    fn the_value_budget_counts_collection_elements() {
+        let int = || Arc::new(MappedPropertyType::Int32);
+        let cases = [
+            (
+                MappedPropertyType::Array { inner: int() },
+                [&count(2)[..], &1i32.to_le_bytes(), &2i32.to_le_bytes()].concat(),
+                3,
+            ),
+            (
+                MappedPropertyType::Set { inner: int() },
+                [
+                    &count(1)[..],
+                    &1i32.to_le_bytes(),
+                    &count(1),
+                    &2i32.to_le_bytes(),
+                ]
+                .concat(),
+                3,
+            ),
+            (
+                MappedPropertyType::Map {
+                    key: int(),
+                    value: int(),
+                },
+                [
+                    &count(1)[..],
+                    &1i32.to_le_bytes(),
+                    &count(3),
+                    &[2i32, 3, 4, 5, 6, 7].map(i32::to_le_bytes).concat(),
+                ]
+                .concat(),
+                8,
+            ),
+        ];
+        for (prop_type, body, values) in cases {
+            let label = format!("{prop_type:?}");
+            let usmap = single_prop_usmap(prop_type);
+            let wire = [&0x0300u16.to_le_bytes()[..], &body].concat();
+            let (names, property, error) =
+                budget_stop(read_root_capped("C", &usmap, &wire, values - 1));
+            assert!(names.is_empty(), "{label}: {names:?}");
+            assert_eq!(property.as_deref(), Some("P"), "{label}");
+            assert!(is_budget_fault(&error, values - 1), "{label}: {error:?}");
+            // The first count is charged before anything behind it is read.
+            let (_, _, error) = budget_stop(read_root_capped("C", &usmap, &wire[..6], 1));
+            assert!(is_budget_fault(&error, 1), "{label}: {error:?}");
+            assert!(
+                read_root_capped("C", &usmap, &wire, values).stop.is_none(),
+                "{label}"
+            );
+        }
+    }
+
+    /// The budget spans a package's exports: a view's later export roots
+    /// draw on what the earlier ones left.
+    #[test]
+    fn the_value_budget_spans_a_package_s_exports() {
+        let usmap = single_prop_usmap(MappedPropertyType::Int32);
+        let wire = [&0x0300u16.to_le_bytes()[..], &42i32.to_le_bytes()].concat();
+        let view = &mut capped_view(&usmap, 1);
+        let mut read = || {
+            read_unversioned_root(
+                &mut Cursor::new(&wire[..]),
+                &Arc::from("C"),
+                view,
+                &make_ctx(&[]),
+                "t",
+            )
+            .expect("read_unversioned_root")
+        };
+        assert!(read().stop.is_none());
+        let (names, property, error) = budget_stop(read());
+        assert!(names.is_empty(), "{names:?}");
+        assert_eq!(property.as_deref(), Some("P"));
+        assert!(is_budget_fault(&error, 1), "{error:?}");
+    }
+
+    /// A charge past the budget spends what is left, so a later export
+    /// whose values would fit in that remainder stops all the same.
+    #[test]
+    fn a_failed_charge_spends_the_budget() {
+        use MappedPropertyType::{Array, Int32};
+        let array = Array {
+            inner: Arc::new(Int32),
+        };
+        let usmap = usmap_of(&[("Arr", &[("P", 0, array)]), ("Int", &[("P", 0, Int32)])]);
+        let array_wire = [
+            &0x0300u16.to_le_bytes()[..],
+            &count(3),
+            &[1i32, 2, 3].map(i32::to_le_bytes).concat(),
+        ]
+        .concat();
+        let int_wire = [&0x0300u16.to_le_bytes()[..], &42i32.to_le_bytes()].concat();
+        let view = &mut capped_view(&usmap, 3);
+        let mut read = |class: &str, wire: &[u8]| {
+            let block = read_unversioned_root(
+                &mut Cursor::new(wire),
+                &Arc::from(class),
+                view,
+                &make_ctx(&[]),
+                "t",
+            )
+            .expect("read_unversioned_root");
+            budget_stop(block)
+        };
+        // The array's one property and three elements need four.
+        let (_, _, error) = read("Arr", &array_wire);
+        assert!(is_budget_fault(&error, 3), "{error:?}");
+        let (names, property, error) = read("Int", &int_wire);
+        assert!(names.is_empty(), "{names:?}");
+        assert_eq!(property.as_deref(), Some("P"));
+        assert!(is_budget_fault(&error, 3), "{error:?}");
+    }
+
+    #[test]
+    fn a_view_allows_two_to_the_24_values() {
+        assert_eq!(MAX_UNVERSIONED_VALUES_PER_PACKAGE, 1 << 24);
+        #[cfg(feature = "__test_utils")]
+        assert_eq!(
+            max_unversioned_values_per_package(),
+            MAX_UNVERSIONED_VALUES_PER_PACKAGE
+        );
+        let usmap = usmap_of(&[]);
+        let view = UsmapView::new(&usmap);
+        assert_eq!(view.value_limit, MAX_UNVERSIONED_VALUES_PER_PACKAGE);
+        assert_eq!(view.values_left, MAX_UNVERSIONED_VALUES_PER_PACKAGE);
     }
 
     /// An unmapped slot inside a nested struct stops the export's walk at

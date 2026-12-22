@@ -3133,6 +3133,18 @@ pub enum AssetParseFault {
         /// The struct's name.
         struct_name: String,
     },
+    /// One package's unversioned reads would pass
+    /// `MAX_UNVERSIONED_VALUES_PER_PACKAGE` values: properties at any
+    /// depth plus collection elements. A value costs as little as one wire
+    /// byte, so this bounds what a crafted package can make the decoder
+    /// allocate. The walk stops at the property whose values pass the
+    /// budget, and each later export's walk at the first value it would
+    /// decode. Unlike [`Self::DerivedStringBudgetExceeded`], which fails
+    /// the read, it keeps each walk's prefix, as the walk's other stops do.
+    UnversionedValueBudgetExceeded {
+        /// The budget (`MAX_UNVERSIONED_VALUES_PER_PACKAGE = 16_777_216`).
+        limit: usize,
+    },
     /// Below UE5 1012 (`PROPERTY_TAG_COMPLETE_TYPE_NAME`, which elides the
     /// header), an `ArrayProperty` whose `inner_type == "StructProperty"`
     /// declared in its outer tag must be followed (per the
@@ -3991,6 +4003,10 @@ impl fmt::Display for AssetParseFault {
                 "unversioned struct `{struct_name}` has an engine binary layout \
                  that is not yet decoded in unversioned mode",
                 struct_name = clamp(struct_name),
+            ),
+            Self::UnversionedValueBudgetExceeded { limit } => write!(
+                f,
+                "unversioned values decoded from one package exceeded limit {limit}"
             ),
             Self::ArrayOfStructHeaderMissing { array_name } => write!(
                 f,
@@ -10165,6 +10181,15 @@ mod tests {
             s,
             "unversioned slot 70000 of class `Hero` has a value but no .usmap \
              entry (the mappings are likely for another build of the game)"
+        );
+    }
+
+    #[test]
+    fn asset_parse_display_unversioned_value_budget_exceeded() {
+        let s = AssetParseFault::UnversionedValueBudgetExceeded { limit: 16_777_216 }.to_string();
+        assert_eq!(
+            s,
+            "unversioned values decoded from one package exceeded limit 16777216"
         );
     }
 
