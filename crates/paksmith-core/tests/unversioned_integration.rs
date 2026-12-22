@@ -90,8 +90,8 @@ mod tests {
     /// decoder returns an empty `PropertyBag::Tree`
     /// rather than erroring. Drives the path through `Package::
     /// read_from` (not just `Usmap::get_all_properties`) so the
-    /// outermost-frame "empty schema" branch in
-    /// `read_unversioned_properties` is exercised end-to-end.
+    /// export-root "empty schema" branch in
+    /// `read_unversioned_root` is exercised end-to-end.
     #[test]
     fn unversioned_unknown_class_returns_empty_tree() {
         // Pair the "Hero"-only usmap with an asset whose class is
@@ -364,12 +364,11 @@ mod tests {
     /// Asset-level pin for the depth-1 `UnversionedSchemaMissing`
     /// branch. When the schema declares a nested `StructProperty`
     /// whose `struct_name` has no entry in the `.usmap`'s schema
-    /// table, `read_unversioned_properties` recurses into the struct
-    /// slot at `depth = 1`, finds `all_props.is_empty()` for the
-    /// missing class, and (because `depth > 0`) errors with
+    /// table, the decoder recurses into the struct
+    /// slot at `depth = 1`, finds no schema for the struct, and errors with
     /// `UnversionedSchemaMissing` BEFORE consuming any struct
-    /// payload bytes. The error propagates back to the outermost
-    /// frame's `is_partial_tree_stop` catch arm and yields a partial
+    /// payload bytes. The error propagates back to the export
+    /// walk's `is_partial_tree_stop` catch arm and yields a partial
     /// tree containing only the properties decoded before the Struct
     /// slot.
     ///
@@ -488,7 +487,7 @@ mod tests {
     /// declaration-order — so the decoder must sort by
     /// `absolute_index` before walking the header's forward-only
     /// cursor. Without the defensive sort inside
-    /// `read_unversioned_properties`, `is_serialized`'s `frag_idx`
+    /// the decoder, `is_serialized`'s `frag_idx`
     /// would land past the slot the caller is asking about and
     /// silently drop properties.
     ///

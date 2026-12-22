@@ -895,7 +895,7 @@ impl Package {
         //
         // Without mappings: fire `UnversionedWithoutMappings`.
         // With mappings: walk each export's payload slice through
-        // `read_unversioned_properties` and skip `read_payloads`
+        // `read_unversioned_root` and skip `read_payloads`
         // entirely — running the tagged-property decoder on
         // unversioned bytes would fall back to `PropertyBag::Opaque`
         // for every export.
@@ -944,7 +944,7 @@ impl Package {
                 // empty tagged stream, and the reader would then consume
                 // schema bytes as its own fields and return a garbage
                 // typed `Asset`. So the unversioned branch goes straight
-                // to `read_unversioned_properties`, the correct parser
+                // to `read_unversioned_root`, the correct parser
                 // for these bytes. (A package-kind-aware typed dispatch
                 // that consumes unversioned bodies via the usmap schema
                 // is a later phase; until then unversioned typed-class
