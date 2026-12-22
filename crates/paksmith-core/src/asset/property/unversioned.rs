@@ -641,10 +641,11 @@ impl<'u> UsmapView<'u> {
     }
 
     /// The layout of the struct `struct_name` names: the typed registry's
-    /// decoder when it has one, otherwise the `.usmap` schema. Registered
-    /// engine structs ("Vector", "Box", …) serialize as the same custom
-    /// binary in unversioned mode as in the tagged path, since CUE4Parse's
-    /// `FScriptStruct` dispatches on struct name only (#640).
+    /// decoder when it has one, its name matched ignoring case, otherwise
+    /// the `.usmap` schema. Registered engine structs ("Vector", "Box", …)
+    /// serialize as the same custom binary in unversioned mode as in the
+    /// tagged path, since CUE4Parse's `FScriptStruct` dispatches on struct
+    /// name only (#640).
     ///
     /// # Errors
     ///
@@ -663,7 +664,7 @@ impl<'u> UsmapView<'u> {
             |name| {
                 #[cfg(feature = "__test_utils")]
                 STRUCT_LAYOUT_LOOKUPS.with(|lookups| lookups.update(|n| n + 1));
-                crate::asset::structs::lookup(name).map_or_else(
+                crate::asset::structs::lookup_ignoring_case(name).map_or_else(
                     || StructLayout::Schema(usmap.get_all_properties(name)),
                     StructLayout::Typed,
                 )
@@ -1740,6 +1741,44 @@ mod tests {
         assert_eq!(props.map(|p| p.len()).ok(), Some(1));
         logs_assert(lines_counted("stopping read", 1));
         logs_assert(lines_counted("no schema found", 0));
+    }
+
+    /// `class C { G: struct_name, N: Int32 }`, with a four-`Int32` schema
+    /// for the struct.
+    fn struct_usmap(struct_name: &str) -> Usmap {
+        use MappedPropertyType::Int32;
+        let value = MappedPropertyType::Struct {
+            struct_name: Arc::from(struct_name),
+        };
+        let fields = [
+            ("X", 0, Int32),
+            ("Y", 1, Int32),
+            ("Z", 2, Int32),
+            ("W", 3, Int32),
+        ];
+        usmap_of(&[
+            (struct_name, &fields),
+            ("C", &[("G", 0, value), ("N", 1, Int32)]),
+        ])
+    }
+
+    /// A struct the typed registry decodes is decoded under any spelling,
+    /// with a `.usmap` schema for it or not: its bytes are the same.
+    #[test]
+    fn a_registered_struct_decodes_in_any_case() {
+        let body = [
+            0x00, 0x03, 0x11, 0x22, 0x33, 0x44, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0,
+        ];
+        let wire = [&0x0500u16.to_le_bytes()[..], &body].concat();
+        let read = |name| {
+            let (block, end) = read_root("C", &struct_usmap(name), &wire);
+            assert!(block.stop.is_none());
+            (block.properties, end)
+        };
+        let (props, end) = read("Vector");
+        assert!(matches!(props[0].value, PropertyValue::TypedStruct(_)));
+        assert_eq!((&props[1].value, end), (&PropertyValue::Int(7), 18));
+        assert_eq!(read("vector"), (props, end));
     }
 
     /// The missing-schema warning names the class; a long name reaches

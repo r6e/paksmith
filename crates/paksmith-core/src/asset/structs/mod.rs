@@ -203,8 +203,8 @@ pub(crate) struct RegisteredStruct {
 
 /// Look up the typed-struct registry entry for `struct_name`.
 /// Returns `None` if the struct isn't in the registry (caller falls
-/// back to Phase 2g's tagged-property iteration — or, on the
-/// unversioned path, to the usmap property-list recursion).
+/// back to Phase 2g's tagged-property iteration). The unversioned path
+/// uses [`lookup_ignoring_case`].
 ///
 /// The lookup key is the wire-format struct name from
 /// `FPropertyTag::struct_name`, which omits the leading `F` (e.g.
@@ -218,6 +218,13 @@ pub(crate) struct RegisteredStruct {
 #[must_use]
 pub(crate) fn lookup(struct_name: &str) -> Option<RegisteredStruct> {
     registry().get(struct_name).copied()
+}
+
+/// [`lookup`], ignoring ASCII case, for a name from a `.usmap`, whose
+/// spelling can differ from the engine source's.
+#[must_use]
+pub(crate) fn lookup_ignoring_case(struct_name: &str) -> Option<RegisteredStruct> {
+    registry().get_ignoring_case(struct_name).copied()
 }
 
 /// Verify a Phase 3c typed-struct decoder's post-read stream

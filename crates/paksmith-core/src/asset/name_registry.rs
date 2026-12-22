@@ -31,6 +31,14 @@ impl<V> NameRegistry<V> {
         self.entries.get(name)
     }
 
+    /// The value of a key `name` spells, ignoring ASCII case.
+    #[must_use]
+    pub(crate) fn get_ignoring_case(&self, name: &str) -> Option<&V> {
+        self.entries
+            .iter()
+            .find_map(|(key, value)| key.eq_ignore_ascii_case(name).then_some(value))
+    }
+
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
@@ -69,6 +77,15 @@ mod tests {
         assert_eq!(registry.get("ab"), Some(&1));
         assert_eq!(registry.get("abx"), None);
         assert_eq!(registry.get("abcd"), None);
+    }
+
+    #[test]
+    fn a_name_resolves_in_any_case_only_when_asked() {
+        let registry = registry();
+        assert_eq!(registry.get("ABC"), None);
+        assert_eq!(registry.get_ignoring_case("ABC"), Some(&2));
+        assert_eq!(registry.get_ignoring_case("aB"), Some(&1));
+        assert_eq!(registry.get_ignoring_case("abx"), None);
     }
 
     #[test]
