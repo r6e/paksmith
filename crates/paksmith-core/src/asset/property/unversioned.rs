@@ -1881,6 +1881,12 @@ mod tests {
     /// `class C { G: struct_name, N: Int32 }`, with a four-`Int32` schema
     /// for the struct.
     fn struct_usmap(struct_name: &str) -> Usmap {
+        holder_usmap(struct_name, true)
+    }
+
+    /// Class `C` holding `struct_name` at slot 0 and an `Int32` at slot 1,
+    /// plus, when `with_schema`, a four-`Int32` schema for the struct.
+    fn holder_usmap(struct_name: &str, with_schema: bool) -> Usmap {
         use MappedPropertyType::Int32;
         let value = MappedPropertyType::Struct {
             struct_name: Arc::from(struct_name),
@@ -1891,10 +1897,12 @@ mod tests {
             ("Z", 2, Int32),
             ("W", 3, Int32),
         ];
-        usmap_of(&[
-            (struct_name, &fields),
-            ("C", &[("G", 0, value), ("N", 1, Int32)]),
-        ])
+        let holder = [("G", 0, value), ("N", 1, Int32)];
+        if with_schema {
+            usmap_of(&[(struct_name, &fields), ("C", &holder)])
+        } else {
+            usmap_of(&[("C", &holder)])
+        }
     }
 
     /// An engine struct with its own binary layout stops the walk at its
@@ -1934,20 +1942,13 @@ mod tests {
             assert!(block.stop.is_none());
             (block.properties, end)
         };
-        let without_schema = |name| {
-            let value = MappedPropertyType::Struct {
-                struct_name: Arc::from(name),
-            };
-            let int = MappedPropertyType::Int32;
-            usmap_of(&[("C", &[("G", 0, value), ("N", 1, int)])])
-        };
         let (props, end) = read(struct_usmap("Vector"));
         assert!(matches!(props[0].value, PropertyValue::TypedStruct(_)));
         assert_eq!((&props[1].value, end), (&PropertyValue::Int(7), 18));
         for usmap in [
             struct_usmap("vector"),
-            without_schema("Vector"),
-            without_schema("vector"),
+            holder_usmap("Vector", false),
+            holder_usmap("vector", false),
         ] {
             assert_eq!(read(usmap), (props.clone(), end));
         }
