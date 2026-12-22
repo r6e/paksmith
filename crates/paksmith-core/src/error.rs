@@ -3113,6 +3113,17 @@ pub enum AssetParseFault {
         /// The class or struct whose schema lookup returned no properties.
         class_name: String,
     },
+    /// An unversioned header marks a slot that carries a value but has no
+    /// entry in the loaded `.usmap`, which is almost always one made for
+    /// another build of the game. The value's width is unknown, so the
+    /// parser stops the property walk there rather than reading every
+    /// later value from the wrong offset.
+    UnversionedSlotUnmapped {
+        /// The class or struct whose header marks the slot.
+        class_name: String,
+        /// The slot's absolute index across the inheritance chain.
+        slot: u32,
+    },
     /// Below UE5 1012 (`PROPERTY_TAG_COMPLETE_TYPE_NAME`, which elides the
     /// header), an `ArrayProperty` whose `inner_type == "StructProperty"`
     /// declared in its outer tag must be followed (per the
@@ -3958,6 +3969,12 @@ impl fmt::Display for AssetParseFault {
                 f,
                 "no unversioned schema found for class `{class_name}`, or one with no properties \
                  (its values cannot be decoded without them; supply a .usmap that lists them)",
+                class_name = clamp(class_name),
+            ),
+            Self::UnversionedSlotUnmapped { class_name, slot } => write!(
+                f,
+                "unversioned slot {slot} of class `{class_name}` has a value but no .usmap \
+                 entry (the mappings are likely for another build of the game)",
                 class_name = clamp(class_name),
             ),
             Self::ArrayOfStructHeaderMissing { array_name } => write!(
@@ -6288,6 +6305,13 @@ mod tests {
                 "CLS",
                 AssetParseFault::UnversionedSchemaMissing {
                     class_name: hostile_name("CLS"),
+                },
+            ),
+            (
+                "CLS",
+                AssetParseFault::UnversionedSlotUnmapped {
+                    class_name: hostile_name("CLS"),
+                    slot: 7,
                 },
             ),
             (
@@ -10106,6 +10130,20 @@ mod tests {
             s,
             "no unversioned schema found for class `Hero`, or one with no properties \
              (its values cannot be decoded without them; supply a .usmap that lists them)"
+        );
+    }
+
+    #[test]
+    fn asset_parse_display_unversioned_slot_unmapped() {
+        let s = AssetParseFault::UnversionedSlotUnmapped {
+            class_name: "Hero".to_string(),
+            slot: 70000,
+        }
+        .to_string();
+        assert_eq!(
+            s,
+            "unversioned slot 70000 of class `Hero` has a value but no .usmap \
+             entry (the mappings are likely for another build of the game)"
         );
     }
 

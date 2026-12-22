@@ -950,10 +950,11 @@ impl Package {
                 // is a later phase; until then unversioned typed-class
                 // exports parse as `Generic`.)
                 let mut export_cur = Cursor::new(export_slice);
-                // NOTE: a schema-parse failure here propagates (no Opaque
-                // fallback) — an unversioned parse error usually signals a
-                // wrong/mismatched `.usmap`, which should fail loudly
-                // rather than silently degrade.
+                // A walk that stops, at a type it cannot decode or at a
+                // slot a mismatched `.usmap` does not list, keeps the
+                // properties before the stop with one warning, as
+                // CUE4Parse keeps them. Any other parse failure propagates
+                // (no Opaque fallback).
                 let props = PropertySource::Unversioned {
                     view: &mut view,
                     class_name: &class_name,
