@@ -1256,7 +1256,7 @@ impl Usmap {
                 // u32 arithmetic: the offset can exceed u16::MAX
                 // across a deep chain (MAX_INHERITANCE_DEPTH = 64
                 // classes × u16::MAX prop_count each), but the
-                // absolute slot index `is_serialized` consumes is
+                // absolute slot index the unversioned walk merges on is
                 // u16. Saturating cast to u16 surfaces an obviously-
                 // truncated index rather than wrapping silently.
                 #[allow(
@@ -1331,7 +1331,7 @@ impl Usmap {
 /// index** computed via the child-first-concat inheritance walk.
 ///
 /// The unversioned property reader consumes `absolute_index` as the
-/// monotonic key passed to `FUnversionedHeader::is_serialized`;
+/// monotonic key it merges with `FUnversionedHeader::slots`;
 /// `property` carries everything else (name, type, array_index).
 ///
 /// The owned-property form (vs a borrowed `&'a MappedProperty`) lets
