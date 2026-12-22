@@ -470,11 +470,11 @@ fn resolve_streaming(properties: &[Property], version: AssetVersion) -> bool {
 /// (a discarded name must not false-reject a valid asset on a bounds check, and
 /// [`read_fname_pair`](crate::asset::property) would resolve it).
 ///
-/// **Absent `FFrameworkObjectVersion` ⇒ field not present.** CUE4Parse's
-/// `FFrameworkObjectVersion.Get` falls back to `LatestVersion` (≥
-/// `RemoveSoundWaveCompressionName`) for a package carrying no framework stamp
-/// that matches no game profile, so paksmith — which has no game profiles —
-/// treats an absent stamp as modern and skips the field. A genuinely
+/// **Absent or negative `FFrameworkObjectVersion` ⇒ field not present.**
+/// CUE4Parse's `FFrameworkObjectVersion.Get` falls back to `LatestVersion` (≥
+/// `RemoveSoundWaveCompressionName`) for a package carrying no framework stamp,
+/// or a negative one, that matches no game profile, so paksmith — which has no
+/// game profiles — treats such a stamp as modern and skips the field. A genuinely
 /// pre-removal asset that omits the explicit stamp would desync here; that
 /// game-profile-dependent case is **UNVERIFIED** (no fixture) and deferred to
 /// Phase 5.
@@ -486,10 +486,11 @@ fn maybe_skip_dummy_compression_name(
     ctx: &AssetContext,
     asset_path: &str,
 ) -> crate::Result<()> {
-    let has_dummy_name = ctx
-        .custom_versions
-        .version_for(FRAMEWORK_OBJECT_VERSION_GUID)
-        .is_some_and(|v| v < FRAMEWORK_OBJECT_VERSION_REMOVE_SOUND_WAVE_COMPRESSION_NAME);
+    let has_dummy_name = !ctx.custom_versions.at_least(
+        FRAMEWORK_OBJECT_VERSION_GUID,
+        FRAMEWORK_OBJECT_VERSION_REMOVE_SOUND_WAVE_COMPRESSION_NAME,
+        true,
+    );
     if has_dummy_name {
         // A discarded `FName` on the wire is two LE `i32`s (name index +
         // number). Consume both, do NOT resolve.
@@ -1034,8 +1035,15 @@ mod tests {
     fn dummy_name_skipped_when_framework_version_absent() {
         // No FFrameworkObjectVersion stamp → CUE4Parse Get() defaults to
         // LatestVersion → field treated as removed. make_ctx's container is
-        // empty, so `version_for` returns None and `is_some_and` is false.
+        // empty, so the package records no FFrameworkObjectVersion.
         let ctx = make_ctx(&["None"]);
+        assert_eq!(dummy_skip_advance(&ctx, &[0xAAu8; 8]), 0);
+    }
+
+    #[test]
+    fn dummy_name_skipped_when_framework_version_negative() {
+        // A negative stamp counts as no stamp, as in CUE4Parse's Get().
+        let ctx = ctx_with_framework_guid(&["None"], FRAMEWORK_OBJECT_VERSION_GUID, -1);
         assert_eq!(dummy_skip_advance(&ctx, &[0xAAu8; 8]), 0);
     }
 

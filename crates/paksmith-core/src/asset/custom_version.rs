@@ -315,6 +315,51 @@ pub(crate) const NIAGARA_CUSTOM_VERSION_GUID: FGuid = FGuid::from_bytes([
 /// records 61 and 4.26 records 66.
 pub(crate) const VARIABLES_USE_TYPE_DEF_REGISTRY: i32 = 64;
 
+/// `FFortniteReleaseBranchCustomObjectVersion` GUID. Cited via CUE4Parse `FFortniteReleaseBranchCustomObjectVersion.cs` @ `18d2b8bc`
+/// (`new(0xE7086368, 0x6B234C58, 0x84391B70, 0x16265E91)`).
+pub(crate) const FORTNITE_RELEASE_BRANCH_CUSTOM_OBJECT_VERSION_GUID: FGuid = FGuid::from_bytes([
+    0x68, 0x63, 0x08, 0xE7, // A = 0xE7086368 (LE)
+    0x58, 0x4C, 0x23, 0x6B, // B = 0x6B234C58 (LE)
+    0x70, 0x1B, 0x39, 0x84, // C = 0x84391B70 (LE)
+    0x91, 0x5E, 0x26, 0x16, // D = 0x16265E91 (LE)
+]);
+
+/// `FFortniteReleaseBranchCustomObjectVersion::PCGPointStructuredSerializer`
+/// (position 13), from which `FPCGPoint` serializes natively. Stock UE 5.3
+/// records 11 and 5.4 records 13.
+pub(crate) const PCG_POINT_STRUCTURED_SERIALIZER: i32 = 13;
+
+/// `FStateTreeInstanceStorageCustomVersion` GUID. Cited via CUE4Parse `FStateTreeInstanceStorageCustomVersion.cs` @ `18d2b8bc`
+/// (`new(0x60C4F0DE, 0x8B264C34, 0xAA937201, 0x5DFF09CC)`).
+pub(crate) const STATE_TREE_INSTANCE_STORAGE_CUSTOM_VERSION_GUID: FGuid = FGuid::from_bytes([
+    0xDE, 0xF0, 0xC4, 0x60, // A = 0x60C4F0DE (LE)
+    0x34, 0x4C, 0x26, 0x8B, // B = 0x8B264C34 (LE)
+    0x01, 0x72, 0x93, 0xAA, // C = 0xAA937201 (LE)
+    0xCC, 0x09, 0xFF, 0x5D, // D = 0x5DFF09CC (LE)
+]);
+
+/// `FStateTreeInstanceStorageCustomVersion::AddedCustomSerialization`
+/// (position 1, the enum's first), which stock UE 5.4 records.
+pub(crate) const STATE_TREE_ADDED_CUSTOM_SERIALIZATION: i32 = 1;
+
+/// `FWorldConditionCustomVersion` GUID. Cited via CUE4Parse `FWorldConditionCustomVersion.cs` @ `18d2b8bc`
+/// (`new(0x2C28AC22, 0x15CF46FE, 0xBD19F011, 0x652A3C05)`).
+pub(crate) const WORLD_CONDITION_CUSTOM_VERSION_GUID: FGuid = FGuid::from_bytes([
+    0x22, 0xAC, 0x28, 0x2C, // A = 0x2C28AC22 (LE)
+    0xFE, 0x46, 0xCF, 0x15, // B = 0x15CF46FE (LE)
+    0x11, 0xF0, 0x19, 0xBD, // C = 0xBD19F011 (LE)
+    0x05, 0x3C, 0x2A, 0x65, // D = 0x652A3C05 (LE)
+]);
+
+/// `FWorldConditionCustomVersion::StructSharedDefinition` (position 1, the
+/// enum's first), which stock UE 5.1 records.
+pub(crate) const STRUCT_SHARED_DEFINITION: i32 = 1;
+
+/// `FFortniteMainBranchObjectVersion::AddManagedArrayCollectionPropertySerialization`
+/// (position 175), from which an `FManagedArrayCollection` property
+/// serializes natively. Stock UE 5.5 records 170 and 5.6 records 207.
+pub(crate) const ADD_MANAGED_ARRAY_COLLECTION_PROPERTY_SERIALIZATION: i32 = 175;
+
 /// One row in the custom-version table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CustomVersion {
@@ -423,9 +468,11 @@ impl CustomVersionContainer {
     }
 
     /// Whether the recorded version for `guid` is at least `threshold`, or
-    /// `unrecorded` when the container has no entry for it.
+    /// `unrecorded` when the container has no entry for it or a negative
+    /// one, which CUE4Parse's custom-version `Get`s also pass over.
     pub(crate) fn at_least(&self, guid: FGuid, threshold: i32, unrecorded: bool) -> bool {
         self.version_for(guid)
+            .filter(|&version| version >= 0)
             .map_or(unrecorded, |version| version >= threshold)
     }
 
@@ -719,15 +766,38 @@ mod tests {
     /// enum positions, which counting each CUE4Parse enum by script gives.
     #[test]
     fn gated_struct_layout_guids_and_positions() {
-        let guids = [(
-            NIAGARA_CUSTOM_VERSION_GUID,
-            [0xFCF5_7AFA, 0x5076_4283, 0xB9A9_E658, 0xFFA0_2D32],
-        )];
+        let guids = [
+            (
+                NIAGARA_CUSTOM_VERSION_GUID,
+                [0xFCF5_7AFA, 0x5076_4283, 0xB9A9_E658, 0xFFA0_2D32],
+            ),
+            (
+                FORTNITE_RELEASE_BRANCH_CUSTOM_OBJECT_VERSION_GUID,
+                [0xE708_6368, 0x6B23_4C58, 0x8439_1B70, 0x1626_5E91],
+            ),
+            (
+                STATE_TREE_INSTANCE_STORAGE_CUSTOM_VERSION_GUID,
+                [0x60C4_F0DE, 0x8B26_4C34, 0xAA93_7201, 0x5DFF_09CC],
+            ),
+            (
+                WORLD_CONDITION_CUSTOM_VERSION_GUID,
+                [0x2C28_AC22, 0x15CF_46FE, 0xBD19_F011, 0x652A_3C05u32],
+            ),
+        ];
         for (guid, words) in guids {
             let bytes = words.map(u32::to_le_bytes).concat();
             assert_eq!(guid, FGuid::from_bytes(bytes.try_into().unwrap()));
         }
         assert_eq!(VARIABLES_USE_TYPE_DEF_REGISTRY, 64);
+        assert_eq!(PCG_POINT_STRUCTURED_SERIALIZER, 13);
+        assert_eq!(STATE_TREE_ADDED_CUSTOM_SERIALIZATION, 1);
+        assert_eq!(STRUCT_SHARED_DEFINITION, 1);
+        // The same count gives the enum's MeshMaterialSlotOverlayMaterialAdded
+        // its anchored 196.
+        assert_eq!(
+            ADD_MANAGED_ARRAY_COLLECTION_PROPERTY_SERIALIZATION,
+            MESH_MATERIAL_SLOT_OVERLAY_MATERIAL_ADDED - 21
+        );
     }
 
     #[test]

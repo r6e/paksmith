@@ -22,7 +22,13 @@ use std::sync::{Arc, LazyLock};
 
 use byteorder::{LE, ReadBytesExt};
 
-use crate::asset::custom_version::{NIAGARA_CUSTOM_VERSION_GUID, VARIABLES_USE_TYPE_DEF_REGISTRY};
+use crate::asset::custom_version::{
+    ADD_MANAGED_ARRAY_COLLECTION_PROPERTY_SERIALIZATION, FORTNITE_MAIN_BRANCH_OBJECT_VERSION_GUID,
+    FORTNITE_RELEASE_BRANCH_CUSTOM_OBJECT_VERSION_GUID, NIAGARA_CUSTOM_VERSION_GUID,
+    PCG_POINT_STRUCTURED_SERIALIZER, STATE_TREE_ADDED_CUSTOM_SERIALIZATION,
+    STATE_TREE_INSTANCE_STORAGE_CUSTOM_VERSION_GUID, STRUCT_SHARED_DEFINITION,
+    VARIABLES_USE_TYPE_DEF_REGISTRY, WORLD_CONDITION_CUSTOM_VERSION_GUID,
+};
 use crate::asset::name_table::allocation_address;
 use crate::asset::package_index::PackageIndex;
 use crate::asset::property::bag::MAX_PROPERTY_DEPTH;
@@ -33,6 +39,10 @@ use crate::asset::property::text::{FTextHistory, read_ftext};
 use crate::asset::property::{MAX_COLLECTION_ELEMENTS, Property, read_fname_pair};
 use crate::asset::read_asset_fstring;
 use crate::asset::structs::RegisteredStruct;
+use crate::asset::version::{
+    VER_UE5_ADD_SOFTOBJECTPATH_LIST, VER_UE5_OS_SUB_OBJECT_SHADOW_SERIALIZATION,
+    VER_UE5_PROPERTY_TAG_COMPLETE_TYPE_NAME,
+};
 use crate::asset::{AssetContext, decode_warn, ends_package_read};
 use crate::error::{
     AssetParseFault, AssetWireField, BoundsUnit, CollectionKind, PaksmithError,
@@ -580,8 +590,8 @@ const NIAGARA_VARIABLES: &str = "\
 /// Whether `struct_name` serializes its own binary layout, or more bytes
 /// after its property list, in this package. A struct some version reads
 /// as a property list alone is native on one side of its gate: the
-/// recorded custom version when the package has one, the file version
-/// otherwise, as CUE4Parse's `Get` picks.
+/// recorded custom version when the package has one that is not negative,
+/// the file version otherwise, as CUE4Parse's `Get` picks.
 ///
 /// Names compare without case, as engine names do: real `.usmap` files have
 /// `Uint64Vector` where CUE4Parse has `UInt64Vector`.
@@ -601,6 +611,33 @@ fn is_native(struct_name: &str, ctx: &AssetContext) -> bool {
             VARIABLES_USE_TYPE_DEF_REGISTRY,
             // Object version 522, which UE 4.26 also writes.
             file.is_ue4_27_or_later(),
+        )
+    } else if among("PCGPoint") {
+        versions.at_least(
+            FORTNITE_RELEASE_BRANCH_CUSTOM_OBJECT_VERSION_GUID,
+            PCG_POINT_STRUCTURED_SERIALIZER,
+            file.ue5_at_least(VER_UE5_PROPERTY_TAG_COMPLETE_TYPE_NAME),
+        )
+    } else if among("StateTreeInstanceData") {
+        // From here a property list of `StateTreeInstanceStorage`. Walking
+        // that schema under this struct's name would yield properties it
+        // does not have, so the walk stops.
+        versions.at_least(
+            STATE_TREE_INSTANCE_STORAGE_CUSTOM_VERSION_GUID,
+            STATE_TREE_ADDED_CUSTOM_SERIALIZATION,
+            file.ue5_at_least(VER_UE5_PROPERTY_TAG_COMPLETE_TYPE_NAME),
+        )
+    } else if among("WorldConditionQueryDefinition") {
+        versions.at_least(
+            WORLD_CONDITION_CUSTOM_VERSION_GUID,
+            STRUCT_SHARED_DEFINITION,
+            file.ue5_at_least(VER_UE5_ADD_SOFTOBJECTPATH_LIST),
+        )
+    } else if among("ManagedArrayCollection") {
+        versions.at_least(
+            FORTNITE_MAIN_BRANCH_OBJECT_VERSION_GUID,
+            ADD_MANAGED_ARRAY_COLLECTION_PROPERTY_SERIALIZATION,
+            file.ue5_at_least(VER_UE5_OS_SUB_OBJECT_SHADOW_SERIALIZATION),
         )
     } else {
         among(NATIVE_STRUCTS)
@@ -1844,6 +1881,12 @@ mod tests {
     /// `class C { G: struct_name, N: Int32 }`, with a four-`Int32` schema
     /// for the struct.
     fn struct_usmap(struct_name: &str) -> Usmap {
+        holder_usmap(struct_name, true)
+    }
+
+    /// Class `C` holding `struct_name` at slot 0 and an `Int32` at slot 1,
+    /// plus, when `with_schema`, a four-`Int32` schema for the struct.
+    fn holder_usmap(struct_name: &str, with_schema: bool) -> Usmap {
         use MappedPropertyType::Int32;
         let value = MappedPropertyType::Struct {
             struct_name: Arc::from(struct_name),
@@ -1854,10 +1897,12 @@ mod tests {
             ("Z", 2, Int32),
             ("W", 3, Int32),
         ];
-        usmap_of(&[
-            (struct_name, &fields),
-            ("C", &[("G", 0, value), ("N", 1, Int32)]),
-        ])
+        let holder = [("G", 0, value), ("N", 1, Int32)];
+        if with_schema {
+            usmap_of(&[(struct_name, &fields), ("C", &holder)])
+        } else {
+            usmap_of(&[("C", &holder)])
+        }
     }
 
     /// An engine struct with its own binary layout stops the walk at its
@@ -1892,20 +1937,27 @@ mod tests {
             0x00, 0x03, 0x11, 0x22, 0x33, 0x44, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0,
         ];
         let wire = [&0x0500u16.to_le_bytes()[..], &body].concat();
-        let read = |name| {
-            let (block, end) = read_root("C", &struct_usmap(name), &wire);
+        let read = |usmap| {
+            let (block, end) = read_root("C", &usmap, &wire);
             assert!(block.stop.is_none());
             (block.properties, end)
         };
-        let (props, end) = read("Vector");
+        let (props, end) = read(struct_usmap("Vector"));
         assert!(matches!(props[0].value, PropertyValue::TypedStruct(_)));
         assert_eq!((&props[1].value, end), (&PropertyValue::Int(7), 18));
-        assert_eq!(read("vector"), (props, end));
+        for usmap in [
+            struct_usmap("vector"),
+            holder_usmap("Vector", false),
+            holder_usmap("vector", false),
+        ] {
+            assert_eq!(read(usmap), (props.clone(), end));
+        }
     }
 
     /// The layout CUE4Parse picks on each side of every version gate: the
     /// recorded custom version decides when the package has one, whatever
-    /// its file version, and the file version does otherwise.
+    /// its file version, and the file version does otherwise, or when the
+    /// recorded one is negative.
     #[test]
     fn gated_structs_pick_their_layout_by_version() {
         type FileVersion = (i32, Option<i32>);
@@ -1938,13 +1990,38 @@ mod tests {
             assert!(native(&name, (522, None), None), "{name}");
             assert!(!native(&name, (522, Some(1000)), None), "{name}");
         }
-        let gates = [(NIAGARA, NIAGARA_CUSTOM_VERSION_GUID, 64)];
+        let ue5 = |names, before, from| (names, (522, Some(before)), (522, Some(from)));
+        let gates = [
+            (NIAGARA, NIAGARA_CUSTOM_VERSION_GUID, 64),
+            (
+                ue5("PCGPoint", 1009, 1012),
+                FORTNITE_RELEASE_BRANCH_CUSTOM_OBJECT_VERSION_GUID,
+                13,
+            ),
+            (
+                ue5("StateTreeInstanceData", 1009, 1012),
+                STATE_TREE_INSTANCE_STORAGE_CUSTOM_VERSION_GUID,
+                1,
+            ),
+            (
+                ue5("WorldConditionQueryDefinition", 1004, 1008),
+                WORLD_CONDITION_CUSTOM_VERSION_GUID,
+                1,
+            ),
+            (
+                ue5("ManagedArrayCollection", 1013, 1017),
+                FORTNITE_MAIN_BRANCH_OBJECT_VERSION_GUID,
+                175,
+            ),
+        ];
         for ((names, before, from), guid, threshold) in gates {
             for name in names.split(' ') {
                 assert!(!native(name, before, None), "{name} {before:?}");
                 assert!(native(name, from, None), "{name} {from:?}");
                 assert!(!native(name, from, Some((guid, threshold - 1))), "{name}");
                 assert!(native(name, before, Some((guid, threshold))), "{name}");
+                assert!(native(name, from, Some((guid, -1))), "{name}");
+                assert!(!native(name, before, Some((guid, -1))), "{name}");
                 let lower = name.to_ascii_lowercase();
                 assert!(native(&lower, from, None), "{lower}");
             }

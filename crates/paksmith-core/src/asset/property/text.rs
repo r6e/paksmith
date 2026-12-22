@@ -11,7 +11,7 @@
 //!     CultureInvariantString:     FString
 //! ```
 //!
-//! Absence of an `FEditorObjectVersion` entry on the summary's
+//! An absent or negative `FEditorObjectVersion` entry on the summary's
 //! custom-version table is treated as "stamp implicit, ≥ 32" (field
 //! present), as CUE4Parse's `FEditorObjectVersion.Get()` does at its
 //! default game (a UE 4.14-4.22 game falls back below the gate); real
@@ -223,15 +223,16 @@ pub fn read_ftext<R: Read + Seek>(
             // `bHasCultureInvariantString` is gated behind
             // `FEditorObjectVersion::CultureInvariantTextSerializationKeyStability`
             // (= 32, i.e. UE 4.23). Below the gate the field isn't on the
-            // wire and the decoder must not consume those bytes. When the
-            // `FEditorObjectVersion` stamp is absent, `is_none_or` treats
-            // it as ≥ gate (field present; see the module doc). See
+            // wire and the decoder must not consume those bytes. A missing
+            // or negative `FEditorObjectVersion` stamp counts as ≥ gate
+            // (field present; see the module doc). See
             // unreal_asset `str_property.rs` and CUE4Parse
             // `FTextHistory.None`.
-            let needs_has_culture = ctx
-                .custom_versions
-                .version_for(EDITOR_OBJECT_VERSION_GUID)
-                .is_none_or(|v| v >= EDITOR_OBJECT_VERSION_CULTURE_INVARIANT_KEY_STABILITY);
+            let needs_has_culture = ctx.custom_versions.at_least(
+                EDITOR_OBJECT_VERSION_GUID,
+                EDITOR_OBJECT_VERSION_CULTURE_INVARIANT_KEY_STABILITY,
+                true,
+            );
             let culture_invariant = if needs_has_culture {
                 // Wire-encoded as a 4-byte i32 via `FArchive::ReadBoolean`.
                 let has_culture = reader
@@ -627,7 +628,7 @@ mod tests {
         buf.push(0xFFu8); // history_type = -1
         buf.extend_from_slice(&0u32.to_le_bytes()); // bHasCultureInvariantString = 0
         // `empty_ctx()` has a default-empty `CustomVersionContainer`,
-        // so `version_for(EDITOR_OBJECT_VERSION_GUID)` returns `None`.
+        // so the package records no `FEditorObjectVersion`.
         let tag_size = buf.len() as u64;
         let text = read_ftext(&mut Cursor::new(&buf[..]), &empty_ctx(), "x", tag_size, 0).unwrap();
         assert_eq!(
@@ -636,6 +637,27 @@ mod tests {
                 culture_invariant: None
             }
         );
+    }
+
+    #[test]
+    fn history_none_reads_has_culture_field_when_editor_version_negative() {
+        // A negative stamp counts as no stamp, as in CUE4Parse's Get(),
+        // so the field is read.
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&0u32.to_le_bytes()); // flags
+        buf.push(0xFFu8); // history_type = -1
+        buf.extend_from_slice(&0u32.to_le_bytes()); // bHasCultureInvariantString = 0
+        let ctx = ctx_with_editor_object_version(-1);
+        let tag_size = buf.len() as u64;
+        let mut cur = Cursor::new(&buf[..]);
+        let text = read_ftext(&mut cur, &ctx, "x", tag_size, 0).unwrap();
+        assert_eq!(
+            text.history,
+            FTextHistory::None {
+                culture_invariant: None
+            }
+        );
+        assert_eq!(cur.position(), tag_size);
     }
 
     #[test]
