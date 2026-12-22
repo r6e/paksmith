@@ -1042,21 +1042,21 @@ mod tests {
     use crate::asset::mappings::ClassSchema;
     use crate::asset::property::primitives::{MapEntry, PropertyValue};
     use crate::asset::property::test_utils::{
-        assert_derived_budget_exceeded, make_ctx, make_ctx_with_import, with_derived_budget,
+        assert_derived_budget_exceeded, make_ctx, make_ctx_with_import, usmap_of,
+        with_derived_budget,
     };
 
-    /// The decoder with a fresh [`UsmapView`] per call.
+    /// An export root read with a fresh [`UsmapView`] per call.
     fn read_unversioned_properties(
         cur: &mut Cursor<&[u8]>,
         class_name: &str,
         usmap: &Usmap,
         ctx: &AssetContext,
         asset_path: &str,
-        depth: usize,
     ) -> crate::Result<Vec<Property>> {
         let view = &mut UsmapView::new(usmap);
         let all_props = usmap.get_all_properties(class_name);
-        super::read_unversioned_properties(cur, class_name, all_props, view, ctx, asset_path, depth)
+        super::read_unversioned_properties(cur, class_name, all_props, view, ctx, asset_path, 0)
     }
 
     fn two_prop_header_bytes() -> Vec<u8> {
@@ -1135,30 +1135,13 @@ mod tests {
         //   walks `FIterator(header)` and calls
         //   `propMappings.TryGetValue(slot_idx, ...)` with the
         //   header's emitted slot indices.
-        let hero = ClassSchema {
-            name: "Hero".to_string(),
-            super_type: None,
-            // 3 wire-declared slots: Health@0, a gap at 1, Color@2.
-            // `properties` holds 2.
-            prop_count: 3,
-            properties: vec![
-                MappedProperty {
-                    name: Arc::from("Health"),
-                    schema_index: 0,
-                    array_index: 0,
-                    prop_type: MappedPropertyType::Int32,
-                },
-                MappedProperty {
-                    name: Arc::from("Color"),
-                    schema_index: 2,
-                    array_index: 0,
-                    prop_type: MappedPropertyType::Int32,
-                },
+        let usmap = usmap_of(&[(
+            "Hero",
+            &[
+                ("Health", 0, MappedPropertyType::Int32),
+                ("Color", 2, MappedPropertyType::Int32),
             ],
-        };
-        let mut schemas = HashMap::new();
-        let _ = schemas.insert("Hero".to_string(), hero);
-        let usmap = Usmap::from_parts(schemas, HashMap::new()).expect("from_parts");
+        )]);
 
         // Wire bytes:
         //   Fragment 0: skip=0, value_num=1, has_zeros=false, is_last=false
@@ -1174,7 +1157,7 @@ mod tests {
 
         let ctx = make_ctx(&[]);
         let mut cur = Cursor::new(bytes.as_slice());
-        let props = read_unversioned_properties(&mut cur, "Hero", &usmap, &ctx, "test", 0)
+        let props = read_unversioned_properties(&mut cur, "Hero", &usmap, &ctx, "test")
             .expect("read_unversioned_properties");
 
         assert_eq!(
@@ -1245,7 +1228,7 @@ mod tests {
 
         let ctx = make_ctx(&[]);
         let mut cur = Cursor::new(bytes.as_slice());
-        let props = read_unversioned_properties(&mut cur, "Hero", &usmap, &ctx, "test", 0)
+        let props = read_unversioned_properties(&mut cur, "Hero", &usmap, &ctx, "test")
             .expect("read_unversioned_properties");
 
         assert_eq!(props.len(), 2);
@@ -1267,20 +1250,7 @@ mod tests {
     /// too — not just the tagged path. #638.
     #[test]
     fn unversioned_soft_object_ue5_1007_toplevel_asset_path() {
-        let schema = ClassSchema {
-            name: "Ref".to_string(),
-            super_type: None,
-            prop_count: 1,
-            properties: vec![MappedProperty {
-                name: Arc::from("Path"),
-                schema_index: 0,
-                array_index: 0,
-                prop_type: MappedPropertyType::SoftObject,
-            }],
-        };
-        let mut schemas = HashMap::new();
-        let _ = schemas.insert("Ref".to_string(), schema);
-        let usmap = Usmap::from_parts(schemas, HashMap::new()).expect("from_parts");
+        let usmap = named_single_prop_usmap("Ref", "Path", MappedPropertyType::SoftObject);
 
         let mut bytes: Vec<u8> = Vec::new();
         bytes.extend_from_slice(&0x0300u16.to_le_bytes()); // skip=0, val=1, is_last=1
@@ -1295,7 +1265,7 @@ mod tests {
         ctx.version.file_version_ue4 = 522; // UE5 packages carry ue4 == 522
         ctx.version.file_version_ue5 = Some(1007);
         let mut cur = Cursor::new(bytes.as_slice());
-        let props = read_unversioned_properties(&mut cur, "Ref", &usmap, &ctx, "test", 0)
+        let props = read_unversioned_properties(&mut cur, "Ref", &usmap, &ctx, "test")
             .expect("read_unversioned_properties");
         assert_eq!(props.len(), 1);
         assert_eq!(
@@ -1315,20 +1285,7 @@ mod tests {
     /// matching the containers-side recoverable-error allowlist. #638.
     #[test]
     fn unversioned_index_form_soft_object_degrades_to_partial_tree_stop() {
-        let schema = ClassSchema {
-            name: "Ref".to_string(),
-            super_type: None,
-            prop_count: 1,
-            properties: vec![MappedProperty {
-                name: Arc::from("Path"),
-                schema_index: 0,
-                array_index: 0,
-                prop_type: MappedPropertyType::SoftObject,
-            }],
-        };
-        let mut schemas = HashMap::new();
-        let _ = schemas.insert("Ref".to_string(), schema);
-        let usmap = Usmap::from_parts(schemas, HashMap::new()).expect("from_parts");
+        let usmap = named_single_prop_usmap("Ref", "Path", MappedPropertyType::SoftObject);
 
         let mut bytes: Vec<u8> = Vec::new();
         bytes.extend_from_slice(&0x0300u16.to_le_bytes()); // one serialized property
@@ -1340,7 +1297,7 @@ mod tests {
         let mut cur = Cursor::new(bytes.as_slice());
         // Ok, not Err: the fault is recoverable, so the reader stops
         // cleanly at depth 0 and returns the (empty) prefix.
-        let props = read_unversioned_properties(&mut cur, "Ref", &usmap, &ctx, "test", 0)
+        let props = read_unversioned_properties(&mut cur, "Ref", &usmap, &ctx, "test")
             .expect("partial-tree stop returns Ok, not Err");
         assert_eq!(props, [] as [Property; 0]);
     }
@@ -1351,20 +1308,7 @@ mod tests {
     /// against collapsing to always-`true`. #638.
     #[test]
     fn unversioned_non_recoverable_error_propagates() {
-        let schema = ClassSchema {
-            name: "N".to_string(),
-            super_type: None,
-            prop_count: 1,
-            properties: vec![MappedProperty {
-                name: Arc::from("V"),
-                schema_index: 0,
-                array_index: 0,
-                prop_type: MappedPropertyType::Int32,
-            }],
-        };
-        let mut schemas = HashMap::new();
-        let _ = schemas.insert("N".to_string(), schema);
-        let usmap = Usmap::from_parts(schemas, HashMap::new()).expect("from_parts");
+        let usmap = named_single_prop_usmap("N", "V", MappedPropertyType::Int32);
 
         let mut bytes: Vec<u8> = Vec::new();
         bytes.extend_from_slice(&0x0300u16.to_le_bytes()); // one serialized property
@@ -1372,7 +1316,7 @@ mod tests {
 
         let ctx = make_ctx(&["None"]);
         let mut cur = Cursor::new(bytes.as_slice());
-        let result = read_unversioned_properties(&mut cur, "N", &usmap, &ctx, "test", 0);
+        let result = read_unversioned_properties(&mut cur, "N", &usmap, &ctx, "test");
         assert!(
             result.is_err(),
             "a non-allowlisted fault must propagate, not partial-tree-stop"
@@ -1387,27 +1331,14 @@ mod tests {
 
     /// [`single_prop_usmap`] with the class and property names given.
     fn named_single_prop_usmap(class: &str, prop: &str, prop_type: MappedPropertyType) -> Usmap {
-        let schema = ClassSchema {
-            name: class.to_string(),
-            super_type: None,
-            prop_count: 1,
-            properties: vec![MappedProperty {
-                name: Arc::from(prop),
-                schema_index: 0,
-                array_index: 0,
-                prop_type,
-            }],
-        };
-        let mut schemas = HashMap::new();
-        let _ = schemas.insert(class.to_string(), schema);
-        Usmap::from_parts(schemas, HashMap::new()).expect("from_parts")
+        usmap_of(&[(class, &[(prop, 0, prop_type)])])
     }
 
     /// `class` read at depth 0 against a `.usmap` with no schema for it:
     /// the missing-schema skip.
     fn read_without_schema(class: &str, ctx: &AssetContext) -> crate::Result<Vec<Property>> {
-        let usmap = Usmap::from_parts(HashMap::new(), HashMap::new()).expect("from_parts");
-        read_unversioned_properties(&mut Cursor::new(&[][..]), class, &usmap, ctx, "t", 0)
+        let usmap = usmap_of(&[]);
+        read_unversioned_properties(&mut Cursor::new(&[][..]), class, &usmap, ctx, "t")
     }
 
     /// `class` read at depth 0 with its one property, `prop`, of a type the
@@ -1419,7 +1350,7 @@ mod tests {
     ) -> crate::Result<Vec<Property>> {
         let usmap = named_single_prop_usmap(class, prop, MappedPropertyType::Unknown(0xEE));
         let bytes = 0x0300u16.to_le_bytes(); // 1 serialized property
-        read_unversioned_properties(&mut Cursor::new(&bytes[..]), class, &usmap, ctx, "t", 0)
+        read_unversioned_properties(&mut Cursor::new(&bytes[..]), class, &usmap, ctx, "t")
     }
 
     /// The missing-schema warning names the class; a long name reaches
@@ -1487,15 +1418,9 @@ mod tests {
         bytes.extend_from_slice(&0x0300u16.to_le_bytes()); // 1 serialized property
         bytes.extend_from_slice(&(-6i32).to_le_bytes()); // Import(5), past the table
         let ctx = make_ctx(&["None"]);
-        let props = read_unversioned_properties(
-            &mut Cursor::new(bytes.as_slice()),
-            "C",
-            &usmap,
-            &ctx,
-            "t",
-            0,
-        )
-        .unwrap();
+        let props =
+            read_unversioned_properties(&mut Cursor::new(bytes.as_slice()), "C", &usmap, &ctx, "t")
+                .unwrap();
         assert!(matches!(
             &props[0].value,
             PropertyValue::Object { name, .. } if name.is_empty()
@@ -1518,14 +1443,7 @@ mod tests {
         bytes.extend_from_slice(&0x0300u16.to_le_bytes()); // 1 serialized property
         bytes.extend_from_slice(&(-1i32).to_le_bytes()); // Import(0)
         let read = || {
-            read_unversioned_properties(
-                &mut Cursor::new(bytes.as_slice()),
-                "C",
-                &usmap,
-                &ctx,
-                "t",
-                0,
-            )
+            read_unversioned_properties(&mut Cursor::new(bytes.as_slice()), "C", &usmap, &ctx, "t")
         };
         assert!(matches!(
             &read().unwrap()[0].value,
@@ -1549,7 +1467,7 @@ mod tests {
         bytes.extend_from_slice(&20i32.to_le_bytes());
         let ctx = make_ctx(&["None"]);
         let mut cur = Cursor::new(bytes.as_slice());
-        let props = read_unversioned_properties(&mut cur, "C", &usmap, &ctx, "t", 0).unwrap();
+        let props = read_unversioned_properties(&mut cur, "C", &usmap, &ctx, "t").unwrap();
         assert_eq!(props.len(), 1);
         assert_eq!(
             props[0].value,
@@ -1577,7 +1495,7 @@ mod tests {
         bytes.extend_from_slice(&50i32.to_le_bytes()); // value
         let ctx = make_ctx(&["None"]);
         let mut cur = Cursor::new(bytes.as_slice());
-        let props = read_unversioned_properties(&mut cur, "C", &usmap, &ctx, "t", 0).unwrap();
+        let props = read_unversioned_properties(&mut cur, "C", &usmap, &ctx, "t").unwrap();
         assert_eq!(props.len(), 1);
         assert_eq!(
             props[0].value,
@@ -1610,7 +1528,7 @@ mod tests {
         bytes.extend_from_slice(&50i32.to_le_bytes()); // value
         let ctx = make_ctx(&["None"]);
         let mut cur = Cursor::new(bytes.as_slice());
-        let props = read_unversioned_properties(&mut cur, "C", &usmap, &ctx, "t", 0).unwrap();
+        let props = read_unversioned_properties(&mut cur, "C", &usmap, &ctx, "t").unwrap();
         assert_eq!(
             props[0].value,
             PropertyValue::Map {
@@ -1637,7 +1555,7 @@ mod tests {
         bytes.extend_from_slice(&(-1i32).to_le_bytes()); // count = -1
         let ctx = make_ctx(&["None"]);
         let mut cur = Cursor::new(bytes.as_slice());
-        let err = read_unversioned_properties(&mut cur, "C", &usmap, &ctx, "t", 0).unwrap_err();
+        let err = read_unversioned_properties(&mut cur, "C", &usmap, &ctx, "t").unwrap_err();
         assert!(
             matches!(
                 err,
@@ -1670,7 +1588,7 @@ mod tests {
         }
         let ctx = make_ctx(&["None"]);
         let mut cur = Cursor::new(bytes.as_slice());
-        let props = read_unversioned_properties(&mut cur, "C", &usmap, &ctx, "t", 0).unwrap();
+        let props = read_unversioned_properties(&mut cur, "C", &usmap, &ctx, "t").unwrap();
         assert_eq!(
             props.len(),
             1,
@@ -1703,7 +1621,7 @@ mod tests {
         ctx.version.file_version_ue4 = 522;
         ctx.version.file_version_ue5 = Some(1004); // LARGE_WORLD_COORDINATES
         let mut cur = Cursor::new(bytes.as_slice());
-        let props = read_unversioned_properties(&mut cur, "C", &usmap, &ctx, "t", 0).unwrap();
+        let props = read_unversioned_properties(&mut cur, "C", &usmap, &ctx, "t").unwrap();
         assert_eq!(props.len(), 1);
         match &props[0].value {
             PropertyValue::TypedStruct(inner) => match inner.as_ref() {
@@ -1728,7 +1646,7 @@ mod tests {
         bytes.extend_from_slice(&[0x10, 0x20, 0x30, 0xFF]); // wire BGRA
         let ctx = make_ctx(&["None"]);
         let mut cur = Cursor::new(bytes.as_slice());
-        let props = read_unversioned_properties(&mut cur, "C", &usmap, &ctx, "t", 0).unwrap();
+        let props = read_unversioned_properties(&mut cur, "C", &usmap, &ctx, "t").unwrap();
         assert_eq!(props.len(), 1);
         match &props[0].value {
             PropertyValue::TypedStruct(inner) => match inner.as_ref() {
@@ -1755,7 +1673,7 @@ mod tests {
         }
         let ctx = make_ctx(&["None"]);
         let mut cur = Cursor::new(bytes.as_slice());
-        let props = read_unversioned_properties(&mut cur, "C", &usmap, &ctx, "t", 0).unwrap();
+        let props = read_unversioned_properties(&mut cur, "C", &usmap, &ctx, "t").unwrap();
         assert_eq!(props.len(), 1);
         match &props[0].value {
             PropertyValue::TypedStruct(inner) => match inner.as_ref() {
@@ -1786,7 +1704,7 @@ mod tests {
         }
         let ctx = make_ctx(&["None"]);
         let mut cur = Cursor::new(bytes.as_slice());
-        let props = read_unversioned_properties(&mut cur, "C", &usmap, &ctx, "t", 0).unwrap();
+        let props = read_unversioned_properties(&mut cur, "C", &usmap, &ctx, "t").unwrap();
         assert_eq!(props.len(), 1);
         match &props[0].value {
             PropertyValue::Array { elements, .. } => {
@@ -1820,7 +1738,7 @@ mod tests {
         bytes.extend_from_slice(&[0u8; 8]); // never decoded
         let ctx = make_ctx(&["None"]);
         let mut cur = Cursor::new(bytes.as_slice());
-        let props = read_unversioned_properties(&mut cur, "C", &usmap, &ctx, "t", 0)
+        let props = read_unversioned_properties(&mut cur, "C", &usmap, &ctx, "t")
             .expect("partial-tree stop returns Ok");
         assert!(props.is_empty(), "unknown struct must partial-tree-stop");
     }
@@ -1842,8 +1760,7 @@ mod tests {
         .expect("usmap parse");
         let ctx = make_ctx(&["None"]);
         let read = |wire: &[u8]| {
-            read_unversioned_properties(&mut Cursor::new(wire), "Hero", &usmap, &ctx, "t", 0)
-                .unwrap()
+            read_unversioned_properties(&mut Cursor::new(wire), "Hero", &usmap, &ctx, "t").unwrap()
         };
         let tail = [100i32.to_le_bytes(), 600f32.to_le_bytes()].concat();
 
@@ -1916,7 +1833,7 @@ mod tests {
         bytes.extend_from_slice(b"KEY\0");
         let ctx = make_ctx(&["None", "/Game/Text/ST_UI"]);
         let mut cur = Cursor::new(bytes.as_slice());
-        let props = read_unversioned_properties(&mut cur, "C", &usmap, &ctx, "t", 0).unwrap();
+        let props = read_unversioned_properties(&mut cur, "C", &usmap, &ctx, "t").unwrap();
         assert_eq!(props.len(), 1);
         match &props[0].value {
             PropertyValue::Text(t) => assert!(matches!(
@@ -1940,7 +1857,7 @@ mod tests {
         bytes.extend_from_slice(&[0u8; 16]);
         let ctx = make_ctx(&["None"]);
         let mut cur = Cursor::new(bytes.as_slice());
-        let props = read_unversioned_properties(&mut cur, "C", &usmap, &ctx, "t", 0)
+        let props = read_unversioned_properties(&mut cur, "C", &usmap, &ctx, "t")
             .expect("partial-tree stop returns Ok");
         assert_eq!(props, [] as [Property; 0]);
     }
@@ -2036,7 +1953,7 @@ mod tests {
         let usmap = Usmap::from_parts(HashMap::from([("C".to_string(), schema)]), enums).unwrap();
         let mut cur = Cursor::new(wire);
         let props =
-            read_unversioned_properties(&mut cur, "C", &usmap, &make_ctx(&NAMES), "t", 0).unwrap();
+            read_unversioned_properties(&mut cur, "C", &usmap, &make_ctx(&NAMES), "t").unwrap();
         (props, cur.position())
     }
 
@@ -2492,7 +2409,6 @@ mod tests {
             &usmap,
             &make_ctx(&["None"]),
             "t",
-            0,
         )
         .unwrap();
 
@@ -2654,7 +2570,6 @@ mod tests {
             &usmap,
             &make_ctx(&["None"]),
             "t",
-            0,
         )
         .unwrap();
 
@@ -2901,7 +2816,7 @@ mod tests {
 
         let ctx = make_ctx(&[]);
         let mut cur = Cursor::new(bytes.as_slice());
-        let props = read_unversioned_properties(&mut cur, "Child", &usmap, &ctx, "test", 0)
+        let props = read_unversioned_properties(&mut cur, "Child", &usmap, &ctx, "test")
             .expect("read_unversioned_properties");
 
         assert_eq!(props.len(), 2, "must decode both inherited and own slots");
@@ -2982,7 +2897,7 @@ mod tests {
 
         let ctx = make_ctx(&[]);
         let mut cur = Cursor::new(bytes.as_slice());
-        let props = read_unversioned_properties(&mut cur, "Grandchild", &usmap, &ctx, "test", 0)
+        let props = read_unversioned_properties(&mut cur, "Grandchild", &usmap, &ctx, "test")
             .expect("read_unversioned_properties");
 
         assert_eq!(props.len(), 3, "all three inherited slots must decode");
@@ -3045,40 +2960,15 @@ mod tests {
         //       bit 2 → fragment 1 slot 0 = schema slot 3 (Speed, non-zero)
         //       bit 3 → fragment 1 slot 1 = schema slot 4 (Power, non-zero)
         //   Payload: Health=10, Speed=30, Power=40 (Mana is default → no bytes)
-        let hero = ClassSchema {
-            name: "Hero".to_string(),
-            super_type: None,
-            prop_count: 5,
-            properties: vec![
-                MappedProperty {
-                    name: Arc::from("Health"),
-                    schema_index: 0,
-                    array_index: 0,
-                    prop_type: MappedPropertyType::Int32,
-                },
-                MappedProperty {
-                    name: Arc::from("Mana"),
-                    schema_index: 1,
-                    array_index: 0,
-                    prop_type: MappedPropertyType::Int32,
-                },
-                MappedProperty {
-                    name: Arc::from("Speed"),
-                    schema_index: 3,
-                    array_index: 0,
-                    prop_type: MappedPropertyType::Int32,
-                },
-                MappedProperty {
-                    name: Arc::from("Power"),
-                    schema_index: 4,
-                    array_index: 0,
-                    prop_type: MappedPropertyType::Int32,
-                },
+        let usmap = usmap_of(&[(
+            "Hero",
+            &[
+                ("Health", 0, MappedPropertyType::Int32),
+                ("Mana", 1, MappedPropertyType::Int32),
+                ("Speed", 3, MappedPropertyType::Int32),
+                ("Power", 4, MappedPropertyType::Int32),
             ],
-        };
-        let mut schemas = HashMap::new();
-        let _ = schemas.insert("Hero".to_string(), hero);
-        let usmap = Usmap::from_parts(schemas, HashMap::new()).expect("from_parts");
+        )]);
 
         let mut bytes: Vec<u8> = Vec::new();
         bytes.extend_from_slice(&0x0480u16.to_le_bytes()); // fragment 0
@@ -3090,7 +2980,7 @@ mod tests {
 
         let ctx = make_ctx(&[]);
         let mut cur = Cursor::new(bytes.as_slice());
-        let props = read_unversioned_properties(&mut cur, "Hero", &usmap, &ctx, "test", 0)
+        let props = read_unversioned_properties(&mut cur, "Hero", &usmap, &ctx, "test")
             .expect("read_unversioned_properties");
 
         // Mana is the default (zero) — does not appear in the
@@ -3146,29 +3036,13 @@ mod tests {
         // `FUnversionedHeader::FIterator` advances the bit index by
         // EVERY slot in a has_zeros fragment (slot 1's `Skip()` still
         // bumps the iterator's `zero_mask` cursor).
-        let hero = ClassSchema {
-            name: "Hero".to_string(),
-            super_type: None,
-            // 3 wire-declared slots: declared@0, a gap at 1, declared@2
-            prop_count: 3,
-            properties: vec![
-                MappedProperty {
-                    name: Arc::from("Health"),
-                    schema_index: 0,
-                    array_index: 0,
-                    prop_type: MappedPropertyType::Int32,
-                },
-                MappedProperty {
-                    name: Arc::from("Speed"),
-                    schema_index: 2,
-                    array_index: 0,
-                    prop_type: MappedPropertyType::Int32,
-                },
+        let usmap = usmap_of(&[(
+            "Hero",
+            &[
+                ("Health", 0, MappedPropertyType::Int32),
+                ("Speed", 2, MappedPropertyType::Int32),
             ],
-        };
-        let mut schemas = HashMap::new();
-        let _ = schemas.insert("Hero".to_string(), hero);
-        let usmap = Usmap::from_parts(schemas, HashMap::new()).expect("from_parts");
+        )]);
 
         // Single fragment: skip=0, value_num=3, has_zeros=true, is_last=true
         //   packed = 0 | 0x0080 | 0x0100 | (3u16 << 9) = 0x0780
@@ -3185,7 +3059,7 @@ mod tests {
 
         let ctx = make_ctx(&[]);
         let mut cur = Cursor::new(bytes.as_slice());
-        let props = read_unversioned_properties(&mut cur, "Hero", &usmap, &ctx, "test", 0)
+        let props = read_unversioned_properties(&mut cur, "Hero", &usmap, &ctx, "test")
             .expect("read_unversioned_properties");
 
         assert_eq!(

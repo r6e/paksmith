@@ -79,12 +79,10 @@ impl PropertySource<'_, '_> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-
     use super::*;
-    use crate::asset::mappings::{ClassSchema, MappedProperty, MappedPropertyType, Usmap};
+    use crate::asset::mappings::{MappedPropertyType, Usmap};
     use crate::asset::property::test_utils::{
-        make_ctx_with_version_and_names, write_fname, write_none_tag, write_tag_head,
+        make_ctx_with_version_and_names, usmap_of, write_fname, write_none_tag, write_tag_head,
     };
     use crate::asset::property::{
         PropertyValue, read_class_serialization_control, read_properties,
@@ -146,19 +144,7 @@ mod tests {
 
     /// A usmap whose class `C` has one `IntProperty` slot `P`.
     fn one_int_usmap() -> Usmap {
-        let class = ClassSchema {
-            name: "C".to_string(),
-            super_type: None,
-            prop_count: 1,
-            properties: vec![MappedProperty {
-                name: Arc::from("P"),
-                schema_index: 0,
-                array_index: 0,
-                prop_type: MappedPropertyType::Int32,
-            }],
-        };
-        Usmap::from_parts(HashMap::from([("C".to_string(), class)]), HashMap::new())
-            .expect("from_parts")
+        usmap_of(&[("C", &[("P", 0, MappedPropertyType::Int32)])])
     }
 
     /// An unversioned body for [`one_int_usmap`]'s `C`: one fragment (skip 0,
