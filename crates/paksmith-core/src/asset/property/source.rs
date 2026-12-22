@@ -58,17 +58,25 @@ impl PropertySource<'_, '_> {
     /// property block ([`Self::read_root_properties`]), then the object-GUID
     /// tail ([`super::read_object_guid_tail`]), whose GUID no reader keeps.
     /// CUE4Parse reads that tail after either kind of block, except for a
-    /// class default object (`UObject.cs:215-226`).
+    /// class default object (`UObject.cs:215-226`). An unversioned block
+    /// must be whole: a typed reader has no use for a prefix.
     ///
     /// # Errors
-    /// Whatever [`Self::read_root_properties`] or the GUID-tail read returns.
+    /// Whatever [`Self::read_root_properties`] or the GUID-tail read returns,
+    /// and the fault that stopped an unversioned walk.
     pub(crate) fn read_export_head(
         &mut self,
         cur: &mut Cursor<&[u8]>,
         ctx: &AssetContext,
         asset_path: &str,
     ) -> crate::Result<Vec<Property>> {
-        let props = self.read_root_properties(cur, ctx, asset_path)?;
+        let props = match self {
+            Self::Tagged => self.read_root_properties(cur, ctx, asset_path)?,
+            Self::Unversioned { view, class_name } => {
+                read_unversioned_root(cur, class_name, view, ctx, asset_path)?
+                    .into_complete(asset_path)?
+            }
+        };
         if !ctx.class_default_object {
             let export_end = cur.get_ref().len() as u64;
             let _object_guid = super::read_object_guid_tail(cur, export_end, asset_path)?;
@@ -198,5 +206,51 @@ mod tests {
         .read_export_head(&mut cur, &ctx, "x")
         .unwrap();
         assert_eq!((props.len(), cur.position()), (1, 26));
+    }
+
+    /// Typed readers get no partial tree: a walk stopped at a type the
+    /// decoder lacks fails the export head, where the generic root read
+    /// keeps the prefix.
+    #[test]
+    fn export_head_refuses_a_stopped_unversioned_walk() {
+        use MappedPropertyType::{Int32, Unknown};
+        let slots = [
+            ("Health", 0, Int32),
+            ("Gear", 1, Unknown(6)),
+            ("After", 2, Int32),
+        ];
+        let usmap = usmap_of(&[("C", &slots)]);
+        let ctx = make_ctx_with_version_and_names(522, None, &["None"]);
+        let tail = [&1i32.to_le_bytes()[..], &[0x11; 16]].concat();
+        let bytes = [&0x0700u16.to_le_bytes()[..], &7i32.to_le_bytes(), &tail].concat();
+        let class_name = Arc::from("C");
+        let mut source = PropertySource::Unversioned {
+            view: &mut UsmapView::new(&usmap),
+            class_name: &class_name,
+        };
+
+        let props = source
+            .read_root_properties(&mut Cursor::new(bytes.as_slice()), &ctx, "x")
+            .unwrap();
+        assert_eq!(
+            (props.len(), props[0].name(), &props[0].value),
+            (1, "Health", &PropertyValue::Int(7))
+        );
+        let err = source
+            .read_export_head(&mut Cursor::new(bytes.as_slice()), &ctx, "x")
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                crate::PaksmithError::AssetParse {
+                    fault: crate::error::AssetParseFault::UnversionedTypeNotSupported {
+                        type_byte: 6,
+                        ..
+                    },
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
     }
 }
