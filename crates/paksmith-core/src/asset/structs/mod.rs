@@ -427,6 +427,12 @@ pub(super) mod test_utils {
     }
 }
 
+/// Every registry entry, for tests that must cover each one.
+#[cfg(test)]
+pub(crate) fn registered_structs() -> impl Iterator<Item = &'static RegisteredStruct> {
+    registry().values()
+}
+
 fn registry() -> &'static NameRegistry<RegisteredStruct> {
     static TABLE: std::sync::OnceLock<NameRegistry<RegisteredStruct>> = std::sync::OnceLock::new();
     TABLE.get_or_init(|| {
