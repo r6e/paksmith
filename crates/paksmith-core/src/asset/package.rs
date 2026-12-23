@@ -912,61 +912,8 @@ impl Package {
                     asset_path: asset_path.to_string(),
                     fault: AssetParseFault::UnversionedWithoutMappings,
                 })?;
-            let mut payloads: Vec<super::Asset> = Vec::new();
-            try_reserve_asset(
-                &mut payloads,
-                exports.exports.len(),
-                asset_path,
-                AssetSeam::ExportPayloads,
-            )?;
-            // One view for the whole read, so an enum, struct or class that
-            // many slots, elements or exports name resolves once per name
-            // allocation, and the view's value budget spans the package.
             let mut view = UsmapView::new(usmap);
-            for export in &exports.exports {
-                // Propagate OOB errors here rather than swallowing them
-                // with `unwrap_or_default()`. `PackageIndex::Null`
-                // resolves to an empty name, so null class refs flow
-                // through cleanly and `class_properties` returns an
-                // empty schema (handled inside the decoder).
-                let class_name = crate::asset::property::primitives::resolve_package_index(
-                    export.class_index,
-                    &ctx,
-                    asset_path,
-                )?;
-                let export_slice = carve_export_slice(bytes, export, asset_path)?;
-
-                // Typed dispatch is VERSIONED-ONLY. The registered typed
-                // readers (DataTable, Texture2D, …) parse the *tagged*
-                // property stream; unversioned bodies are schema-
-                // serialized (no tags), so feeding them to `read_typed`
-                // would at best fail and at worst MISPARSE — a schema
-                // header whose first 8 bytes are `(0, 0)` reads as an
-                // empty tagged stream, and the reader would then consume
-                // schema bytes as its own fields and return a garbage
-                // typed `Asset`. So the unversioned branch goes straight
-                // to `read_unversioned_root`, the correct parser
-                // for these bytes. (A package-kind-aware typed dispatch
-                // that consumes unversioned bodies via the usmap schema
-                // is a later phase; until then unversioned typed-class
-                // exports parse as `Generic`.)
-                let mut export_cur = Cursor::new(export_slice);
-                // A walk that stops, at a type it cannot decode or at a
-                // slot a mismatched `.usmap` does not list, keeps the
-                // properties before the stop with one warning, as
-                // CUE4Parse keeps them. Any other parse failure propagates
-                // (no Opaque fallback).
-                let props = PropertySource::Unversioned {
-                    view: &mut view,
-                    class_name: &class_name,
-                }
-                .read_root_properties(&mut export_cur, &ctx, asset_path)?;
-                payloads.push(super::Asset::Generic(PropertyBag::tree(props)));
-            }
-            // Unversioned bodies never reach typed dispatch (they're
-            // schema-serialized, not tagged), so they surface no bulk
-            // records.
-            (payloads, Vec::new())
+            read_unversioned_payloads(bytes, &exports, &ctx, &mut view, asset_path)?
         } else {
             read_payloads(bytes, &exports, &ctx, asset_path)?
         };
@@ -1575,6 +1522,70 @@ fn read_typed_export(
             Ok(TypedAttempt::FellBack { derived_end })
         }
     }
+}
+
+/// Reads each export of an unversioned package against `view`'s schemas.
+/// One view spans the read, so an enum, struct or class that many slots,
+/// elements or exports name resolves once per name allocation, and its
+/// value budget spans the package.
+fn read_unversioned_payloads(
+    bytes: &[u8],
+    exports: &ExportTable,
+    ctx: &AssetContext,
+    view: &mut UsmapView<'_>,
+    asset_path: &str,
+) -> crate::Result<(Vec<super::Asset>, ExportBulkRecords)> {
+    let mut payloads: Vec<super::Asset> = Vec::new();
+    try_reserve_asset(
+        &mut payloads,
+        exports.exports.len(),
+        asset_path,
+        AssetSeam::ExportPayloads,
+    )?;
+    for export in &exports.exports {
+        // Propagate OOB errors here rather than swallowing them
+        // with `unwrap_or_default()`. `PackageIndex::Null`
+        // resolves to an empty name, so null class refs flow
+        // through cleanly and `class_properties` returns an
+        // empty schema (handled inside the decoder).
+        let class_name = crate::asset::property::primitives::resolve_package_index(
+            export.class_index,
+            ctx,
+            asset_path,
+        )?;
+        let export_slice = carve_export_slice(bytes, export, asset_path)?;
+
+        // Typed dispatch is VERSIONED-ONLY. The registered typed
+        // readers (DataTable, Texture2D, …) parse the *tagged*
+        // property stream; unversioned bodies are schema-
+        // serialized (no tags), so feeding them to `read_typed`
+        // would at best fail and at worst MISPARSE — a schema
+        // header whose first 8 bytes are `(0, 0)` reads as an
+        // empty tagged stream, and the reader would then consume
+        // schema bytes as its own fields and return a garbage
+        // typed `Asset`. So the unversioned branch goes straight
+        // to `read_unversioned_root`, the correct parser
+        // for these bytes. (A package-kind-aware typed dispatch
+        // that consumes unversioned bodies via the usmap schema
+        // is a later phase; until then unversioned typed-class
+        // exports parse as `Generic`.)
+        let mut export_cur = Cursor::new(export_slice);
+        // A walk that stops, at a type it cannot decode or at a
+        // slot a mismatched `.usmap` does not list, keeps the
+        // properties before the stop with one warning, as
+        // CUE4Parse keeps them. Any other parse failure propagates
+        // (no Opaque fallback).
+        let props = PropertySource::Unversioned {
+            view: &mut *view,
+            class_name: &class_name,
+        }
+        .read_root_properties(&mut export_cur, ctx, asset_path)?;
+        payloads.push(super::Asset::Generic(PropertyBag::tree(props)));
+    }
+    // Unversioned bodies never reach typed dispatch (they're
+    // schema-serialized, not tagged), so they surface no bulk
+    // records.
+    Ok((payloads, Vec::new()))
 }
 
 fn read_payloads(
