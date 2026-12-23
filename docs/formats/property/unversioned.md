@@ -303,7 +303,7 @@ hardening*.
 | Constant | Value | Guards |
 |----------|-------|--------|
 | `MAX_FRAGMENTS_PER_HEADER` | 65535 (`u16::MAX`) | Prevents unbounded `Vec` growth from an adversarial `is_last=0` fragment stream. Implementations SHOULD enforce a tighter cap if profiling reveals real assets never exceed a few hundred fragments. |
-| `MAX_UNVERSIONED_VALUES_PER_PACKAGE` | 16,777,216 (2^24) | Bounds the values one package's unversioned reads decode: properties at any depth plus collection elements, a map entry counting as two. A zero-masked value costs as little as one header bit, and a package holds many exports. Past the budget the walk stops with `AssetParseFault::UnversionedValueBudgetExceeded` and keeps what it read; each later export's walk stops at the first value it would decode. |
+| `MAX_UNVERSIONED_VALUES_PER_PACKAGE` | 16,777,216 (2^24) | Bounds the values one package's unversioned reads decode: properties at any depth plus collection elements, a map entry counting as two, and text format arguments, a nested text's included. A zero-masked value costs as little as one header bit, and a package holds many exports. Past the budget the walk stops with `AssetParseFault::UnversionedValueBudgetExceeded` and keeps what it read; each later export's walk stops at the first value it would decode. |
 | `MAX_USMAP_COMPRESSED_SIZE` | 64 MiB | Bounds the stored payload a header may claim, and with it any buffer a reader sizes from that claim. |
 | `MAX_USMAP_DECOMPRESSED_SIZE` | 256 MiB | Bounds the output buffer reserved for the declared size. A decoder's own working memory is separate; see the Brotli and ZStandard notes below. |
 | `MAX_USMAP_ENUM_COUNT` | 8192 | Bounds the enum-table `HashMap` heap cost per `.usmap`. |
