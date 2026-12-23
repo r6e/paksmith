@@ -38,12 +38,12 @@ use crate::asset::{Asset, AssetContext};
 /// **Why the tuple return?** Typed readers parse `FByteBulkData`
 /// metadata records mid-parse (e.g. per-mip records in
 /// `Texture2D`). Those records need to land in `Package::bulk_data`
-/// so 3b's lazy resolver can materialize bytes on demand.
-/// `read_payloads` hands them to `Package::read_from`, the natural
-/// owner of `&mut Package`, which drives the `insert_bulk_records`
-/// insertion; `read_unversioned_payloads` drops them for now. Routing
-/// records through the reader's return value keeps the reader a pure
-/// function (bytes in, structured data out) — it doesn't need
+/// so 3b's lazy resolver can materialize bytes on demand. Both
+/// dispatch sites (`read_payloads` and `read_unversioned_payloads`)
+/// hand them to `Package::read_from`, the natural owner of
+/// `&mut Package`, which drives the `insert_bulk_records` insertion.
+/// Routing records through the reader's return value keeps the reader a
+/// pure function (bytes in, structured data out) — it doesn't need
 /// `&mut Package` access at all.
 pub(crate) type TypedReaderFn = fn(
     payload: &[u8],
