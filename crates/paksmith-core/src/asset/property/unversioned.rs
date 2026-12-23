@@ -35,7 +35,7 @@ use crate::asset::property::bag::MAX_PROPERTY_DEPTH;
 use crate::asset::property::primitives::{
     EnumValue, MapEntry, PropertyValue, read_soft_path_payload, resolve_package_index,
 };
-use crate::asset::property::text::{FTextHistory, read_ftext};
+use crate::asset::property::text::{FTextHistory, read_ftext_charged};
 use crate::asset::property::{MAX_COLLECTION_ELEMENTS, Property, read_fname_pair};
 use crate::asset::read_asset_fstring;
 use crate::asset::structs::RegisteredStruct;
@@ -90,10 +90,10 @@ pub fn max_fragments_per_header() -> usize {
 }
 
 /// Maximum values one package's unversioned reads decode: properties at
-/// any depth plus collection elements, a map entry counting as two. A
-/// value costs as little as one wire byte, and a package holds many
-/// exports, so without this budget a package could build hundreds of
-/// millions of them.
+/// any depth plus collection elements, a map entry counting as two, and
+/// text format arguments. A value costs as little as one wire byte, and
+/// a package holds many exports, so without this budget a package could
+/// build hundreds of millions of them.
 const MAX_UNVERSIONED_VALUES_PER_PACKAGE: usize = 1 << 24;
 
 /// Test-only accessor for `MAX_UNVERSIONED_VALUES_PER_PACKAGE`,
@@ -920,12 +920,10 @@ fn read_unversioned_value(
             AssetWireField::PropertyTagName,
         )?),
         MT::Text => {
-            // Mirror containers.rs:133-143: `read_ftext` (Phase 2b) is
-            // size-permissive at `tag_size = 0` for None / Base histories,
-            // but `FTextHistory::Unknown` cannot be decoded without a size
-            // hint and would silently swallow subsequent bytes. Reject
-            // explicitly so the partial-tree contract surfaces the issue.
-            let text = read_ftext(cur, ctx, asset_path, 0, depth)?;
+            // An `Unknown` history has no size here to skip its body
+            // with, so it stops the walk.
+            let charge = &mut |n| view.charge_values(n, asset_path);
+            let text = read_ftext_charged(cur, ctx, asset_path, 0, depth, charge)?;
             if let FTextHistory::Unknown { history_type, .. } = text.history {
                 return Err(PaksmithError::AssetParse {
                     asset_path: asset_path.to_string(),
@@ -2020,20 +2018,76 @@ mod tests {
         ];
         for (prop_type, body, values) in cases {
             let label = format!("{prop_type:?}");
-            let usmap = single_prop_usmap(prop_type);
-            let wire = [&0x0300u16.to_le_bytes()[..], &body].concat();
-            let (names, property, error) =
-                budget_stop(read_root_capped("C", &usmap, &wire, values - 1));
-            assert!(names.is_empty(), "{label}: {names:?}");
-            assert_eq!(property.as_deref(), Some("P"), "{label}");
-            assert!(is_budget_fault(&error, values - 1), "{label}: {error:?}");
-            // The first count is charged before anything behind it is read.
-            let (_, _, error) = budget_stop(read_root_capped("C", &usmap, &wire[..6], 1));
-            assert!(is_budget_fault(&error, 1), "{label}: {error:?}");
-            assert!(
-                read_root_capped("C", &usmap, &wire, values).stop.is_none(),
-                "{label}"
-            );
+            assert_single_prop_budget(&label, &single_prop_usmap(prop_type), &body, values, 4);
+        }
+    }
+
+    /// Checks that class `C`'s one property `P`, read from `body`,
+    /// decodes `values` values: one fewer stops the walk at `P` with the
+    /// budget's fault, as does a budget of 1 over the first `counted`
+    /// bytes of `body`, which end with the first count it charges.
+    fn assert_single_prop_budget(
+        label: &str,
+        usmap: &Usmap,
+        body: &[u8],
+        values: usize,
+        counted: usize,
+    ) {
+        let wire = [&0x0300u16.to_le_bytes()[..], body].concat();
+        let (names, property, error) = budget_stop(read_root_capped("C", usmap, &wire, values - 1));
+        assert!(names.is_empty(), "{label}: {names:?}");
+        assert_eq!(property.as_deref(), Some("P"), "{label}");
+        assert!(is_budget_fault(&error, values - 1), "{label}: {error:?}");
+        // The count is charged before anything behind it is read.
+        let (_, _, error) = budget_stop(read_root_capped("C", usmap, &wire[..2 + counted], 1));
+        assert!(is_budget_fault(&error, 1), "{label}: {error:?}");
+        assert!(
+            read_root_capped("C", usmap, &wire, values).stop.is_none(),
+            "{label}"
+        );
+    }
+
+    /// A text's format arguments count against the budget before they
+    /// are read, a nested text's included, as a pattern or an argument.
+    #[test]
+    fn the_value_budget_counts_text_format_arguments() {
+        let none_text = [&0u32.to_le_bytes()[..], &[0xff], &0u32.to_le_bytes()].concat();
+        let int_arg = [&[0u8][..], &5i64.to_le_bytes()].concat();
+        let ordered = |pattern: &[u8], args: &[&[u8]]| {
+            [
+                &0u32.to_le_bytes()[..],
+                &[2],
+                pattern,
+                &count(i32::try_from(args.len()).unwrap()),
+                &args.concat(),
+            ]
+            .concat()
+        };
+        let through_count = ordered(&none_text, &[]).len();
+        let text_arg = [&[4u8][..], &ordered(&none_text, &[&int_arg])].concat();
+        let named_text = [
+            &0u32.to_le_bytes()[..],
+            &[1],
+            &none_text,
+            &count(1),
+            &count(2),
+            b"a\0",
+            &int_arg,
+        ]
+        .concat();
+        let nested_pattern = ordered(&ordered(&none_text, &[&int_arg]), &[]);
+        let usmap = single_prop_usmap(MappedPropertyType::Text);
+        for (label, body, values, counted) in [
+            (
+                "ordered",
+                ordered(&none_text, &[&int_arg, &text_arg]),
+                4,
+                through_count,
+            ),
+            ("named", named_text, 2, through_count),
+            ("pattern", nested_pattern, 2, 4 + 1 + through_count),
+        ] {
+            assert_single_prop_budget(label, &usmap, &body, values, counted);
         }
     }
 
