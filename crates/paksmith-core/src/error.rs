@@ -3136,12 +3136,13 @@ pub enum AssetParseFault {
     /// One package's unversioned reads would pass
     /// `MAX_UNVERSIONED_VALUES_PER_PACKAGE` values: properties at any
     /// depth plus collection elements, a map entry counting as two, and
-    /// text format arguments. A value costs as little as one wire byte,
-    /// so this bounds what a crafted package can make the decoder
-    /// allocate. The walk stops at the property whose values pass the
-    /// budget, and each later export's walk at the first value it would
-    /// decode. Unlike [`Self::DerivedStringBudgetExceeded`], which fails
-    /// the read, it keeps each walk's prefix, as the walk's other stops do.
+    /// text format arguments. A zero-masked value costs as little as one
+    /// header bit, so this bounds what a crafted package can make the
+    /// decoder allocate. The walk stops at the property whose values pass
+    /// the budget, and each later export's walk at the first value it
+    /// would decode. Unlike [`Self::DerivedStringBudgetExceeded`], which
+    /// fails the read, it keeps each walk's prefix, as the walk's other
+    /// stops do.
     UnversionedValueBudgetExceeded {
         /// The budget (`MAX_UNVERSIONED_VALUES_PER_PACKAGE = 16_777_216`).
         limit: usize,

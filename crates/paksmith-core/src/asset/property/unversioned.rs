@@ -35,7 +35,8 @@ use crate::asset::property::bag::MAX_PROPERTY_DEPTH;
 use crate::asset::property::primitives::{
     EnumValue, MapEntry, PropertyValue, read_soft_path_payload, resolve_package_index,
 };
-use crate::asset::property::text::{FTextHistory, read_ftext_charged};
+use crate::asset::property::tag::EMPTY_ARC_STR;
+use crate::asset::property::text::{FText, FTextHistory, read_ftext_charged};
 use crate::asset::property::{MAX_COLLECTION_ELEMENTS, Property, read_fname_pair};
 use crate::asset::read_asset_fstring;
 use crate::asset::structs::RegisteredStruct;
@@ -91,9 +92,9 @@ pub fn max_fragments_per_header() -> usize {
 
 /// Maximum values one package's unversioned reads decode: properties at
 /// any depth plus collection elements, a map entry counting as two, and
-/// text format arguments. A value costs as little as one wire byte, and
-/// a package holds many exports, so without this budget a package could
-/// build hundreds of millions of them.
+/// text format arguments. A zero-masked value costs as little as one
+/// header bit, and a package holds many exports, so without this budget
+/// a package could build hundreds of millions of them.
 const MAX_UNVERSIONED_VALUES_PER_PACKAGE: usize = 1 << 24;
 
 /// Test-only accessor for `MAX_UNVERSIONED_VALUES_PER_PACKAGE`,
@@ -487,17 +488,21 @@ fn walk(
         }
         // Consumed by the first entry at the slot, so a duplicate reads
         // nothing.
-        if !slots
-            .next_if(|slot| slot.index == index)
-            .is_some_and(|slot| slot.non_zero)
-        {
+        let Some(slot) = slots.next_if(|slot| slot.index == index) else {
             continue;
-        }
+        };
         let mapped_prop = &resolved.property;
 
-        let value = view
-            .charge_values(1, asset_path)
-            .and_then(|()| read_unversioned_value(cur, mapped_prop, view, ctx, asset_path, depth));
+        let value = if slot.non_zero {
+            view.charge_values(1, asset_path).and_then(|()| {
+                read_unversioned_value(cur, mapped_prop, view, ctx, asset_path, depth)
+            })
+        } else {
+            let Some(value) = zero_value(mapped_prop, view, asset_path).transpose() else {
+                continue;
+            };
+            value
+        };
         match value {
             Ok(value) => {
                 result.push(Property {
@@ -937,23 +942,7 @@ fn read_unversioned_value(
             underlying,
         } => {
             let ordinal = read_enum_ordinal(cur, *underlying).map_err(|_| value_eof())?;
-            // A name the `.usmap` has is shared; an ordinal it has no name
-            // for keeps the enum's name by refcount rather than formatting a
-            // copy of it per decoded value.
-            let value = view
-                .enum_values(enum_name, asset_path)?
-                .and_then(|values| values.get(&ordinal.cast_unsigned()))
-                .map_or_else(
-                    || EnumValue::Ordinal {
-                        enum_name: Arc::clone(enum_name),
-                        ordinal,
-                    },
-                    |name| EnumValue::Named(Arc::clone(name)),
-                );
-            PropertyValue::Enum {
-                type_name: Arc::clone(enum_name),
-                value,
-            }
+            enum_value(enum_name, ordinal, view, asset_path)?
         }
         MT::Object => {
             // ObjectProperty wire format is identical in versioned and
@@ -1166,6 +1155,108 @@ fn read_unversioned_value(
     })
 }
 
+/// A shared `"None"`, the name a default `FName` holds, cloned by
+/// refcount like [`EMPTY_ARC_STR`].
+static NONE_ARC_STR: LazyLock<Arc<str>> = LazyLock::new(|| Arc::from("None"));
+
+/// The value of enum `enum_name` at `ordinal`: the `.usmap`'s name for
+/// it, or the ordinal when the `.usmap` has none.
+///
+/// # Errors
+///
+/// [`UsmapView::enum_values`]'s.
+fn enum_value(
+    enum_name: &Arc<str>,
+    ordinal: i64,
+    view: &mut UsmapView<'_>,
+    asset_path: &str,
+) -> crate::Result<PropertyValue> {
+    // A name the `.usmap` has is shared; an ordinal it has no name for
+    // keeps the enum's name by refcount rather than formatting a copy of
+    // it per decoded value.
+    let value = view
+        .enum_values(enum_name, asset_path)?
+        .and_then(|values| values.get(&ordinal.cast_unsigned()))
+        .map_or_else(
+            || EnumValue::Ordinal {
+                enum_name: Arc::clone(enum_name),
+                ordinal,
+            },
+            |name| EnumValue::Named(Arc::clone(name)),
+        );
+    Ok(PropertyValue::Enum {
+        type_name: Arc::clone(enum_name),
+        value,
+    })
+}
+
+/// The value a zero-masked slot of `prop` holds, which no wire bytes
+/// carry, as CUE4Parse's `ReadType.ZERO` tags build it
+/// (`UObject.cs:390-392`): a type's zero, an empty collection, an enum's
+/// ordinal 0. `None` for a type paksmith leaves out: a struct, or a type
+/// it cannot decode. A default is one value, charged before it is built,
+/// and a slot left out costs nothing.
+///
+/// # Errors
+///
+/// [`UsmapView::charge_values`]'s and [`UsmapView::enum_values`]'s.
+fn zero_value(
+    prop: &MappedProperty,
+    view: &mut UsmapView<'_>,
+    asset_path: &str,
+) -> crate::Result<Option<PropertyValue>> {
+    use MappedPropertyType as MT;
+    if let MT::Struct { .. } | MT::Unknown(_) = prop.prop_type {
+        return Ok(None);
+    }
+    view.charge_values(1, asset_path)?;
+    Ok(Some(match &prop.prop_type {
+        MT::Bool => PropertyValue::Bool(false),
+        MT::Int8 => PropertyValue::Int8(0),
+        MT::Int16 => PropertyValue::Int16(0),
+        MT::Int32 => PropertyValue::Int(0),
+        MT::Int64 => PropertyValue::Int64(0),
+        MT::UInt8 => PropertyValue::Byte(0),
+        MT::UInt16 => PropertyValue::UInt16(0),
+        MT::UInt32 => PropertyValue::UInt32(0),
+        MT::UInt64 => PropertyValue::UInt64(0),
+        MT::Float => PropertyValue::Float(0.0),
+        MT::Double => PropertyValue::Double(0.0),
+        MT::Str => PropertyValue::Str(String::new()),
+        MT::Name => PropertyValue::Name(Arc::clone(&NONE_ARC_STR)),
+        MT::Text => PropertyValue::Text(FText {
+            flags: 0,
+            history: FTextHistory::None {
+                culture_invariant: None,
+            },
+        }),
+        MT::Enum { enum_name, .. } => enum_value(enum_name, 0, view, asset_path)?,
+        MT::Object => PropertyValue::Object {
+            kind: PackageIndex::Null,
+            name: Arc::clone(&EMPTY_ARC_STR),
+        },
+        MT::SoftObject => PropertyValue::SoftObjectPath {
+            asset_path: String::new(),
+            sub_path: String::new(),
+        },
+        MT::Array { inner } => PropertyValue::Array {
+            inner_type: intern_wire_name(mapped_type_wire_name(inner)),
+            elements: Vec::new(),
+        },
+        MT::Set { inner } => PropertyValue::Set {
+            inner_type: intern_wire_name(mapped_type_wire_name(inner)),
+            elements: Vec::new(),
+        },
+        MT::Map { key, value } => PropertyValue::Map {
+            key_type: intern_wire_name(mapped_type_wire_name(key)),
+            value_type: intern_wire_name(mapped_type_wire_name(value)),
+            entries: Vec::new(),
+        },
+        // Left out above.
+        MT::Struct { .. } | MT::Unknown(_) => return Ok(None),
+    }))
+}
+
 /// Build the synthetic, tag-less [`MappedProperty`] used to decode one
 /// collection element / map key / map value body. Collection element
 /// bodies carry no per-element `FPropertyTag`, so the type comes from the
@@ -1174,7 +1265,7 @@ fn read_unversioned_value(
 fn synthetic_element(inner: &MappedPropertyType) -> MappedProperty {
     MappedProperty {
         // Shared empty Arc — refcount bump, not a fresh allocation.
-        name: Arc::clone(&crate::asset::property::tag::EMPTY_ARC_STR),
+        name: Arc::clone(&EMPTY_ARC_STR),
         schema_index: 0,
         array_index: 0,
         prop_type: inner.clone(),
@@ -1881,11 +1972,7 @@ mod tests {
         ]
         .concat();
         let (block, end) = read_root("C", &usmap, &wire);
-        let read: Vec<_> = block
-            .properties
-            .iter()
-            .map(|p| (p.name(), &p.value))
-            .collect();
+        let read = named_values(&block.properties);
         assert_eq!(
             read,
             [("A", &PropertyValue::Int(1)), ("B", &PropertyValue::Int(2))]
@@ -2164,6 +2251,229 @@ mod tests {
         let view = UsmapView::new(&usmap);
         assert_eq!(view.value_limit, MAX_UNVERSIONED_VALUES_PER_PACKAGE);
         assert_eq!(view.values_left, MAX_UNVERSIONED_VALUES_PER_PACKAGE);
+    }
+
+    /// Each of `properties`' names with its value.
+    fn named_values(properties: &[Property]) -> Vec<(&str, &PropertyValue)> {
+        properties.iter().map(|p| (p.name(), &p.value)).collect()
+    }
+
+    /// A header of one fragment holding `n` zero-masked slots from slot 0,
+    /// with every mask bit set.
+    fn all_zero_header(n: u16) -> Vec<u8> {
+        assert!(n <= 0x7f, "one fragment holds at most 127 values");
+        let packed = IS_LAST_MASK | HAS_ZEROS_MASK | (n << VALUE_NUM_SHIFT);
+        let bits = usize::from(n);
+        let mask_len = match bits {
+            0..=8 => 1,
+            9..=16 => 2,
+            _ => bits.div_ceil(32) * 4,
+        };
+        let mut mask = vec![0u8; mask_len];
+        for bit in 0..bits {
+            mask[bit / 8] |= 1 << (bit % 8);
+        }
+        [&packed.to_le_bytes()[..], &mask].concat()
+    }
+
+    /// A zero-masked slot decodes to its type's default without reading a
+    /// value, as CUE4Parse's `ReadType.ZERO` tags do (`UObject.cs:390-392`).
+    #[test]
+    fn a_zero_masked_slot_decodes_to_its_type_s_default() {
+        use MappedPropertyType as MT;
+        use PropertyValue as PV;
+        let int = || Arc::new(MT::Int32);
+        let name = |n: &str| Arc::<str>::from(n);
+        let cases = [
+            (MT::Bool, PV::Bool(false)),
+            (MT::Int8, PV::Int8(0)),
+            (MT::Int16, PV::Int16(0)),
+            (MT::Int32, PV::Int(0)),
+            (MT::Int64, PV::Int64(0)),
+            (MT::UInt8, PV::Byte(0)),
+            (MT::UInt16, PV::UInt16(0)),
+            (MT::UInt32, PV::UInt32(0)),
+            (MT::UInt64, PV::UInt64(0)),
+            (MT::Float, PV::Float(0.0)),
+            (MT::Double, PV::Double(0.0)),
+            (MT::Str, PV::Str(String::new())),
+            (MT::Name, PV::Name(name("None"))),
+            (
+                MT::Text,
+                PV::Text(FText {
+                    flags: 0,
+                    history: FTextHistory::None {
+                        culture_invariant: None,
+                    },
+                }),
+            ),
+            (
+                difficulty_as(EnumStorage::UInt8),
+                PV::Enum {
+                    type_name: name("Difficulty"),
+                    value: EnumValue::from("Easy"),
+                },
+            ),
+            (
+                MT::Object,
+                PV::Object {
+                    kind: PackageIndex::Null,
+                    name: name(""),
+                },
+            ),
+            (
+                MT::SoftObject,
+                PV::SoftObjectPath {
+                    asset_path: String::new(),
+                    sub_path: String::new(),
+                },
+            ),
+            (
+                MT::Array { inner: int() },
+                PV::Array {
+                    inner_type: name("IntProperty"),
+                    elements: Vec::new(),
+                },
+            ),
+            (
+                MT::Set { inner: int() },
+                PV::Set {
+                    inner_type: name("IntProperty"),
+                    elements: Vec::new(),
+                },
+            ),
+            (
+                MT::Map {
+                    key: int(),
+                    value: Arc::new(MT::Str),
+                },
+                PV::Map {
+                    key_type: name("IntProperty"),
+                    value_type: name("StrProperty"),
+                    entries: Vec::new(),
+                },
+            ),
+        ];
+        let names: Vec<String> = (0..cases.len()).map(|i| format!("P{i}")).collect();
+        let slots: Vec<SlotOf<'_>> = cases
+            .iter()
+            .zip(&names)
+            .zip(0u16..)
+            .map(|(((prop_type, _), name), slot)| (name.as_str(), slot, prop_type.clone()))
+            .collect();
+        let mut usmap = usmap_of(&[("C", &slots)]);
+        usmap.enums.extend(difficulty_usmap().enums);
+        let n = u16::try_from(cases.len()).unwrap();
+        let wire = all_zero_header(n);
+        let (block, end) = read_root("C", &usmap, &wire);
+        assert!(block.stop.is_none());
+        assert_eq!(end, wire.len() as u64);
+        let read = named_values(&block.properties);
+        let expected: Vec<_> = names
+            .iter()
+            .map(String::as_str)
+            .zip(cases.iter().map(|(_, value)| value))
+            .collect();
+        assert_eq!(read, expected);
+    }
+
+    /// A zero-masked enum slot whose `.usmap` names no ordinal 0, or lacks
+    /// the enum, keeps ordinal 0, as CUE4Parse's `IndexToEnum` does
+    /// (`EnumProperty.cs:47-70`).
+    #[test]
+    fn a_zero_masked_enum_without_an_ordinal_0_name_keeps_the_ordinal() {
+        let usmap_with = |values: Option<HashMap<u64, Arc<str>>>| {
+            let mut usmap = single_prop_usmap(difficulty_as(EnumStorage::UInt8));
+            if let Some(values) = values {
+                let _ = usmap.enums.insert(Arc::from("Difficulty"), values);
+            }
+            usmap
+        };
+        let ordinal_0 = PropertyValue::Enum {
+            type_name: Arc::from("Difficulty"),
+            value: EnumValue::Ordinal {
+                enum_name: Arc::from("Difficulty"),
+                ordinal: 0,
+            },
+        };
+        for usmap in [
+            usmap_with(Some(HashMap::from([(1, Arc::from("Hard"))]))),
+            usmap_with(None),
+        ] {
+            let (block, _) = read_root("C", &usmap, &all_zero_header(1));
+            assert_eq!(block.properties.len(), 1);
+            assert_eq!(block.properties[0].value, ordinal_0);
+        }
+    }
+
+    /// A zero-masked slot of a type paksmith has no default for is left
+    /// out at no cost to the value budget, and the slot behind it decodes.
+    #[test]
+    fn a_zero_masked_slot_without_a_default_is_left_out() {
+        use MappedPropertyType::{Int32, Struct, Unknown};
+        // One fragment, has_zeros, last, two values; mask bit 0 (U) set.
+        let wire = [&[0x80, 0x05, 0x01][..], &42i32.to_le_bytes()].concat();
+        let inner = Struct {
+            struct_name: Arc::from("Inner"),
+        };
+        for left_out in [Unknown(6), Unknown(0x30), inner] {
+            let label = format!("{left_out:?}");
+            let usmap = usmap_of(&[("C", &[("U", 0, left_out), ("N", 1, Int32)])]);
+            // N's value is the only one the budget has room for.
+            let block = read_root_capped("C", &usmap, &wire, 1);
+            let read = named_values(&block.properties);
+            assert_eq!(read, [("N", &PropertyValue::Int(42))], "{label}");
+            assert!(block.stop.is_none(), "{label}");
+        }
+    }
+
+    /// A zero-masked default counts against the value budget like a read
+    /// value.
+    #[test]
+    fn the_value_budget_counts_zero_masked_defaults() {
+        use MappedPropertyType::Int32;
+        let usmap = usmap_of(&[("C", &[("A", 0, Int32), ("B", 1, Int32)])]);
+        let wire = all_zero_header(2);
+        let (names, property, error) = budget_stop(read_root_capped("C", &usmap, &wire, 1));
+        assert_eq!(names, ["A"]);
+        assert_eq!(property.as_deref(), Some("B"));
+        assert!(is_budget_fault(&error, 1), "{error:?}");
+        assert!(read_root_capped("C", &usmap, &wire, 2).stop.is_none());
+    }
+
+    /// A zero-masked default is charged before it is built, so a spent
+    /// budget stops the walk before the default's enum is looked up.
+    #[test]
+    fn a_spent_budget_stops_a_zero_masked_slot_before_its_default_is_built() {
+        let usmap = single_prop_usmap(difficulty_as(EnumStorage::UInt8));
+        let view = &mut capped_view(&usmap, 0);
+        let block = read_unversioned_root(
+            &mut Cursor::new(&all_zero_header(1)[..]),
+            &Arc::from("C"),
+            view,
+            &make_ctx(&[]),
+            "t",
+        )
+        .expect("read_unversioned_root");
+        let (_, property, error) = budget_stop(block);
+        assert_eq!(property.as_deref(), Some("P"));
+        assert!(is_budget_fault(&error, 0), "{error:?}");
+        assert!(view.enum_tables.is_empty());
+    }
+
+    /// Entries sharing a zero-masked slot give one default: the first
+    /// entry's.
+    #[test]
+    fn a_duplicate_index_at_a_zero_masked_slot_gives_one_default() {
+        use MappedPropertyType::Int32;
+        let usmap = usmap_of(&[("C", &[("A", 0, Int32), ("Dup", 0, Int32), ("B", 1, Int32)])]);
+        let wire = [&[0x80, 0x05, 0x01][..], &2i32.to_le_bytes()].concat();
+        let (block, _) = read_root("C", &usmap, &wire);
+        let read = named_values(&block.properties);
+        assert_eq!(
+            read,
+            [("A", &PropertyValue::Int(0)), ("B", &PropertyValue::Int(2))]
+        );
     }
 
     /// An unmapped slot inside a nested struct stops the export's walk at
@@ -3087,15 +3397,20 @@ mod tests {
         }
     }
 
-    /// A zero-masked enum slot, here an `Int64`-backed one, is skipped before
-    /// any value read: it consumes nothing and the slot behind it decodes.
+    /// A zero-masked enum slot, here an `Int64`-backed one, decodes to the
+    /// name of ordinal 0 without reading a value: it consumes nothing and
+    /// the slot behind it decodes.
     #[test]
     fn a_zero_masked_wide_enum_reads_nothing() {
         // One fragment, has_zeros, last, two values; mask bit 0 (E) set.
         let wire = [&[0x80, 0x05, 0x01][..], &42i32.to_le_bytes()].concat();
         let (props, pos) = read_e_then_n(difficulty_as(EnumStorage::Int64), &wire);
-        let pairs: Vec<_> = props.iter().map(|p| (p.name(), &p.value)).collect();
-        assert_eq!(pairs, [("N", &PropertyValue::Int(42))]);
+        let pairs = named_values(&props);
+        let easy = PropertyValue::Enum {
+            type_name: Arc::from("Difficulty"),
+            value: EnumValue::from("Easy"),
+        };
+        assert_eq!(pairs, [("E", &easy), ("N", &PropertyValue::Int(42))]);
         assert_eq!(pos, 7);
     }
 
@@ -4030,19 +4345,16 @@ mod tests {
         let props = read_unversioned_properties(&mut cur, "Hero", &usmap, &ctx, "test")
             .expect("read_unversioned_properties");
 
-        // Mana is the default (zero) — does not appear in the
-        // decoded property list. Health, Speed, Power do.
-        assert_eq!(
-            props.len(),
-            3,
-            "Health + Speed + Power must decode; Mana is default-zero"
-        );
+        // Mana is zero-masked, so it decodes to the default 0 between
+        // Health and Speed.
+        let names: Vec<_> = props.iter().map(Property::name).collect();
+        assert_eq!(names, ["Health", "Mana", "Speed", "Power"]);
         let health = props
             .iter()
             .find(|p| p.name.as_ref() == "Health")
             .expect("Health");
         assert!(matches!(health.value, PropertyValue::Int(10)));
-        assert!(props.iter().all(|p| p.name.as_ref() != "Mana"));
+        assert_eq!(props[1].value, PropertyValue::Int(0));
         let speed = props
             .iter()
             .find(|p| p.name.as_ref() == "Speed")
