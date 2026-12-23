@@ -920,7 +920,7 @@ impl Package {
             )?;
             // One view for the whole read, so an enum, struct or class that
             // many slots, elements or exports name resolves once per name
-            // allocation.
+            // allocation, and the view's value budget spans the package.
             let mut view = UsmapView::new(usmap);
             for export in &exports.exports {
                 // Propagate OOB errors here rather than swallowing them

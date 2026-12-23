@@ -173,6 +173,11 @@ mod tests {
         let _cap = paksmith_core::asset::property::max_fragments_per_header();
     }
 
+    #[test]
+    fn max_unversioned_values_per_package_accessor_is_reachable() {
+        let _budget = paksmith_core::asset::property::max_unversioned_values_per_package();
+    }
+
     /// Asset-level pin for the partial-tree-stop contract: when the
     /// schema declares an unsupported `EPropertyType` byte (here `24` =
     /// `MapProperty`, which maps to `MappedPropertyType::Unknown` per
