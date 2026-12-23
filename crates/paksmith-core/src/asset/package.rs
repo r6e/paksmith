@@ -1496,8 +1496,9 @@ enum TypedAttempt {
 
 /// Export `e`'s typed read by `read` from `source`, under the context
 /// [`typed_export_ctx`] builds. Any other budget the generic re-parse
-/// charges again is the caller's to rewind; one the re-parse does not
-/// touch, such as `bulk_reads`, stays charged.
+/// charges again is the caller's to rewind, as the unversioned loop
+/// rewinds its value budget; one the re-parse does not touch, such as
+/// `bulk_reads`, stays charged.
 ///
 /// # Errors
 ///
@@ -1539,7 +1540,8 @@ fn read_typed_export(
 /// An export whose class's reader in `dispatch` is open to unversioned
 /// bodies reads typed first. A failure that does not end the read is
 /// logged, then the generic walk re-reads the export, warning again if it
-/// stops; the costlier of the two derived-string charges stays counted.
+/// stops. The walk gets back the values the attempt's head walk charged,
+/// and the costlier of the two derived-string charges stays counted.
 fn read_unversioned_payloads(
     bytes: &[u8],
     exports: &ExportTable,
@@ -1572,6 +1574,7 @@ fn read_unversioned_payloads(
             .get(&class_name)
             .and_then(TypedReader::unversioned_read)
         {
+            let values = view.values_mark();
             let mut source = PropertySource::Unversioned {
                 view: &mut *view,
                 class_name: &class_name,
@@ -1589,7 +1592,14 @@ fn read_unversioned_payloads(
                     payloads.push(asset);
                     continue;
                 }
-                TypedAttempt::FellBack { derived_end } => typed_end = Some(derived_end),
+                TypedAttempt::FellBack { derived_end } => {
+                    // Sound only while an attempt charges no values beyond
+                    // the head walk the re-walk repeats; a reader charging
+                    // more must keep the costlier charge, as derived
+                    // strings do.
+                    view.rewind_values(values);
+                    typed_end = Some(derived_end);
+                }
             }
         } else {
             tracing::trace!(
@@ -2068,16 +2078,26 @@ mod tests {
         class_package("Hero", hero_usmap(), exports)
     }
 
-    /// `pkg`'s exports read again under `ctx` with `reader` as `Hero`'s.
-    fn read_hero(
+    /// `pkg`'s exports read again under `ctx` and `view` with `reader` as
+    /// `Hero`'s.
+    fn read_hero_in(
         (bytes, pkg): &(Vec<u8>, Package),
         ctx: &AssetContext,
+        view: &mut UsmapView<'_>,
         reader: TypedReader,
     ) -> crate::Result<(Vec<Asset>, ExportBulkRecords)> {
         let dispatch = NameRegistry::new(HashMap::from([("Hero", reader)]));
+        read_unversioned_payloads(bytes, &pkg.exports, ctx, view, &dispatch, "x.uasset")
+    }
+
+    /// [`read_hero_in`] with a fresh view.
+    fn read_hero(
+        pkg: &(Vec<u8>, Package),
+        ctx: &AssetContext,
+        reader: TypedReader,
+    ) -> crate::Result<(Vec<Asset>, ExportBulkRecords)> {
         let usmap = hero_usmap();
-        let mut view = UsmapView::new(&usmap);
-        read_unversioned_payloads(bytes, &pkg.exports, ctx, &mut view, &dispatch, "x.uasset")
+        read_hero_in(pkg, ctx, &mut UsmapView::new(&usmap), reader)
     }
 
     /// Reads the head, charges as many derived-string bytes as the next
@@ -2267,6 +2287,18 @@ mod tests {
         let read = read_hero(&pkg, &ctx, TypedReader::opened(head_charge_marker));
         assert_eq!(read.unwrap().0, pkg.1.payloads);
         assert_eq!(warnings(&ctx), 2);
+    }
+
+    /// A failed typed attempt's values are charged once: with a budget of
+    /// one value per export, each re-walk still decodes its `Score`.
+    #[test]
+    fn a_failed_unversioned_typed_read_charges_its_values_once() {
+        let pkg = hero_package(vec![(hero_payload(&score_head(), &[]), 0); 2]);
+        let usmap = hero_usmap();
+        let mut view = UsmapView::with_value_limit(&usmap, 2);
+        let opened = TypedReader::opened(head_charge_marker);
+        let read = read_hero_in(&pkg, &pkg.1.context(), &mut view, opened);
+        assert_eq!(read.unwrap().0, pkg.1.payloads);
     }
 
     /// No production reader is open to unversioned bodies yet: a
