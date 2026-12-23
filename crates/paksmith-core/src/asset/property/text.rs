@@ -150,6 +150,9 @@ pub enum FTextFormatArg {
     Text(Box<FText>),
 }
 
+/// A charge for a count of values about to be decoded.
+pub(crate) type Charge<'a> = dyn FnMut(usize) -> crate::Result<()> + 'a;
+
 /// Read one `FText` from `reader`.
 ///
 /// `tag_size` is the `FPropertyTag::Size` for the enclosing
@@ -184,16 +187,35 @@ pub enum FTextFormatArg {
 ///   collection elements.
 /// - [`AssetParseFault::DerivedStringBudgetExceeded`] when a string-table
 ///   id's copy passes the package's derived-string budget.
-#[allow(
-    clippy::too_many_lines,
-    reason = "one linear match over ETextHistoryType wire variants; splitting per-variant helpers would scatter the shared start_pos/eof/depth plumbing without shortening any single arm"
-)]
 pub fn read_ftext<R: Read + Seek>(
     reader: &mut R,
     ctx: &AssetContext,
     asset_path: &str,
     tag_size: u64,
     depth: usize,
+) -> crate::Result<FText> {
+    read_ftext_charged(reader, ctx, asset_path, tag_size, depth, &mut |_| Ok(()))
+}
+
+/// [`read_ftext`], passing each format history's argument count to
+/// `charge` before reserving or reading its arguments; an error from
+/// `charge` fails the read.
+///
+/// # Errors
+///
+/// The faults of [`read_ftext`], and any error `charge` returns, which
+/// no history's recovery absorbs.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one linear match over ETextHistoryType wire variants; splitting per-variant helpers would scatter the shared start_pos/eof/depth plumbing without shortening any single arm"
+)]
+pub(crate) fn read_ftext_charged<R: Read + Seek>(
+    reader: &mut R,
+    ctx: &AssetContext,
+    asset_path: &str,
+    tag_size: u64,
+    depth: usize,
+    charge: &mut Charge<'_>,
 ) -> crate::Result<FText> {
     if depth > MAX_PROPERTY_DEPTH {
         return Err(PaksmithError::AssetParse {
@@ -282,7 +304,7 @@ pub fn read_ftext<R: Read + Seek>(
             // (`tag_size == 0`) there is nothing to skip with, so the
             // fault propagates — the existing element/unversioned
             // recoverable-fault contract handles it there.
-            match read_format_history(reader, ctx, asset_path, depth, history_type == 1) {
+            match read_format_history(reader, ctx, asset_path, depth, history_type == 1, charge) {
                 Ok(history) => history,
                 Err(e) if tag_size > 0 && is_recoverable_nested_text_fault(&e) => {
                     let skipped = skip_to_tag_end(reader, start_pos, tag_size, asset_path)?;
@@ -339,9 +361,11 @@ fn read_format_history<R: Read + Seek>(
     asset_path: &str,
     depth: usize,
     named: bool,
+    charge: &mut Charge<'_>,
 ) -> crate::Result<FTextHistory> {
-    let source_fmt = Box::new(read_nested_ftext(reader, ctx, asset_path, depth)?);
+    let source_fmt = Box::new(read_nested_ftext(reader, ctx, asset_path, depth, charge)?);
     let count = read_format_arg_count(reader, asset_path)?;
+    charge(count)?;
     if named {
         let mut arguments: Vec<FTextNamedArg> = Vec::new();
         try_reserve_asset(
@@ -352,7 +376,7 @@ fn read_format_history<R: Read + Seek>(
         )?;
         for _ in 0..count {
             let name = read_asset_fstring(reader, asset_path)?;
-            let value = read_format_arg(reader, ctx, asset_path, depth)?;
+            let value = read_format_arg(reader, ctx, asset_path, depth, charge)?;
             arguments.push(FTextNamedArg { name, value });
         }
         Ok(FTextHistory::NamedFormat {
@@ -368,7 +392,7 @@ fn read_format_history<R: Read + Seek>(
             AssetSeam::CollectionElements,
         )?;
         for _ in 0..count {
-            arguments.push(read_format_arg(reader, ctx, asset_path, depth)?);
+            arguments.push(read_format_arg(reader, ctx, asset_path, depth, charge)?);
         }
         Ok(FTextHistory::OrderedFormat {
             source_fmt,
@@ -435,8 +459,9 @@ fn read_nested_ftext<R: Read + Seek>(
     ctx: &AssetContext,
     asset_path: &str,
     depth: usize,
+    charge: &mut Charge<'_>,
 ) -> crate::Result<FText> {
-    let text = read_ftext(reader, ctx, asset_path, 0, depth + 1)?;
+    let text = read_ftext_charged(reader, ctx, asset_path, 0, depth + 1, charge)?;
     if let FTextHistory::Unknown { history_type, .. } = text.history {
         return Err(PaksmithError::AssetParse {
             asset_path: asset_path.to_string(),
@@ -484,6 +509,7 @@ fn read_format_arg<R: Read + Seek>(
     ctx: &AssetContext,
     asset_path: &str,
     depth: usize,
+    charge: &mut Charge<'_>,
 ) -> crate::Result<FTextFormatArg> {
     let eof = || PaksmithError::AssetParse {
         asset_path: asset_path.to_string(),
@@ -497,7 +523,9 @@ fn read_format_arg<R: Read + Seek>(
         1 => FTextFormatArg::UInt(reader.read_u64::<LittleEndian>().map_err(|_| eof())?),
         2 => FTextFormatArg::Float(reader.read_f32::<LittleEndian>().map_err(|_| eof())?),
         3 => FTextFormatArg::Double(reader.read_f64::<LittleEndian>().map_err(|_| eof())?),
-        4 => FTextFormatArg::Text(Box::new(read_nested_ftext(reader, ctx, asset_path, depth)?)),
+        4 => FTextFormatArg::Text(Box::new(read_nested_ftext(
+            reader, ctx, asset_path, depth, charge,
+        )?)),
         other => {
             return Err(PaksmithError::AssetParse {
                 asset_path: asset_path.to_string(),

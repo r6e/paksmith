@@ -84,7 +84,7 @@ range.
 | field | size | type | semantics |
 |-------|------|------|-----------|
 | `source_fmt` | variable | `FText` | The format pattern — a **full recursive FText** (flags + history type + body). |
-| `count` | 4 | `i32` LE | Argument count. Paksmith rejects negative or > 65,536 (`CollectionElementCountExceeded`); CUE4Parse has no cap. |
+| `count` | 4 | `i32` LE | Argument count. Paksmith rejects negative or > 65,536 (`CollectionElementCountExceeded`); CUE4Parse has no cap. An unversioned read also charges it to the package's value budget before reading the arguments (`UnversionedValueBudgetExceeded`, [`unversioned.md`](unversioned.md)). |
 | per argument (`NamedFormat` only) | variable | `FString` | The placeholder name. |
 | per argument | 1 | `i8` | `EFormatArgumentType`: `Int (0)` → i64, `UInt (1)` → u64, `Float (2)` → f32, `Double (3)` → f64, `Text (4)` → recursive `FText`. `Gender (5)` and unknown bytes are fail-closed (`TextFormatArgUnsupported`) — no community reference implements a Gender payload. |
 | per argument | variable | typed | The payload per the type byte. |
