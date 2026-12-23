@@ -498,13 +498,10 @@ fn walk(
                 read_unversioned_value(cur, mapped_prop, view, ctx, asset_path, depth)
             })
         } else {
-            // Charged once built, so a slot left out costs nothing; a
-            // default is one value, built from no wire bytes.
-            match zero_value(mapped_prop, view, asset_path) {
-                Ok(None) => continue,
-                Ok(Some(value)) => view.charge_values(1, asset_path).map(|()| value),
-                Err(error) => Err(error),
-            }
+            let Some(value) = zero_value(mapped_prop, view, asset_path).transpose() else {
+                continue;
+            };
+            value
         };
         match value {
             Ok(value) => {
@@ -1197,17 +1194,22 @@ fn enum_value(
 /// carry, as CUE4Parse's `ReadType.ZERO` tags build it
 /// (`UObject.cs:390-392`): a type's zero, an empty collection, an enum's
 /// ordinal 0. `None` for a type paksmith leaves out: a struct, or a type
-/// it cannot decode.
+/// it cannot decode. A default is one value, charged before it is built,
+/// and a slot left out costs nothing.
 ///
 /// # Errors
 ///
-/// [`UsmapView::enum_values`]'s.
+/// [`UsmapView::charge_values`]'s and [`UsmapView::enum_values`]'s.
 fn zero_value(
     prop: &MappedProperty,
     view: &mut UsmapView<'_>,
     asset_path: &str,
 ) -> crate::Result<Option<PropertyValue>> {
     use MappedPropertyType as MT;
+    if let MT::Struct { .. } | MT::Unknown(_) = prop.prop_type {
+        return Ok(None);
+    }
+    view.charge_values(1, asset_path)?;
     Ok(Some(match &prop.prop_type {
         MT::Bool => PropertyValue::Bool(false),
         MT::Int8 => PropertyValue::Int8(0),
@@ -1250,6 +1252,7 @@ fn zero_value(
             value_type: intern_wire_name(mapped_type_wire_name(value)),
             entries: Vec::new(),
         },
+        // Left out above.
         MT::Struct { .. } | MT::Unknown(_) => return Ok(None),
     }))
 }
@@ -2407,10 +2410,13 @@ mod tests {
     /// out at no cost to the value budget, and the slot behind it decodes.
     #[test]
     fn a_zero_masked_slot_without_a_default_is_left_out() {
-        use MappedPropertyType::{Int32, Unknown};
+        use MappedPropertyType::{Int32, Struct, Unknown};
         // One fragment, has_zeros, last, two values; mask bit 0 (U) set.
         let wire = [&[0x80, 0x05, 0x01][..], &42i32.to_le_bytes()].concat();
-        for left_out in [Unknown(6), Unknown(0x30)] {
+        let inner = Struct {
+            struct_name: Arc::from("Inner"),
+        };
+        for left_out in [Unknown(6), Unknown(0x30), inner] {
             let label = format!("{left_out:?}");
             let usmap = usmap_of(&[("C", &[("U", 0, left_out), ("N", 1, Int32)])]);
             // N's value is the only one the budget has room for.
@@ -2433,6 +2439,26 @@ mod tests {
         assert_eq!(property.as_deref(), Some("B"));
         assert!(is_budget_fault(&error, 1), "{error:?}");
         assert!(read_root_capped("C", &usmap, &wire, 2).stop.is_none());
+    }
+
+    /// A zero-masked default is charged before it is built, so a spent
+    /// budget stops the walk before the default's enum is looked up.
+    #[test]
+    fn a_spent_budget_stops_a_zero_masked_slot_before_its_default_is_built() {
+        let usmap = single_prop_usmap(difficulty_as(EnumStorage::UInt8));
+        let view = &mut capped_view(&usmap, 0);
+        let block = read_unversioned_root(
+            &mut Cursor::new(&all_zero_header(1)[..]),
+            &Arc::from("C"),
+            view,
+            &make_ctx(&[]),
+            "t",
+        )
+        .expect("read_unversioned_root");
+        let (_, property, error) = budget_stop(block);
+        assert_eq!(property.as_deref(), Some("P"));
+        assert!(is_budget_fault(&error, 0), "{error:?}");
+        assert!(view.enum_tables.is_empty());
     }
 
     /// Entries sharing a zero-masked slot give one default: the first
