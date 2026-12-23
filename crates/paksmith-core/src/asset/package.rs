@@ -8,11 +8,9 @@
 //! 5. Per-export payload bytes carved out of the buffer.
 //!
 //! Each export's bytes are decoded by a typed reader (Phase 3d+) when a
-//! reader is registered for the export's class AND the package uses
-//! versioned (tagged) properties; otherwise by the generic parser.
-//! Typed dispatch is **versioned-only** — the typed readers parse the
-//! tagged-property stream, so unversioned (schema-serialized) bodies
-//! always take the generic path.
+//! reader is registered for the export's class and, in a package with
+//! unversioned (schema-serialized) properties, opened to unversioned
+//! bodies; otherwise by the generic parser.
 //!
 //! Failure handling differs by path:
 //! - **Versioned typed**: a malformed-body error falls through to the
@@ -28,7 +26,10 @@
 //!   parse error other than an allocation failure or
 //!   `DerivedStringBudgetExceeded`, so one corrupt versioned
 //!   export does not abort the package.
-//! - **Unversioned** (`PKG_UnversionedProperties` + `.usmap`): deserialize
+//! - **Unversioned typed**: a fault that ends a versioned typed read
+//!   ends this one too; any other failure falls through to the
+//!   unversioned generic walk.
+//! - **Unversioned generic** (`PKG_UnversionedProperties` + `.usmap`): deserialize
 //!   against the schema and **propagate** on error — an unversioned parse
 //!   failure usually signals a wrong/mismatched `.usmap`, which should
 //!   fail loudly rather than silently produce `Opaque` exports that hide
@@ -45,9 +46,10 @@ use crate::asset::bulk_data::{
     BulkData, BulkDataResolver, FByteBulkData, MAX_BULK_DATA_RECORDS_PER_EXPORT,
 };
 use crate::asset::export_table::{ExportTable, ObjectExport};
-use crate::asset::exports::dispatch::TypedReaderFn;
+use crate::asset::exports::dispatch::{TypedReader, TypedReaderFn, class_dispatch};
 use crate::asset::import_table::{ImportTable, ObjectImport};
 use crate::asset::mappings::Usmap;
+use crate::asset::name_registry::NameRegistry;
 use crate::asset::name_table::NameTable;
 use crate::asset::property::PropertyBag;
 use crate::asset::property::source::PropertySource;
@@ -894,12 +896,10 @@ impl Package {
         // Phase 2f: dispatch the unversioned (schema-driven) property
         // path when `PKG_UnversionedProperties` is set.
         //
-        // Without mappings: fire `UnversionedWithoutMappings`.
-        // With mappings: walk each export's payload slice through
-        // `read_unversioned_root` and skip `read_payloads`
-        // entirely — running the tagged-property decoder on
-        // unversioned bytes would fall back to `PropertyBag::Opaque`
-        // for every export.
+        // Without mappings: fire `UnversionedWithoutMappings`. With
+        // mappings: read the exports through `read_unversioned_payloads`,
+        // not `read_payloads`; the tagged-property decoder would fall back
+        // to `PropertyBag::Opaque` for every unversioned export.
         //
         // The flag lives on `summary.package_flags`, so the gate is
         // summary-scoped: a single flagged package cannot mix
@@ -913,7 +913,14 @@ impl Package {
                     fault: AssetParseFault::UnversionedWithoutMappings,
                 })?;
             let mut view = UsmapView::new(usmap);
-            read_unversioned_payloads(bytes, &exports, &ctx, &mut view, asset_path)?
+            read_unversioned_payloads(
+                bytes,
+                &exports,
+                &ctx,
+                &mut view,
+                class_dispatch(),
+                asset_path,
+            )?
         } else {
             read_payloads(bytes, &exports, &ctx, asset_path)?
         };
@@ -1528,11 +1535,17 @@ fn read_typed_export(
 /// One view spans the read, so an enum, struct or class that many slots,
 /// elements or exports name resolves once per name allocation, and its
 /// value budget spans the package.
+///
+/// An export whose class's reader in `dispatch` is open to unversioned
+/// bodies reads typed first. A failure that does not end the read is
+/// logged, then the generic walk re-reads the export, warning again if it
+/// stops; the costlier of the two derived-string charges stays counted.
 fn read_unversioned_payloads(
     bytes: &[u8],
     exports: &ExportTable,
     ctx: &AssetContext,
     view: &mut UsmapView<'_>,
+    dispatch: &NameRegistry<TypedReader>,
     asset_path: &str,
 ) -> crate::Result<(Vec<super::Asset>, ExportBulkRecords)> {
     let mut payloads: Vec<super::Asset> = Vec::new();
@@ -1554,21 +1567,37 @@ fn read_unversioned_payloads(
             asset_path,
         )?;
         let export_slice = carve_export_slice(bytes, export, asset_path)?;
-
-        // Typed dispatch is VERSIONED-ONLY. The registered typed
-        // readers (DataTable, Texture2D, …) parse the *tagged*
-        // property stream; unversioned bodies are schema-
-        // serialized (no tags), so feeding them to `read_typed`
-        // would at best fail and at worst MISPARSE — a schema
-        // header whose first 8 bytes are `(0, 0)` reads as an
-        // empty tagged stream, and the reader would then consume
-        // schema bytes as its own fields and return a garbage
-        // typed `Asset`. So the unversioned branch goes straight
-        // to `read_unversioned_root`, the correct parser
-        // for these bytes. (A package-kind-aware typed dispatch
-        // that consumes unversioned bodies via the usmap schema
-        // is a later phase; until then unversioned typed-class
-        // exports parse as `Generic`.)
+        let mut typed_end = None;
+        if let Some(read) = dispatch
+            .get(&class_name)
+            .and_then(TypedReader::unversioned_read)
+        {
+            let mut source = PropertySource::Unversioned {
+                view: &mut *view,
+                class_name: &class_name,
+            };
+            match read_typed_export(
+                read,
+                export_slice,
+                &mut source,
+                ctx,
+                export,
+                &class_name,
+                asset_path,
+            )? {
+                TypedAttempt::Read(asset, _records) => {
+                    payloads.push(asset);
+                    continue;
+                }
+                TypedAttempt::FellBack { derived_end } => typed_end = Some(derived_end),
+            }
+        } else {
+            tracing::trace!(
+                asset = &*clamp_path(asset_path),
+                export.class = &*clamp(&class_name),
+                "no typed reader opened to unversioned bodies; using the generic walk"
+            );
+        }
         let mut export_cur = Cursor::new(export_slice);
         // A walk that stops, at a type it cannot decode or at a
         // slot a mismatched `.usmap` does not list, keeps the
@@ -1580,11 +1609,12 @@ fn read_unversioned_payloads(
             class_name: &class_name,
         }
         .read_root_properties(&mut export_cur, ctx, asset_path)?;
+        if let Some(end) = typed_end {
+            ctx.derived_strings.retain(end);
+        }
         payloads.push(super::Asset::Generic(PropertyBag::tree(props)));
     }
-    // Unversioned bodies never reach typed dispatch (they're
-    // schema-serialized, not tagged), so they surface no bulk
-    // records.
+    // Typed reads' bulk records are dropped until #1081 surfaces them.
     Ok((payloads, Vec::new()))
 }
 
@@ -1622,14 +1652,13 @@ fn read_payloads(
             asset_path,
         )?;
         let mut typed_end = None;
-        if let Some(read_typed) = crate::asset::exports::dispatch::class_dispatch().get(&class_name)
-        {
+        if let Some(typed) = class_dispatch().get(&class_name) {
             // On success, push the typed Asset and its bulk records, which
             // `read_from_inner` hands to `Package::insert_bulk_records`, and
             // move on; a failure that does not propagate falls through to
             // the generic parse.
             match read_typed_export(
-                *read_typed,
+                typed.tagged_read(),
                 export_slice,
                 &mut PropertySource::Tagged,
                 ctx,
@@ -1835,8 +1864,9 @@ mod read_options_tests {
 #[cfg(all(test, feature = "__test_utils"))]
 mod tests {
     use super::*;
+    use crate::asset::Asset;
     use crate::asset::property::test_utils::{
-        assert_derived_budget_exceeded, with_derived_budget, write_fname, write_none_tag,
+        assert_derived_budget_exceeded, usmap_of, with_derived_budget, write_fname, write_none_tag,
         write_object_end, write_suffixed_int_property,
     };
     use crate::container::ContainerReader as _;
@@ -1969,6 +1999,296 @@ mod tests {
                 speed.value
             );
         }
+    }
+
+    /// A `.usmap` whose `Hero` has an `Int32` `Score` at slot 0 and a
+    /// `SoftObject` `Path` at slot 1.
+    fn hero_usmap() -> Usmap {
+        use crate::asset::mappings::MappedPropertyType as MT;
+        let slots = [("Score", 0, MT::Int32), ("Path", 1, MT::SoftObject)];
+        usmap_of(&[("Hero", &slots)])
+    }
+
+    /// The name-table index `class_package` gives the export class.
+    const CLASS_NAME: i32 = 3;
+
+    /// An unversioned head setting `Score`.
+    fn score_head() -> Vec<u8> {
+        [&0x0300u16.to_le_bytes()[..], &7i32.to_le_bytes()].concat()
+    }
+
+    /// An unversioned head whose `Path` names the export class, in a
+    /// `hero_package` a charge of `"Hero".len()` derived bytes.
+    fn path_head() -> Vec<u8> {
+        [
+            &0x0301u16.to_le_bytes()[..],
+            &CLASS_NAME.to_le_bytes(),
+            &[0; 8],
+        ]
+        .concat()
+    }
+
+    /// `head`, a zero GUID flag, then `tail`.
+    fn hero_payload(head: &[u8], tail: &[u32]) -> Vec<u8> {
+        let tail = tail.iter().flat_map(|word| word.to_le_bytes());
+        [head, &[0; 4]].concat().into_iter().chain(tail).collect()
+    }
+
+    /// An unversioned package of `class` exports, each a payload and its
+    /// object flags, read against `usmap` with the production dispatch.
+    fn class_package(
+        class: &str,
+        usmap: Usmap,
+        exports: Vec<(Vec<u8>, u32)>,
+    ) -> (Vec<u8>, Package) {
+        let mut spec = MinimalPackageSpec::default();
+        spec.package_flags |= PKG_UNVERSIONED_PROPERTIES;
+        spec.names.names.push(crate::asset::FName::new(class));
+        spec.imports.imports[0].object_name = CLASS_NAME.unsigned_abs();
+        let template = spec.exports.exports[0];
+        (spec.payloads, spec.exports.exports) = exports
+            .into_iter()
+            .map(|(payload, object_flags)| {
+                let serial_size = i64::try_from(payload.len()).unwrap();
+                let export = ObjectExport {
+                    object_flags,
+                    serial_size,
+                    ..template
+                };
+                (payload, export)
+            })
+            .unzip();
+        let bytes = build_minimal(spec).bytes;
+        let pkg = Package::read_from(&bytes, None, Some(&Arc::new(usmap)), "x.uasset").unwrap();
+        (bytes, pkg)
+    }
+
+    /// A [`class_package`] of `Hero` exports against [`hero_usmap`].
+    fn hero_package(exports: Vec<(Vec<u8>, u32)>) -> (Vec<u8>, Package) {
+        class_package("Hero", hero_usmap(), exports)
+    }
+
+    /// `pkg`'s exports read again under `ctx` with `reader` as `Hero`'s.
+    fn read_hero(
+        (bytes, pkg): &(Vec<u8>, Package),
+        ctx: &AssetContext,
+        reader: TypedReader,
+    ) -> crate::Result<(Vec<Asset>, ExportBulkRecords)> {
+        let dispatch = NameRegistry::new(HashMap::from([("Hero", reader)]));
+        let usmap = hero_usmap();
+        let mut view = UsmapView::new(&usmap);
+        read_unversioned_payloads(bytes, &pkg.exports, ctx, &mut view, &dispatch, "x.uasset")
+    }
+
+    /// Reads the head, charges as many derived-string bytes as the next
+    /// `u32` says, then returns the `u32` after it as an opaque asset.
+    fn head_charge_marker(
+        payload: &[u8],
+        source: &mut PropertySource<'_, '_>,
+        ctx: &AssetContext,
+        asset_path: &str,
+    ) -> crate::Result<(Asset, Vec<FByteBulkData>)> {
+        use byteorder::{LittleEndian, ReadBytesExt as _};
+        let mut cur = Cursor::new(payload);
+        let _ = source.read_export_head(&mut cur, ctx, asset_path)?;
+        let charge = cur.read_u32::<LittleEndian>()?;
+        let _ = ctx.charge_derived("x".repeat(charge as usize), asset_path)?;
+        let marker = cur.read_u32::<LittleEndian>()?.to_le_bytes().to_vec();
+        Ok((Asset::Generic(PropertyBag::opaque(marker)), Vec::new()))
+    }
+
+    fn fail_to_allocate(
+        _: &[u8],
+        _: &mut PropertySource<'_, '_>,
+        _: &AssetContext,
+        asset_path: &str,
+    ) -> crate::Result<(Asset, Vec<FByteBulkData>)> {
+        try_reserve_asset(
+            &mut Vec::<u8>::new(),
+            usize::MAX,
+            asset_path,
+            AssetSeam::ExportPayloads,
+        )?;
+        unreachable!("a usize::MAX reservation succeeded");
+    }
+
+    /// Returns the context's payload base as an opaque asset.
+    #[allow(clippy::unnecessary_wraps)]
+    fn echo_payload_base(
+        _: &[u8],
+        _: &mut PropertySource<'_, '_>,
+        ctx: &AssetContext,
+        _: &str,
+    ) -> crate::Result<(Asset, Vec<FByteBulkData>)> {
+        let base = ctx.payload_base.unwrap_or(u64::MAX).to_le_bytes().to_vec();
+        Ok((Asset::Generic(PropertyBag::opaque(base)), Vec::new()))
+    }
+
+    fn warnings(ctx: &AssetContext) -> u64 {
+        use std::sync::atomic::Ordering;
+        ctx.decode_warnings.load(Ordering::Relaxed)
+    }
+
+    fn opaque_bytes(asset: &Asset) -> &[u8] {
+        match asset {
+            Asset::Generic(PropertyBag::Opaque { bytes }) => bytes,
+            other => panic!("expected an opaque marker, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_open_reader_reads_an_unversioned_export_typed() {
+        let pkg = hero_package(vec![(hero_payload(&score_head(), &[0, 9]), 0)]);
+        let ctx = pkg.1.context();
+        let read = read_hero(&pkg, &ctx, TypedReader::opened(head_charge_marker));
+        assert_eq!(opaque_bytes(&read.unwrap().0[0]), 9u32.to_le_bytes());
+        assert_eq!(warnings(&ctx), 0);
+    }
+
+    /// A failed typed read falls back to the generic walk's tree with one
+    /// warning; a closed reader gives that tree with none.
+    #[test]
+    fn a_failed_or_closed_reader_gives_the_generic_tree() {
+        let pkg = hero_package(vec![(hero_payload(&score_head(), &[]), 0)]);
+        let generic = &pkg.1.payloads;
+        let Asset::Generic(PropertyBag::Tree { properties }) = &generic[0] else {
+            panic!("{generic:?}");
+        };
+        assert_eq!(properties[0].name(), "Score");
+        let readers = [
+            (TypedReader::opened(head_charge_marker), 1),
+            (TypedReader::tagged(head_charge_marker), 0),
+        ];
+        for (reader, warned) in readers {
+            let ctx = pkg.1.context();
+            let read = read_hero(&pkg, &ctx, reader);
+            assert_eq!(&read.unwrap().0, generic);
+            assert_eq!(warnings(&ctx), warned);
+        }
+    }
+
+    #[test]
+    fn an_open_readers_allocation_failure_propagates() {
+        let pkg = hero_package(vec![(hero_payload(&score_head(), &[]), 0)]);
+        let err = read_hero(
+            &pkg,
+            &pkg.1.context(),
+            TypedReader::opened(fail_to_allocate),
+        )
+        .unwrap_err();
+        assert!(ends_package_read(&err), "{err:?}");
+    }
+
+    /// A class default object's typed read skips the GUID tail; another
+    /// export reads the zero as its GUID flag, misreads and falls back.
+    #[test]
+    fn an_unversioned_cdo_reads_typed_without_a_guid_tail() {
+        let payload = [&0x0100u16.to_le_bytes()[..], &[0; 4], &7u32.to_le_bytes()].concat();
+        let cdo = crate::asset::export_table::RF_CLASS_DEFAULT_OBJECT;
+        let pkg = hero_package(vec![(payload.clone(), cdo), (payload, 0)]);
+        let ctx = pkg.1.context();
+        let read = read_hero(&pkg, &ctx, TypedReader::opened(head_charge_marker));
+        let assets = read.unwrap().0;
+        assert_eq!(opaque_bytes(&assets[0]), 7u32.to_le_bytes());
+        assert!(
+            matches!(&assets[1], Asset::Generic(PropertyBag::Tree { .. })),
+            "{assets:?}"
+        );
+        assert_eq!(warnings(&ctx), 1);
+    }
+
+    #[test]
+    fn an_open_reader_sees_its_payload_base() {
+        let pkg = hero_package(vec![(hero_payload(&score_head(), &[]), 0); 2]);
+        let read = read_hero(
+            &pkg,
+            &pkg.1.context(),
+            TypedReader::opened(echo_payload_base),
+        );
+        for (asset, export) in read.unwrap().0.iter().zip(&pkg.1.exports.exports) {
+            let offset = u64::try_from(export.serial_offset).unwrap();
+            assert_eq!(opaque_bytes(asset), offset.to_le_bytes());
+        }
+    }
+
+    /// The generic re-walk's `Path` charge fits a budget the failed typed
+    /// attempt filled.
+    #[test]
+    fn a_failed_unversioned_typed_read_charges_its_head_once() {
+        let pkg = hero_package(vec![(hero_payload(&path_head(), &[]), 0)]);
+        let limit = "Hero".len() as u64;
+        let ctx = with_derived_budget(pkg.1.context(), limit);
+        let read = read_hero(&pkg, &ctx, TypedReader::opened(head_charge_marker));
+        assert_eq!(read.unwrap().0, pkg.1.payloads);
+        assert_eq!(ctx.derived_strings.mark(), limit);
+    }
+
+    /// A failed typed attempt that charged more than the re-walk keeps its
+    /// charge, so a later export's charge passes the budget.
+    #[test]
+    fn a_failed_unversioned_typed_read_keeps_its_costlier_charge() {
+        let extra = 3;
+        let failing = hero_payload(&path_head(), &[extra]);
+        let pkg = hero_package(vec![(failing, 0), (hero_payload(&path_head(), &[]), 0)]);
+        let limit = 2 * "Hero".len() as u64 + u64::from(extra) - 1;
+        for (limit, ends) in [(limit, true), (limit + 1, false)] {
+            let ctx = with_derived_budget(pkg.1.context(), limit);
+            let read = read_hero(&pkg, &ctx, TypedReader::opened(head_charge_marker));
+            assert_eq!(
+                read.is_err_and(|err| ends_package_read(&err)),
+                ends,
+                "limit {limit}"
+            );
+        }
+    }
+
+    /// The unversioned dispatch-miss trace names a long class clamped.
+    #[tracing_test::traced_test]
+    #[test]
+    fn unversioned_miss_trace_bounds_a_long_class_name() {
+        use crate::untrusted::test_support::{hostile_name, lines_clamped};
+
+        let payload = hero_payload(&score_head(), &[]);
+        let _ = class_package(&hostile_name("CLS"), hero_usmap(), vec![(payload, 0)]);
+
+        logs_assert(lines_clamped(
+            "no typed reader opened to unversioned bodies",
+            "CLS",
+        ));
+    }
+
+    /// A typed head that stops warns for the failure, and the generic
+    /// re-walk warns again where it stops.
+    #[test]
+    fn a_stopped_unversioned_typed_head_warns_twice() {
+        let past_the_schema = 0x0303u16.to_le_bytes().to_vec();
+        let pkg = hero_package(vec![(past_the_schema, 0)]);
+        let ctx = pkg.1.context();
+        let read = read_hero(&pkg, &ctx, TypedReader::opened(head_charge_marker));
+        assert_eq!(read.unwrap().0, pkg.1.payloads);
+        assert_eq!(warnings(&ctx), 2);
+    }
+
+    /// No production reader is open to unversioned bodies yet: a
+    /// `DataTable` whose head and row count would read typed reads generic,
+    /// with no warning.
+    #[test]
+    fn a_production_unversioned_data_table_stays_generic() {
+        use crate::asset::mappings::MappedPropertyType as MT;
+        let usmap = || usmap_of(&[("DataTable", &[("Score", 0, MT::Int32)])]);
+        let payload = hero_payload(&score_head(), &[0]); // NumRows
+        let (bytes, pkg) = class_package("DataTable", usmap(), vec![(payload, 0)]);
+        let (ctx, usmap) = (pkg.context(), usmap());
+        let mut view = UsmapView::new(&usmap);
+        let dispatch = class_dispatch();
+        let read = read_unversioned_payloads(&bytes, &pkg.exports, &ctx, &mut view, dispatch, "x");
+        let assets = read.unwrap().0;
+        let Asset::Generic(PropertyBag::Tree { properties }) = &assets[0] else {
+            panic!("{assets:?}");
+        };
+        assert_eq!(properties[0].name(), "Score");
+        assert_eq!(assets, pkg.payloads);
+        assert_eq!(warnings(&ctx), 0);
     }
 
     /// A package whose one export is an `Array<Struct>` named

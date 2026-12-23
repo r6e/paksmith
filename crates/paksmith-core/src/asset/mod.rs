@@ -1007,8 +1007,9 @@ impl DerivedStringBudget {
     /// Set the charge back to `mark` before bytes that a failed attempt
     /// already charged are parsed again, and return that attempt's total for
     /// [`Self::retain`]. Only a read that owns its context may rewind it:
-    /// `read_payloads` decodes one export at a time, so no other charge lands
-    /// between the mark and the matching retain.
+    /// `read_payloads` and `read_unversioned_payloads` decode one export at
+    /// a time, so no other charge lands between the mark and the matching
+    /// retain.
     pub(crate) fn rewind(&self, mark: u64) -> u64 {
         self.used.swap(mark, Ordering::Relaxed)
     }
