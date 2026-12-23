@@ -45,6 +45,7 @@ use crate::asset::bulk_data::{
     BulkData, BulkDataResolver, FByteBulkData, MAX_BULK_DATA_RECORDS_PER_EXPORT,
 };
 use crate::asset::export_table::{ExportTable, ObjectExport};
+use crate::asset::exports::dispatch::TypedReaderFn;
 use crate::asset::import_table::{ImportTable, ObjectImport};
 use crate::asset::mappings::Usmap;
 use crate::asset::name_table::NameTable;
@@ -1514,6 +1515,68 @@ fn check_export_payload_total(
 /// `Package::insert_bulk_records` so `resolve_bulk_for_export` lines up.
 type ExportBulkRecords = Vec<(usize, Vec<FByteBulkData>)>;
 
+/// `ctx` with the fields a typed reader takes from export `e`: where its
+/// payload starts in the package and whether it is a class default object.
+fn typed_export_ctx(ctx: &AssetContext, e: &ObjectExport) -> AssetContext {
+    AssetContext {
+        payload_base: u64::try_from(e.serial_offset).ok(),
+        class_default_object: e.is_class_default_object(),
+        ..ctx.clone()
+    }
+}
+
+/// How a typed read of one export ended, short of a fault that ends the
+/// package read.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "returned once per export and matched at once; boxing would allocate"
+)]
+enum TypedAttempt {
+    /// The typed asset and the bulk records its reader collected.
+    Read(super::Asset, Vec<FByteBulkData>),
+    /// A failure to fall back from, logged, with its derived strings
+    /// rewound: `derived_end` is their total for the caller to `retain`
+    /// once the generic re-parse is done (#846).
+    FellBack { derived_end: u64 },
+}
+
+/// Export `e`'s typed read by `read` from `source`, under the context
+/// [`typed_export_ctx`] builds. Any other budget the generic re-parse
+/// charges again is the caller's to rewind; one the re-parse does not
+/// touch, such as `bulk_reads`, stays charged.
+///
+/// # Errors
+///
+/// A fault [`ends_package_read`] matches (libraries fail fast). Caps such
+/// as `DataTableRowCountExceeded` fire before allocating, so a malicious
+/// oversized-count export still degrades.
+fn read_typed_export(
+    read: TypedReaderFn,
+    slice: &[u8],
+    source: &mut PropertySource<'_, '_>,
+    ctx: &AssetContext,
+    e: &ObjectExport,
+    class_name: &str,
+    asset_path: &str,
+) -> crate::Result<TypedAttempt> {
+    let mark = ctx.derived_strings.mark();
+    match read(slice, source, &typed_export_ctx(ctx, e), asset_path) {
+        Ok((asset, records)) => Ok(TypedAttempt::Read(asset, records)),
+        Err(err) if ends_package_read(&err) => Err(err),
+        Err(err) => {
+            decode_warn!(
+                ctx,
+                asset_path,
+                export.class = class_name,
+                error = err.to_string(),
+                "typed reader failed; falling back to generic property-bag parse"
+            );
+            let derived_end = ctx.derived_strings.rewind(mark);
+            Ok(TypedAttempt::FellBack { derived_end })
+        }
+    }
+}
+
 fn read_payloads(
     bytes: &[u8],
     exports: &ExportTable,
@@ -1529,9 +1592,8 @@ fn read_payloads(
     )?;
     // Per-export `FByteBulkData` records surfaced by typed readers (3e-3a),
     // keyed by export index so `Package::resolve_bulk_for_export(idx)` lines
-    // up with `payloads[idx]`. Only non-empty record sets are kept (empty ⇒
-    // no entry, matching `insert_bulk_records`'s empty-means-remove
-    // contract; e.g. a UE5.3+ texture with `bSerializeMipData == false`).
+    // up with `payloads[idx]`. An empty set stands for no entry, as
+    // `insert_bulk_records` treats it.
     let mut bulk_records: ExportBulkRecords = Vec::new();
 
     for (export_idx, e) in exports.exports.iter().enumerate() {
@@ -1543,12 +1605,6 @@ fn read_payloads(
         // returned Asset directly. A miss means no typed reader is
         // registered, so we fall through to the existing Phase 2
         // generic property-bag path below.
-        //
-        // The typed reader also returns `Vec<FByteBulkData>` (the
-        // records it collected mid-parse). These are surfaced keyed by
-        // `export_idx` (below) and returned to `read_from_inner`, which
-        // drives `Package::insert_bulk_records` after construction (3e-3b)
-        // so the mip / payload bytes resolve lazily.
         let class_name = crate::asset::property::primitives::resolve_package_index(
             e.class_index,
             ctx,
@@ -1557,55 +1613,25 @@ fn read_payloads(
         let mut typed_end = None;
         if let Some(read_typed) = crate::asset::exports::dispatch::class_dispatch().get(&class_name)
         {
-            // Typed reader registered for this class (3d+ populate the
-            // dispatch table). On success, push the typed Asset and move
-            // on; the arms below decide which failures end the read and
-            // which fall through to the generic parse.
-            //
-            // The typed reader's `bulk_records` are surfaced here keyed by
-            // `export_idx` and handed back to `read_from_inner`, which holds
-            // `&mut Package` and drives `insert_bulk_records` after the
-            // `Package` is constructed (`read_payloads` itself only has the
-            // read-only `&ExportTable` / `&AssetContext`). 3e-3a collected
-            // them; 3e-3b wires them through.
-            let mark = ctx.derived_strings.mark();
-            let export_ctx = AssetContext {
-                payload_base: u64::try_from(e.serial_offset).ok(),
-                class_default_object: e.is_class_default_object(),
-                ..ctx.clone()
-            };
-            match read_typed(
+            // On success, push the typed Asset and its bulk records, which
+            // `read_from_inner` hands to `Package::insert_bulk_records`, and
+            // move on; a failure that does not propagate falls through to
+            // the generic parse.
+            match read_typed_export(
+                *read_typed,
                 export_slice,
                 &mut PropertySource::Tagged,
-                &export_ctx,
+                ctx,
+                e,
+                &class_name,
                 asset_path,
-            ) {
-                Ok((asset, records)) => {
+            )? {
+                TypedAttempt::Read(asset, records) => {
                     payloads.push(asset);
-                    if !records.is_empty() {
-                        bulk_records.push((export_idx, records));
-                    }
+                    bulk_records.push((export_idx, records));
                     continue;
                 }
-                // A fault `ends_package_read` matches: propagate (libraries
-                // fail fast). Caps such as `DataTableRowCountExceeded` fire
-                // before allocating, so a malicious oversized-count export
-                // still degrades below.
-                Err(err) if ends_package_read(&err) => return Err(err),
-                // Anything else `ends_package_read` doesn't match
-                // (malformed data, an unsupported variant, a missing
-                // companion): fall through to the generic parse below.
-                Err(err) => {
-                    decode_warn!(
-                        ctx,
-                        asset_path,
-                        export.class = &*class_name,
-                        error = err.to_string(),
-                        "typed reader failed; falling back to generic property-bag parse"
-                    );
-                    // The generic parse below re-reads these bytes (#846).
-                    typed_end = Some(ctx.derived_strings.rewind(mark));
-                }
+                TypedAttempt::FellBack { derived_end } => typed_end = Some(derived_end),
             }
         } else {
             // No typed reader registered. Trace-level so production
