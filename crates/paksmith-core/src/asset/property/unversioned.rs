@@ -756,6 +756,27 @@ impl<'u> UsmapView<'u> {
         }
     }
 
+    /// A view of `usmap` whose package budget is `limit` values.
+    #[cfg(test)]
+    pub(crate) fn with_value_limit(usmap: &'u Usmap, limit: usize) -> Self {
+        Self {
+            value_limit: limit,
+            values_left: limit,
+            ..Self::new(usmap)
+        }
+    }
+
+    /// The values left, to pass to [`Self::rewind_values`].
+    pub(crate) fn values_mark(&self) -> usize {
+        self.values_left
+    }
+
+    /// Give back what was charged since `mark`, before bytes a failed
+    /// attempt read are read again; a refused charge's latch included.
+    pub(crate) fn rewind_values(&mut self, mark: usize) {
+        self.values_left = mark;
+    }
+
     /// Count `n` more values against the package's budget, before they
     /// are read.
     ///
@@ -2067,18 +2088,10 @@ mod tests {
         assert_eq!(end, 10);
     }
 
-    /// A view of `usmap` whose package budget is `limit` values.
-    fn capped_view(usmap: &Usmap, limit: usize) -> UsmapView<'_> {
-        let mut view = UsmapView::new(usmap);
-        view.value_limit = limit;
-        view.values_left = limit;
-        view
-    }
-
     /// `class`'s export root read from `wire` under a package budget of
     /// `limit` values.
     fn read_root_capped(class: &str, usmap: &Usmap, wire: &[u8], limit: usize) -> UnversionedBlock {
-        let view = &mut capped_view(usmap, limit);
+        let view = &mut UsmapView::with_value_limit(usmap, limit);
         read_unversioned_root(
             &mut Cursor::new(wire),
             &Arc::from(class),
@@ -2270,7 +2283,7 @@ mod tests {
     fn the_value_budget_spans_a_package_s_exports() {
         let usmap = single_prop_usmap(MappedPropertyType::Int32);
         let wire = [&0x0300u16.to_le_bytes()[..], &42i32.to_le_bytes()].concat();
-        let view = &mut capped_view(&usmap, 1);
+        let view = &mut UsmapView::with_value_limit(&usmap, 1);
         let mut read = || {
             read_unversioned_root(
                 &mut Cursor::new(&wire[..]),
@@ -2304,7 +2317,7 @@ mod tests {
         ]
         .concat();
         let int_wire = [&0x0300u16.to_le_bytes()[..], &42i32.to_le_bytes()].concat();
-        let view = &mut capped_view(&usmap, 3);
+        let view = &mut UsmapView::with_value_limit(&usmap, 3);
         let mut read = |class: &str, wire: &[u8]| {
             let block = read_unversioned_root(
                 &mut Cursor::new(wire),
@@ -2323,6 +2336,25 @@ mod tests {
         assert!(names.is_empty(), "{names:?}");
         assert_eq!(property.as_deref(), Some("P"));
         assert!(is_budget_fault(&error, 3), "{error:?}");
+    }
+
+    /// A mark is the values left; rewinding to it undoes later charges,
+    /// a refused one's latch included.
+    #[test]
+    fn a_view_rewinds_its_values_to_a_mark() {
+        let usmap = usmap_of(&[]);
+        let mut view = UsmapView::with_value_limit(&usmap, 5);
+        assert_eq!(view.values_mark(), 5);
+        view.charge_values(2, "t").unwrap();
+        let mark = view.values_mark();
+        assert_eq!(mark, 3);
+        let error = view.charge_values(4, "t").unwrap_err();
+        assert!(is_budget_fault(&error, 5), "{error:?}");
+        assert!(view.budget_spent());
+        view.rewind_values(mark);
+        assert_eq!(view.values_mark(), 3);
+        view.charge_values(3, "t").unwrap();
+        assert!(view.budget_spent());
     }
 
     #[test]
@@ -2688,7 +2720,7 @@ mod tests {
     #[test]
     fn a_spent_budget_stops_a_zero_masked_slot_before_its_default_is_built() {
         let usmap = single_prop_usmap(difficulty_as(EnumStorage::UInt8));
-        let view = &mut capped_view(&usmap, 0);
+        let view = &mut UsmapView::with_value_limit(&usmap, 0);
         let (_, property, error) = budget_stop(read_zero_slot(view));
         assert_eq!(property.as_deref(), Some("P"));
         assert!(is_budget_fault(&error, 0), "{error:?}");
@@ -2705,7 +2737,7 @@ mod tests {
             let usmap = single_prop_usmap(MappedPropertyType::Struct {
                 struct_name: Arc::from(name),
             });
-            let view = &mut capped_view(&usmap, 0);
+            let view = &mut UsmapView::with_value_limit(&usmap, 0);
             let block = read_zero_slot(view);
             assert_eq!(block.stop.is_some(), stops, "{name}");
             if stops {
@@ -2714,7 +2746,7 @@ mod tests {
                 assert!(is_budget_fault(&error, 0), "{name}: {error:?}");
             }
             assert!(view.struct_layouts.is_empty(), "{name}");
-            let view = &mut capped_view(&usmap, 1);
+            let view = &mut UsmapView::with_value_limit(&usmap, 1);
             assert!(read_zero_slot(view).stop.is_none(), "{name}");
             assert_eq!(view.struct_layouts.len(), 1, "{name}");
         }
