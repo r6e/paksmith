@@ -498,13 +498,10 @@ fn walk(
                 read_unversioned_value(cur, mapped_prop, view, ctx, asset_path, depth)
             })
         } else {
-            // Charged once built, so a slot left out costs nothing; a
-            // default is one value, built from no wire bytes.
-            match zero_value(mapped_prop, view, ctx, asset_path) {
-                Ok(None) => continue,
-                Ok(Some(value)) => view.charge_values(1, asset_path).map(|()| value),
-                Err(error) => Err(error),
-            }
+            let Some(value) = zero_value(mapped_prop, view, ctx, asset_path).transpose() else {
+                continue;
+            };
+            value
         };
         match value {
             Ok(value) => {
@@ -616,6 +613,18 @@ const VECTOR_NET_QUANTIZE: &str = "\
 const NIAGARA_VARIABLES: &str = "\
     NiagaraDataChannelVariable NiagaraVariable NiagaraVariableBase NiagaraVariableWithOffset";
 
+/// How a struct named `struct_name` is read: by its typed decoder, as an
+/// engine struct paksmith has no decoder for, or by its `.usmap` schema.
+fn layout_by_text<'u>(usmap: &'u Usmap, struct_name: &str, ctx: &AssetContext) -> StructLayout<'u> {
+    if let Some(entry) = crate::asset::structs::lookup_ignoring_case(struct_name) {
+        StructLayout::Typed(entry)
+    } else if is_native(struct_name, ctx) {
+        StructLayout::Native
+    } else {
+        StructLayout::Schema(usmap.get_all_properties(struct_name))
+    }
+}
+
 /// Whether `struct_name` serializes its own binary layout, or more bytes
 /// after its property list, in this package. A struct some version reads
 /// as a property list alone is native on one side of its gate: the
@@ -675,7 +684,9 @@ fn is_native(struct_name: &str, ctx: &AssetContext) -> bool {
 
 /// The `.usmap` one package read decodes against, resolving each enum's
 /// value table, each struct's layout and each class's schema once per name
-/// allocation (#817; see [`memoize`]). Scoped to one read and mutated
+/// allocation (#817; see [`memoize`]), except a zero-masked struct's
+/// layout once the budget is spent (see [`zero_struct`]). Scoped to one
+/// read and mutated
 /// during it: not on [`AssetContext`], which is shared and `Sync`, nor on
 /// [`Usmap`], which outlives the read. It also holds the read's value
 /// budget, so one view serves every export of a package.
@@ -768,6 +779,11 @@ impl<'u> UsmapView<'u> {
         Ok(())
     }
 
+    /// Whether no value is left, so a charge of one fails.
+    fn budget_spent(&self) -> bool {
+        self.values_left == 0
+    }
+
     /// The value table of the enum `enum_name` names, or `None` when the
     /// `.usmap` has no such enum.
     ///
@@ -845,15 +861,24 @@ impl<'u> UsmapView<'u> {
             |name| {
                 #[cfg(feature = "__test_utils")]
                 STRUCT_LAYOUT_LOOKUPS.with(|lookups| lookups.update(|n| n + 1));
-                if let Some(entry) = crate::asset::structs::lookup_ignoring_case(name) {
-                    StructLayout::Typed(entry)
-                } else if is_native(name, ctx) {
-                    StructLayout::Native
-                } else {
-                    StructLayout::Schema(usmap.get_all_properties(name))
-                }
+                layout_by_text(usmap, name, ctx)
             },
         )
+    }
+
+    /// [`Self::struct_layout`]'s answer without memoizing it, for a slot
+    /// whose read must reserve nothing.
+    fn unmemoized_struct_layout(
+        &self,
+        struct_name: &Arc<str>,
+        ctx: &AssetContext,
+    ) -> StructLayout<'u> {
+        self.struct_layouts
+            .get(&allocation_address(struct_name))
+            .map_or_else(
+                || layout_by_text(self.usmap, struct_name, ctx),
+                |&(_, layout)| layout,
+            )
     }
 }
 
@@ -862,8 +887,8 @@ thread_local! {
     /// Enum value tables [`UsmapView::enum_values`] has resolved by name on
     /// this thread, which tests read to pin how often a read makes one.
     static ENUM_TABLE_LOOKUPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    /// Struct layouts [`UsmapView::struct_layout`] has resolved by name on
-    /// this thread.
+    /// Struct layouts [`UsmapView::struct_layout`] has resolved by name and
+    /// memoized on this thread.
     static STRUCT_LAYOUT_LOOKUPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Class schemas [`UsmapView::class_properties`] has resolved by name on
     /// this thread.
@@ -1213,12 +1238,13 @@ fn enum_value(
 /// (`UObject.cs:390-392`): a type's zero, an empty collection, an enum's
 /// ordinal 0, a decoded struct's all-zero value (`new X()`), any other
 /// struct empty. `None` for a type paksmith leaves out: an engine struct
-/// it has no decoder for, or a type it cannot decode.
+/// it has no decoder for, or a type it cannot decode. A default is one
+/// value, charged before it is built, and a slot left out costs nothing.
 ///
 /// # Errors
 ///
-/// [`UsmapView::enum_values`]'s and [`UsmapView::struct_layout`]'s, and
-/// a typed struct decoder's on zero bytes.
+/// [`UsmapView::charge_values`]'s, [`UsmapView::enum_values`]'s, and
+/// [`zero_struct`]'s.
 fn zero_value(
     prop: &MappedProperty,
     view: &mut UsmapView<'_>,
@@ -1226,6 +1252,11 @@ fn zero_value(
     asset_path: &str,
 ) -> crate::Result<Option<PropertyValue>> {
     use MappedPropertyType as MT;
+    match &prop.prop_type {
+        MT::Struct { struct_name } => return zero_struct(struct_name, view, ctx, asset_path),
+        MT::Unknown(_) => return Ok(None),
+        _ => view.charge_values(1, asset_path)?,
+    }
     Ok(Some(match &prop.prop_type {
         MT::Bool => PropertyValue::Bool(false),
         MT::Int8 => PropertyValue::Int8(0),
@@ -1268,18 +1299,47 @@ fn zero_value(
             value_type: intern_wire_name(mapped_type_wire_name(value)),
             entries: Vec::new(),
         },
-        MT::Struct { struct_name } => match view.struct_layout(struct_name, ctx, asset_path)? {
-            StructLayout::Typed(entry) => {
-                let zeros = &mut Cursor::new(&ZERO_STRUCT_BYTES[..]);
-                decode_typed(entry, zeros, ctx, asset_path)?
-            }
-            StructLayout::Native => return Ok(None),
-            StructLayout::Schema(_) => PropertyValue::Struct {
+        // Returned above.
+        MT::Struct { .. } | MT::Unknown(_) => return Ok(None),
+    }))
+}
+
+/// [`zero_value`] for a struct: a decoded struct's all-zero value
+/// (`new X()`), any other struct empty, and `None` for an engine struct
+/// paksmith has no decoder for, which costs nothing. With the budget
+/// spent, the layout is found without memoizing it, so the slot reserves
+/// nothing: an engine struct paksmith has no decoder for is still left
+/// out, and any other stops at the charge.
+///
+/// # Errors
+///
+/// [`UsmapView::struct_layout`]'s, [`UsmapView::charge_values`]'s, and
+/// a typed struct decoder's on zero bytes.
+fn zero_struct(
+    struct_name: &Arc<str>,
+    view: &mut UsmapView<'_>,
+    ctx: &AssetContext,
+    asset_path: &str,
+) -> crate::Result<Option<PropertyValue>> {
+    let layout = if view.budget_spent() {
+        view.unmemoized_struct_layout(struct_name, ctx)
+    } else {
+        view.struct_layout(struct_name, ctx, asset_path)?
+    };
+    Ok(Some(match layout {
+        StructLayout::Native => return Ok(None),
+        StructLayout::Typed(entry) => {
+            view.charge_values(1, asset_path)?;
+            let zeros = &mut Cursor::new(&ZERO_STRUCT_BYTES[..]);
+            decode_typed(entry, zeros, ctx, asset_path)?
+        }
+        StructLayout::Schema(_) => {
+            view.charge_values(1, asset_path)?;
+            PropertyValue::Struct {
                 struct_name: Arc::clone(struct_name),
                 properties: Vec::new(),
-            },
-        },
-        MT::Unknown(_) => return Ok(None),
+            }
+        }
     }))
 }
 
@@ -2621,6 +2681,56 @@ mod tests {
         assert_eq!(property.as_deref(), Some("B"));
         assert!(is_budget_fault(&error, 1), "{error:?}");
         assert!(read_root_capped("C", &usmap, &wire, 2).stop.is_none());
+    }
+
+    /// A zero-masked default is charged before it is built, so a spent
+    /// budget stops the walk before the default's enum is looked up.
+    #[test]
+    fn a_spent_budget_stops_a_zero_masked_slot_before_its_default_is_built() {
+        let usmap = single_prop_usmap(difficulty_as(EnumStorage::UInt8));
+        let view = &mut capped_view(&usmap, 0);
+        let (_, property, error) = budget_stop(read_zero_slot(view));
+        assert_eq!(property.as_deref(), Some("P"));
+        assert!(is_budget_fault(&error, 0), "{error:?}");
+        assert!(view.enum_tables.is_empty());
+    }
+
+    /// With the budget spent, a zero-masked struct slot's layout is found
+    /// without memoizing it: a typed or schema struct stops the walk, and
+    /// an engine struct paksmith has no decoder for is left out at no
+    /// cost. With budget left, the layout is memoized.
+    #[test]
+    fn a_spent_budget_finds_a_zero_masked_struct_layout_without_memoizing_it() {
+        for (name, stops) in [("Vector", true), ("Inner", true), ("Guid", false)] {
+            let usmap = single_prop_usmap(MappedPropertyType::Struct {
+                struct_name: Arc::from(name),
+            });
+            let view = &mut capped_view(&usmap, 0);
+            let block = read_zero_slot(view);
+            assert_eq!(block.stop.is_some(), stops, "{name}");
+            if stops {
+                let (_, property, error) = budget_stop(block);
+                assert_eq!(property.as_deref(), Some("P"), "{name}");
+                assert!(is_budget_fault(&error, 0), "{name}: {error:?}");
+            }
+            assert!(view.struct_layouts.is_empty(), "{name}");
+            let view = &mut capped_view(&usmap, 1);
+            assert!(read_zero_slot(view).stop.is_none(), "{name}");
+            assert_eq!(view.struct_layouts.len(), 1, "{name}");
+        }
+    }
+
+    /// Class `C`'s export root with its one slot zero-masked, read
+    /// through `view`.
+    fn read_zero_slot(view: &mut UsmapView<'_>) -> UnversionedBlock {
+        read_unversioned_root(
+            &mut Cursor::new(&all_zero_header(1)[..]),
+            &Arc::from("C"),
+            view,
+            &make_ctx(&[]),
+            "t",
+        )
+        .expect("read_unversioned_root")
     }
 
     /// Entries sharing a zero-masked slot give one default: the first
