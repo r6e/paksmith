@@ -157,9 +157,10 @@ pub struct Package {
     /// maps) so the records and the cache slot are always in
     /// lockstep — no "records present but cache slot missing" failure
     /// mode. Populated by typed readers (3e `Texture2D` now; 3g/3h
-    /// later): `read_payloads` surfaces each export's records and
-    /// `read_from_inner` drives `Package::insert_bulk_records`
-    /// (pub(crate)) after construction (3e-3b).
+    /// later): `read_payloads` or `read_unversioned_payloads` surfaces
+    /// each export's records and `read_from_inner` drives
+    /// `Package::insert_bulk_records` (pub(crate)) after construction
+    /// (3e-3b).
     ///
     /// **Clone behavior** (Phase 7 GUI hand-off): cloning a `Package`
     /// after `resolve_bulk_for_export` has populated a slot
@@ -942,7 +943,8 @@ impl Package {
         // 3e-3b: store the per-export bulk records surfaced by the typed
         // readers so `resolve_bulk_for_export(idx)` can lazily resolve the
         // mip / payload bytes. The key is the export index (= `payloads`
-        // index), set in lockstep in `read_payloads`.
+        // index), set in lockstep in `read_payloads` and
+        // `read_unversioned_payloads`.
         for (export_idx, records) in bulk_records {
             if let Err(err) = package.insert_bulk_records(export_idx, records) {
                 // Unreachable from the current typed readers: Texture2D caps
@@ -1181,7 +1183,8 @@ impl Package {
     /// cache half of the pair.
     ///
     /// Driven from production by `read_from_inner` (3e-3b), which feeds the
-    /// per-export records `read_payloads` collected from the typed readers.
+    /// per-export records `read_payloads` or `read_unversioned_payloads`
+    /// collected from the typed readers.
     ///
     /// **Defensive cap enforcement:** `records.len()` is checked
     /// against [`MAX_BULK_DATA_RECORDS_PER_EXPORT`] here so the cap
@@ -1557,7 +1560,8 @@ fn read_unversioned_payloads(
         asset_path,
         AssetSeam::ExportPayloads,
     )?;
-    for export in &exports.exports {
+    let mut bulk_records: ExportBulkRecords = Vec::new();
+    for (export_idx, export) in exports.exports.iter().enumerate() {
         // Propagate OOB errors here rather than swallowing them
         // with `unwrap_or_default()`. `PackageIndex::Null`
         // resolves to an empty name, so null class refs flow
@@ -1588,8 +1592,9 @@ fn read_unversioned_payloads(
                 &class_name,
                 asset_path,
             )? {
-                TypedAttempt::Read(asset, _records) => {
+                TypedAttempt::Read(asset, records) => {
                     payloads.push(asset);
+                    bulk_records.push((export_idx, records));
                     continue;
                 }
                 TypedAttempt::FellBack { derived_end } => {
@@ -1624,8 +1629,7 @@ fn read_unversioned_payloads(
         }
         payloads.push(super::Asset::Generic(PropertyBag::tree(props)));
     }
-    // Typed reads' bulk records are dropped until #1081 surfaces them.
-    Ok((payloads, Vec::new()))
+    Ok((payloads, bulk_records))
 }
 
 fn read_payloads(
@@ -2144,6 +2148,26 @@ mod tests {
         Ok((Asset::Generic(PropertyBag::opaque(base)), Vec::new()))
     }
 
+    /// Returns an empty opaque asset and one end-of-file bulk record that
+    /// names the export's own payload by its offset.
+    #[allow(clippy::unnecessary_wraps)]
+    fn payload_as_bulk(
+        payload: &[u8],
+        _: &mut PropertySource<'_, '_>,
+        ctx: &AssetContext,
+        _: &str,
+    ) -> crate::Result<(Asset, Vec<FByteBulkData>)> {
+        use crate::asset::bulk_data::{BulkDataFlags, FLAG_PAYLOAD_AT_END_OF_FILE};
+        let at_end_of_file = BulkDataFlags::from(FLAG_PAYLOAD_AT_END_OF_FILE);
+        let len = i64::try_from(payload.len()).unwrap();
+        let offset = i64::try_from(ctx.payload_base.unwrap()).unwrap();
+        let record = FByteBulkData::for_test(at_end_of_file, len, len.unsigned_abs(), offset);
+        Ok((
+            Asset::Generic(PropertyBag::opaque(Vec::new())),
+            vec![record],
+        ))
+    }
+
     fn warnings(ctx: &AssetContext) -> u64 {
         use std::sync::atomic::Ordering;
         ctx.decode_warnings.load(Ordering::Relaxed)
@@ -2304,6 +2328,24 @@ mod tests {
             .0;
         assert_eq!(assets[..2], pkg.1.payloads[..2]);
         assert_eq!(assets[2], Asset::Generic(PropertyBag::tree(Vec::new())));
+    }
+
+    /// An open reader's bulk records resolve under its export's index.
+    #[test]
+    fn an_open_readers_bulk_records_resolve_for_its_export() {
+        let payloads = [&[][..], &[1]].map(|tail| hero_payload(&score_head(), tail));
+        let mut pkg = hero_package(payloads.iter().map(|p| (p.clone(), 0)).collect());
+        let (_, records) =
+            read_hero(&pkg, &pkg.1.context(), TypedReader::opened(payload_as_bulk)).unwrap();
+        for (idx, records) in records {
+            pkg.1.insert_bulk_records(idx, records).unwrap();
+        }
+        for (idx, payload) in payloads.iter().enumerate() {
+            assert_eq!(
+                &pkg.1.resolve_bulk_for_export(idx).unwrap()[0].bytes,
+                payload
+            );
+        }
     }
 
     /// No production reader is open to unversioned bodies yet: a
