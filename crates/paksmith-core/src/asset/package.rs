@@ -2289,16 +2289,21 @@ mod tests {
         assert_eq!(warnings(&ctx), 2);
     }
 
-    /// A failed typed attempt's values are charged once: with a budget of
-    /// one value per export, each re-walk still decodes its `Score`.
+    /// A failed typed attempt's values are charged once, against what the
+    /// package has left: with a budget of two values, the first two
+    /// re-walks decode their `Score` and the third, refused in its
+    /// attempt and again in its re-walk, keeps none.
     #[test]
     fn a_failed_unversioned_typed_read_charges_its_values_once() {
-        let pkg = hero_package(vec![(hero_payload(&score_head(), &[]), 0); 2]);
+        let pkg = hero_package(vec![(hero_payload(&score_head(), &[]), 0); 3]);
         let usmap = hero_usmap();
         let mut view = UsmapView::with_value_limit(&usmap, 2);
         let opened = TypedReader::opened(head_charge_marker);
-        let read = read_hero_in(&pkg, &pkg.1.context(), &mut view, opened);
-        assert_eq!(read.unwrap().0, pkg.1.payloads);
+        let assets = read_hero_in(&pkg, &pkg.1.context(), &mut view, opened)
+            .unwrap()
+            .0;
+        assert_eq!(assets[..2], pkg.1.payloads[..2]);
+        assert_eq!(assets[2], Asset::Generic(PropertyBag::tree(Vec::new())));
     }
 
     /// No production reader is open to unversioned bodies yet: a
