@@ -149,7 +149,7 @@ pub enum Asset {
 }
 
 /// Parsed contents of a `UStaticMesh` export — Phase 3g. Carries the segment-1
-/// tagged-property stream, the leading `UStaticMesh.Deserialize` fields
+/// properties (tagged, or unversioned through a `.usmap` schema), the leading `UStaticMesh.Deserialize` fields
 /// (`cooked`, `body_setup`, `nav_collision`, `lighting_guid`, `sockets`), and —
 /// for cooked content — the [`StaticMeshRenderData`] geometry (per-LOD vertex /
 /// index buffers + bounds).
@@ -178,7 +178,7 @@ pub enum Asset {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[non_exhaustive]
 pub struct StaticMeshData {
-    /// Segment-1 tagged properties (`StaticMaterials`, `LODGroup`,
+    /// Segment-1 properties, tagged or unversioned (`StaticMaterials`, `LODGroup`,
     /// `LightMapResolution`, `NaniteSettings`, …).
     pub properties: property::bag::PropertyBag,
     /// `bCooked` (`UStaticMesh.Deserialize`): `true` for cooked content, where

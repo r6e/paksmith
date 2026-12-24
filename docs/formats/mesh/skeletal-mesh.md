@@ -69,8 +69,8 @@ A versioned UE 5.5 (object 1013) mesh is refused as `UnsupportedFeature`
 (→ `Generic`) before any of its bytes are read. A UE5 bulk record whose data-resource entry has a
 non-zero cooked index is also refused as `UnsupportedFeature` (see
 [Paksmith implementation](#paksmith-implementation)).
-No typed reader is opened to unversioned bodies yet, so a `USkeletalMesh`
-export in an unversioned-properties (`PKG_UnversionedProperties` +
+The skeletal-mesh reader is not opened to unversioned bodies yet, so a
+`USkeletalMesh` export in an unversioned-properties (`PKG_UnversionedProperties` +
 `.usmap`) package parses to `Asset::Generic`.
 
 ## Versions
@@ -778,8 +778,8 @@ pre-`SplitModelAndRenderData` inline layout (UE 4.14-4.18; 4.13 is refused
 at the summary) and the
 `SerializeRenderItem_Legacy` layout (UE 4.19-4.23) are documented wire
 formats with oracle support, tracked for future implementation under
-issue #650. No typed reader is opened to unversioned bodies yet, so a
-`USkeletalMesh` export in an unversioned-properties
+issue #650. The skeletal-mesh reader is not opened to unversioned bodies
+yet, so a `USkeletalMesh` export in an unversioned-properties
 (`PKG_UnversionedProperties` + `.usmap`) package parses to
 `Asset::Generic`. The LOD loop, the `BuffersSize` seek, the
 non-inlined bulk path (both payload decodes + availability-info skip), the

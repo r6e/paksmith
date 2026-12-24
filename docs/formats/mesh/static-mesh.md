@@ -1,8 +1,8 @@
 # StaticMesh (`UStaticMesh`)
 
 > Rigid-geometry asset — environment props, architectural pieces,
-> anything that doesn't deform at runtime. Serialized as a tagged-
-> property body followed by a cooked render-data payload with
+> anything that doesn't deform at runtime. Serialized as a property
+> body (tagged, or unversioned) followed by a cooked render-data payload with
 > per-LOD vertex and index buffer sets.
 
 ## Overview
@@ -15,7 +15,7 @@ engine picks the LOD based on screen-space size.
 
 On disk a `UStaticMesh` is a `UObject` export with two segments:
 
-1. **Tagged-property segment** — settings, body setup, asset
+1. **Property segment** (tagged, or unversioned) — settings, body setup, asset
    metadata.
 2. **Cooked render-data segment** — `FStripDataFlags` + `bCooked`
    flag + `BodySetup` + the `FStaticMeshRenderData` payload containing
@@ -38,7 +38,7 @@ this doc explicitly scopes itself to the classic LOD payload.
 
 **Paksmith parser status: `partial`.** Phase 3g routes the `StaticMesh`
 class to a typed reader (`Asset::StaticMesh`) that parses the
-tagged-property segment, the `UStaticMesh.Deserialize` fields
+property segment, the `UStaticMesh.Deserialize` fields
 (`FStripDataFlags`, `bCooked`, `BodySetup`, `NavCollision`,
 `LightingGuid`, `Sockets`), and the `bCooked`-gated
 `FStaticMeshRenderData` geometry — per-LOD vertex / index buffers,
@@ -62,10 +62,10 @@ bulk-resolver error
 such as a missing companion or a source the decode has charged past its
 length) degrades the export to a generic property bag, except an
 allocation failure or a companion read the archive's read budget
-refuses, which ends the package read. No typed reader is opened to
-unversioned bodies yet, so a `UStaticMesh` export
-in an unversioned-properties (`PKG_UnversionedProperties` + `.usmap`)
-package parses to `Asset::Generic`. The glTF
+refuses, which ends the package read. In an unversioned-properties
+(`PKG_UnversionedProperties` + `.usmap`) package the reader takes the
+property segment through the `.usmap` schema, then reads the same
+fields; a failure there falls back to the generic walk. The glTF
 `FormatHandler` that exports the geometry ships in
 `export/static_mesh.rs` (`GltfStaticMeshHandler`).
 
@@ -86,7 +86,7 @@ table above sketches the change shape.
 
 ## Wire layout
 
-### Segment 1: tagged-property stream
+### Segment 1: property stream
 
 Common properties paksmith will encounter (each per
 [`../property/tagged.md`](../property/tagged.md)):
@@ -103,12 +103,16 @@ Common properties paksmith will encounter (each per
 | `MinLOD` / `MaxLOD` | `IntProperty` / `StructProperty` | Per-platform LOD ranges. |
 | `NaniteSettings` | `StructProperty` (`FMeshNaniteSettings`) | UE5+; opt-in Nanite parameters. |
 
-Properties terminate with the standard `"None"` tag.
+Properties terminate with the standard `"None"` tag. In an
+unversioned-properties package (`PKG_UnversionedProperties`) the segment
+is instead the schema-driven stream of
+[`../property/unversioned.md`](../property/unversioned.md), which has no
+`None` terminator: the object-GUID tail follows its last value.
 
 ### Segment 2: `UStaticMesh.Deserialize` level (after properties)
 
 `base.Deserialize` (`UObject::Serialize`) first writes the **object-GUID tail**
-immediately after the tagged-property `None` terminator: a `bSerializeGuid`
+immediately after the property segment (its `None` terminator, in a tagged body): a `bSerializeGuid`
 bool32 and, when set, a 16-byte object `FGuid`. An export flagged
 `RF_ClassDefaultObject` (0x10) has no tail, and a set flag with fewer than 16
 bytes before the export end is a fault.[^10] `UStaticMesh.Deserialize` then
@@ -328,7 +332,7 @@ See `docs/security/allocation-caps.md` for the broader policy.
 `crates/paksmith-core/src/asset/exports/mesh/{static_mesh,render_data,lod,vertex_buffers,index_buffer,section,read}.rs`.
 
 **Status:** `partial` (Phase 3g). `StaticMesh` exports parse the
-tagged-property segment, the `UStaticMesh.Deserialize` fields
+property segment, the `UStaticMesh.Deserialize` fields
 `FStripDataFlags`, `bCooked`, `BodySetup`, `NavCollision`,
 `LightingGuid` and `Sockets`, and the `bCooked`-gated
 `FStaticMeshRenderData` geometry into
@@ -353,10 +357,10 @@ bulk-resolver error such as a missing
 companion or a source the decode has charged past its length) degrades the
 export to a generic property bag, except an allocation failure or a
 companion read the archive's read budget refuses, which ends the
-package read. No typed
-reader is opened to unversioned bodies yet, so a `UStaticMesh` export in
-an unversioned-properties (`PKG_UnversionedProperties` + `.usmap`)
-package parses to `Asset::Generic`.
+package read. In an unversioned-properties package
+(`PKG_UnversionedProperties` + `.usmap`) the property segment is read
+through the `.usmap` schema and the rest as above; a read that fails there falls back to the
+generic walk, as a tagged one does.
 Cross-validated against CUE4Parse[^1]
 (except the UNVERIFIED legacy path); in-memory fixtures exercise the
 readers (no `.pak` fixture, to avoid the CI fixture-count gate).

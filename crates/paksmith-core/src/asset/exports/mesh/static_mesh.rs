@@ -1,8 +1,9 @@
 //! `UStaticMesh` typed reader — Phase 3g.
 //!
-//! Parses the tagged-property segment, the `UObject::Serialize` object-GUID tail
-//! ([`PropertySource::read_export_head`]), then the `UStaticMesh.Deserialize` binary
-//! fields. The order and widths are verified against CUE4Parse
+//! Parses the property segment (tagged, or unversioned through a `.usmap`
+//! schema), the `UObject::Serialize` object-GUID tail
+//! ([`PropertySource::read_export_head`]), then the
+//! `UStaticMesh.Deserialize` binary fields. The order and widths are verified against CUE4Parse
 //! `UStaticMesh.Deserialize` (`ca637ae`):
 //!
 //! 1. `FStripDataFlags` pair (2 × `u8`) — shared [`read_strip_data_flags`].
@@ -59,7 +60,7 @@ pub(crate) const MAX_SOCKETS_PER_MESH: u32 = 4096;
 /// not deferred — so no record is surfaced for later resolution.
 ///
 /// # Errors
-/// [`crate::PaksmithError`] from the tagged-property parse, a corrupt /
+/// [`crate::PaksmithError`] from the property parse, a corrupt /
 /// truncated `Deserialize` field, or an unsupported render-data variant
 /// ([`crate::error::PaksmithError::UnsupportedFeature`]) — all of which the
 /// package walker degrades to a generic property bag (see

@@ -853,10 +853,17 @@ pub(crate) mod test_support {
     #[cfg(feature = "__test_utils")]
     #[must_use]
     pub(crate) fn cooked_static_mesh_ue4_23(lods: &[Vec<u8>]) -> Vec<u8> {
-        use crate::asset::property::test_utils::write_object_end;
+        let mut head = Vec::new();
+        crate::asset::property::test_utils::write_object_end(&mut head);
+        cooked_static_mesh_ue4_23_after(head, lods)
+    }
 
-        let mut b = Vec::new();
-        write_object_end(&mut b);
+    /// [`cooked_static_mesh_ue4_23`] after `head`, the properties and the
+    /// object-GUID tail.
+    #[cfg(feature = "__test_utils")]
+    #[must_use]
+    pub(crate) fn cooked_static_mesh_ue4_23_after(head: Vec<u8>, lods: &[Vec<u8>]) -> Vec<u8> {
+        let mut b = head;
         static_mesh_deserialize_tail(&mut b, true);
         b.extend_from_slice(&i32::try_from(lods.len()).unwrap().to_le_bytes());
         for lod in lods {
