@@ -73,7 +73,6 @@ impl TypedReader {
     }
 
     /// `read`, for unversioned bodies too.
-    #[cfg(test)]
     pub(crate) const fn opened(read: TypedReaderFn) -> Self {
         Self {
             read,
@@ -158,15 +157,16 @@ fn class_dispatch_init() -> HashMap<&'static str, TypedReader> {
         TypedReader::tagged(crate::asset::exports::audio::sound_wave::read_typed),
     );
 
-    // Phase 3g: UStaticMesh. Parses segment 1 (tagged properties + the
-    // object-GUID tail), the full `UStaticMesh.Deserialize` chain (strip flags,
-    // `bCooked`, `BodySetup`, `NavCollision`, `LightingGuid`, `Sockets`), and the
-    // `bCooked`-gated `FStaticMeshRenderData` geometry (per-LOD vertex / index
-    // buffers) into `StaticMeshData`. The inlined geometry carries its buffers
+    // Phase 3g: UStaticMesh. Parses segment 1 (tagged or unversioned
+    // properties + the object-GUID tail), the full `UStaticMesh.Deserialize`
+    // chain (strip flags, `bCooked`, `BodySetup`, `NavCollision`,
+    // `LightingGuid`, `Sockets`), and the `bCooked`-gated
+    // `FStaticMeshRenderData` geometry (per-LOD vertex / index buffers) into
+    // `StaticMeshData`. The inlined geometry carries its buffers
     // in-stream, so the typed reader collects no separate bulk-data records.
     let _ = table.insert(
         "StaticMesh",
-        TypedReader::tagged(crate::asset::exports::mesh::static_mesh::read_typed),
+        TypedReader::opened(crate::asset::exports::mesh::static_mesh::read_typed),
     );
 
     // Phase 3h-PR2: USkeletalMesh. Parses segment 1 (tagged properties + the
@@ -229,11 +229,14 @@ mod tests {
     }
 
     #[test]
-    fn no_typed_reader_reads_unversioned_bodies_yet() {
-        let open = class_dispatch()
-            .values()
-            .filter(|reader| reader.unversioned);
-        assert_eq!(open.count(), 0);
+    fn only_the_static_mesh_reader_reads_unversioned_bodies() {
+        let mut open: Vec<_> = class_dispatch_init()
+            .into_iter()
+            .filter(|(_, reader)| reader.unversioned)
+            .map(|(name, _)| name)
+            .collect();
+        open.sort_unstable();
+        assert_eq!(open, ["StaticMesh"]);
     }
 
     #[test]

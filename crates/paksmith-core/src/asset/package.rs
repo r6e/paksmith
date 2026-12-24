@@ -2055,7 +2055,16 @@ mod tests {
         usmap: Usmap,
         exports: Vec<(Vec<u8>, u32)>,
     ) -> (Vec<u8>, Package) {
-        let mut spec = MinimalPackageSpec::default();
+        class_package_in(MinimalPackageSpec::default(), class, usmap, exports)
+    }
+
+    /// [`class_package`] at `spec`'s versions.
+    fn class_package_in(
+        mut spec: MinimalPackageSpec,
+        class: &str,
+        usmap: Usmap,
+        exports: Vec<(Vec<u8>, u32)>,
+    ) -> (Vec<u8>, Package) {
         spec.package_flags |= PKG_UNVERSIONED_PROPERTIES;
         spec.names.names.push(crate::asset::FName::new(class));
         spec.imports.imports[0].object_name = CLASS_NAME.unsigned_abs();
@@ -2348,26 +2357,145 @@ mod tests {
         }
     }
 
-    /// No production reader is open to unversioned bodies yet: a
-    /// `DataTable` whose head and row count would read typed reads generic,
-    /// with no warning.
+    /// `DataTable`'s reader is not opened to unversioned bodies: one whose
+    /// head and row count would read typed reads generic, with no warning.
     #[test]
     fn a_production_unversioned_data_table_stays_generic() {
         use crate::asset::mappings::MappedPropertyType as MT;
         let usmap = || usmap_of(&[("DataTable", &[("Score", 0, MT::Int32)])]);
         let payload = hero_payload(&score_head(), &[0]); // NumRows
-        let (bytes, pkg) = class_package("DataTable", usmap(), vec![(payload, 0)]);
-        let (ctx, usmap) = (pkg.context(), usmap());
-        let mut view = UsmapView::new(&usmap);
-        let dispatch = class_dispatch();
-        let read = read_unversioned_payloads(&bytes, &pkg.exports, &ctx, &mut view, dispatch, "x");
-        let assets = read.unwrap().0;
+        let pkg = class_package("DataTable", usmap(), vec![(payload, 0)]);
+        let (assets, warned) = read_production(&pkg, &usmap());
         let Asset::Generic(PropertyBag::Tree { properties }) = &assets[0] else {
             panic!("{assets:?}");
         };
         assert_eq!(properties[0].name(), "Score");
-        assert_eq!(assets, pkg.payloads);
-        assert_eq!(warnings(&ctx), 0);
+        assert_eq!(assets, pkg.1.payloads);
+        assert_eq!(warned, 0);
+    }
+
+    /// `pkg`'s exports read again against `usmap` with the production
+    /// dispatch, and the warnings the read logged.
+    fn read_production((bytes, pkg): &(Vec<u8>, Package), usmap: &Usmap) -> (Vec<Asset>, u64) {
+        let ctx = pkg.context();
+        let mut view = UsmapView::new(usmap);
+        let dispatch = class_dispatch();
+        let read = read_unversioned_payloads(bytes, &pkg.exports, &ctx, &mut view, dispatch, "x");
+        (read.unwrap().0, warnings(&ctx))
+    }
+
+    /// A `StaticMesh` schema whose slot 0 is the `Score` [`score_head`]
+    /// sets.
+    fn static_mesh_usmap() -> Usmap {
+        use crate::asset::mappings::MappedPropertyType as MT;
+        usmap_of(&[("StaticMesh", &[("Score", 0, MT::Int32)])])
+    }
+
+    /// Object version 517, the UE4.23 layout the cooked-mesh test bodies
+    /// are written for.
+    fn ue4_23_spec() -> MinimalPackageSpec {
+        MinimalPackageSpec {
+            file_version_ue4: 517,
+            ..MinimalPackageSpec::default()
+        }
+    }
+
+    /// An unversioned `StaticMesh` package at `spec`'s versions, and its
+    /// exports read again with the production dispatch.
+    fn read_static_meshes(
+        spec: MinimalPackageSpec,
+        exports: Vec<(Vec<u8>, u32)>,
+    ) -> (Vec<Asset>, u64, Vec<Asset>) {
+        let pkg = class_package_in(spec, "StaticMesh", static_mesh_usmap(), exports);
+        let (assets, warned) = read_production(&pkg, &static_mesh_usmap());
+        (assets, warned, pkg.1.payloads)
+    }
+
+    /// `asset`'s mesh, with its head's `Score` checked.
+    fn scored_mesh(asset: &Asset) -> &crate::asset::StaticMeshData {
+        let Asset::StaticMesh(mesh) = asset else {
+            panic!("expected a static mesh, got {asset:?}");
+        };
+        let properties = mesh.properties.as_tree().expect("tree");
+        assert_eq!(properties.len(), 1);
+        assert_eq!(properties[0].name(), "Score");
+        assert!(matches!(
+            properties[0].value,
+            crate::asset::property::PropertyValue::Int(7)
+        ));
+        mesh
+    }
+
+    /// An unversioned `StaticMesh` reads typed: its head through the
+    /// schema, then its native tail, with no warning.
+    #[test]
+    fn an_unversioned_static_mesh_reads_typed() {
+        use crate::asset::exports::mesh::lod::test_support::static_mesh_deserialize_tail;
+        let mut payload = hero_payload(&score_head(), &[]);
+        static_mesh_deserialize_tail(&mut payload, false);
+        let (assets, warned, payloads) = read_static_meshes(ue4_23_spec(), vec![(payload, 0)]);
+        assert!(!scored_mesh(&assets[0]).cooked);
+        assert_eq!(assets, payloads);
+        assert_eq!(warned, 0);
+    }
+
+    /// A cooked unversioned `StaticMesh` decodes its LOD geometry after an
+    /// unversioned head.
+    #[test]
+    fn a_cooked_unversioned_static_mesh_decodes_its_geometry() {
+        use crate::asset::exports::mesh::lod::test_support::{
+            cooked_static_mesh_ue4_23_after, inlined_lod_ue4_23,
+        };
+        let head = hero_payload(&score_head(), &[]);
+        let payload = cooked_static_mesh_ue4_23_after(head, &[inlined_lod_ue4_23()]);
+        let (assets, warned, _) = read_static_meshes(ue4_23_spec(), vec![(payload, 0)]);
+        let lods = &scored_mesh(&assets[0]).render_data.as_ref().unwrap().lods;
+        assert_eq!(lods[0].positions.len(), 3);
+        assert_eq!(lods[0].indices, [0, 1, 2]);
+        assert_eq!(warned, 0);
+    }
+
+    /// A UE5.4 unversioned `StaticMesh`, whose head has no
+    /// class-serialization control byte, reads its native tail typed.
+    #[test]
+    fn a_ue5_unversioned_static_mesh_reads_typed() {
+        use crate::asset::exports::mesh::lod::test_support::static_mesh_deserialize_tail;
+        let mut payload = hero_payload(&score_head(), &[]);
+        static_mesh_deserialize_tail(&mut payload, false);
+        let spec = MinimalPackageSpec {
+            legacy_file_version: -8,
+            file_version_ue5: Some(1012),
+            ..MinimalPackageSpec::default()
+        };
+        let (assets, warned, _) = read_static_meshes(spec, vec![(payload, 0)]);
+        assert!(!scored_mesh(&assets[0]).cooked);
+        assert_eq!(warned, 0);
+    }
+
+    /// A class-default `StaticMesh` has no object-GUID flag between its
+    /// head and its native tail.
+    #[test]
+    fn an_unversioned_static_mesh_cdo_reads_typed() {
+        use crate::asset::exports::mesh::lod::test_support::static_mesh_deserialize_tail;
+        let mut payload = score_head();
+        static_mesh_deserialize_tail(&mut payload, false);
+        let cdo = crate::asset::export_table::RF_CLASS_DEFAULT_OBJECT;
+        let (assets, warned, _) = read_static_meshes(ue4_23_spec(), vec![(payload, cdo)]);
+        let _ = scored_mesh(&assets[0]);
+        assert_eq!(warned, 0);
+    }
+
+    /// An unversioned `StaticMesh` whose native tail is cut short falls
+    /// back to its head's generic tree, with one warning.
+    #[test]
+    fn a_truncated_unversioned_static_mesh_reads_generic() {
+        let payload = hero_payload(&score_head(), &[]);
+        let (assets, warned, _) = read_static_meshes(ue4_23_spec(), vec![(payload, 0)]);
+        let Asset::Generic(PropertyBag::Tree { properties }) = &assets[0] else {
+            panic!("expected a property tree, got {:?}", assets[0]);
+        };
+        assert_eq!(properties[0].name(), "Score");
+        assert_eq!(warned, 1);
     }
 
     /// A package whose one export is an `Array<Struct>` named
