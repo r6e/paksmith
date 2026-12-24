@@ -2204,10 +2204,7 @@ mod tests {
     fn a_failed_or_closed_reader_gives_the_generic_tree() {
         let pkg = hero_package(vec![(hero_payload(&score_head(), &[]), 0)]);
         let generic = &pkg.1.payloads;
-        let Asset::Generic(PropertyBag::Tree { properties }) = &generic[0] else {
-            panic!("{generic:?}");
-        };
-        assert_eq!(properties[0].name(), "Score");
+        assert_eq!(generic_score(&generic[0]), 7);
         let readers = [
             (TypedReader::opened(head_charge_marker), 1),
             (TypedReader::tagged(head_charge_marker), 0),
@@ -2361,15 +2358,10 @@ mod tests {
     /// head and row count would read typed reads generic, with no warning.
     #[test]
     fn a_production_unversioned_data_table_stays_generic() {
-        use crate::asset::mappings::MappedPropertyType as MT;
-        let usmap = || usmap_of(&[("DataTable", &[("Score", 0, MT::Int32)])]);
         let payload = hero_payload(&score_head(), &[0]); // NumRows
-        let pkg = class_package("DataTable", usmap(), vec![(payload, 0)]);
-        let (assets, warned) = read_production(&pkg, &usmap());
-        let Asset::Generic(PropertyBag::Tree { properties }) = &assets[0] else {
-            panic!("{assets:?}");
-        };
-        assert_eq!(properties[0].name(), "Score");
+        let spec = MinimalPackageSpec::default();
+        let (assets, warned, pkg) = read_class(spec, "DataTable", vec![(payload, 0)]);
+        assert_eq!(generic_score(&assets[0]), 7);
         assert_eq!(assets, pkg.1.payloads);
         assert_eq!(warned, 0);
     }
@@ -2384,11 +2376,10 @@ mod tests {
         (read.unwrap().0, warnings(&ctx))
     }
 
-    /// A `StaticMesh` schema whose slot 0 is the `Score` [`score_head`]
-    /// sets.
-    fn static_mesh_usmap() -> Usmap {
+    /// A schema whose `class` has the `Score` [`score_head`] sets in slot 0.
+    fn scored_usmap(class: &str) -> Usmap {
         use crate::asset::mappings::MappedPropertyType as MT;
-        usmap_of(&[("StaticMesh", &[("Score", 0, MT::Int32)])])
+        usmap_of(&[(class, &[("Score", 0, MT::Int32)])])
     }
 
     /// Object version 517, the UE4.23 layout the cooked-mesh test bodies
@@ -2400,15 +2391,30 @@ mod tests {
         }
     }
 
-    /// An unversioned `StaticMesh` package at `spec`'s versions, and its
-    /// exports read again with the production dispatch.
-    fn read_static_meshes(
+    /// An unversioned `class` package at `spec`'s versions, read against
+    /// [`scored_usmap`], and its exports read again with the production
+    /// dispatch.
+    fn read_class(
         spec: MinimalPackageSpec,
+        class: &str,
         exports: Vec<(Vec<u8>, u32)>,
-    ) -> (Vec<Asset>, u64, Vec<Asset>) {
-        let pkg = class_package_in(spec, "StaticMesh", static_mesh_usmap(), exports);
-        let (assets, warned) = read_production(&pkg, &static_mesh_usmap());
-        (assets, warned, pkg.1.payloads)
+    ) -> (Vec<Asset>, u64, (Vec<u8>, Package)) {
+        let usmap = scored_usmap(class);
+        let pkg = class_package_in(spec, class, usmap.clone(), exports);
+        let (assets, warned) = read_production(&pkg, &usmap);
+        (assets, warned, pkg)
+    }
+
+    /// The value of `properties`' one property, the `Score` [`score_head`]
+    /// sets.
+    fn score(properties: &PropertyBag) -> i32 {
+        let properties = properties.as_tree().expect("tree");
+        assert_eq!(properties.len(), 1);
+        assert_eq!(properties[0].name(), "Score");
+        let crate::asset::property::PropertyValue::Int(score) = properties[0].value else {
+            panic!("expected an int, got {:?}", properties[0].value);
+        };
+        score
     }
 
     /// `asset`'s mesh, with its head's `Score` checked.
@@ -2416,14 +2422,25 @@ mod tests {
         let Asset::StaticMesh(mesh) = asset else {
             panic!("expected a static mesh, got {asset:?}");
         };
-        let properties = mesh.properties.as_tree().expect("tree");
-        assert_eq!(properties.len(), 1);
-        assert_eq!(properties[0].name(), "Score");
-        assert!(matches!(
-            properties[0].value,
-            crate::asset::property::PropertyValue::Int(7)
-        ));
+        assert_eq!(score(&mesh.properties), 7);
         mesh
+    }
+
+    /// `asset`'s texture.
+    fn texture(asset: &Asset) -> &crate::asset::Texture2DData {
+        let Asset::Texture2D(texture) = asset else {
+            panic!("expected a texture, got {asset:?}");
+        };
+        texture
+    }
+
+    /// The `Score` of `asset`'s generic tree, the fallback a failed typed
+    /// read leaves.
+    fn generic_score(asset: &Asset) -> i32 {
+        let Asset::Generic(properties) = asset else {
+            panic!("expected a property tree, got {asset:?}");
+        };
+        score(properties)
     }
 
     /// An unversioned `StaticMesh` reads typed: its head through the
@@ -2433,9 +2450,9 @@ mod tests {
         use crate::asset::exports::mesh::lod::test_support::static_mesh_deserialize_tail;
         let mut payload = hero_payload(&score_head(), &[]);
         static_mesh_deserialize_tail(&mut payload, false);
-        let (assets, warned, payloads) = read_static_meshes(ue4_23_spec(), vec![(payload, 0)]);
+        let (assets, warned, pkg) = read_class(ue4_23_spec(), "StaticMesh", vec![(payload, 0)]);
         assert!(!scored_mesh(&assets[0]).cooked);
-        assert_eq!(assets, payloads);
+        assert_eq!(assets, pkg.1.payloads);
         assert_eq!(warned, 0);
     }
 
@@ -2448,7 +2465,7 @@ mod tests {
         };
         let head = hero_payload(&score_head(), &[]);
         let payload = cooked_static_mesh_ue4_23_after(head, &[inlined_lod_ue4_23()]);
-        let (assets, warned, _) = read_static_meshes(ue4_23_spec(), vec![(payload, 0)]);
+        let (assets, warned, _) = read_class(ue4_23_spec(), "StaticMesh", vec![(payload, 0)]);
         let lods = &scored_mesh(&assets[0]).render_data.as_ref().unwrap().lods;
         assert_eq!(lods[0].positions.len(), 3);
         assert_eq!(lods[0].indices, [0, 1, 2]);
@@ -2467,7 +2484,7 @@ mod tests {
             file_version_ue5: Some(1012),
             ..MinimalPackageSpec::default()
         };
-        let (assets, warned, _) = read_static_meshes(spec, vec![(payload, 0)]);
+        let (assets, warned, _) = read_class(spec, "StaticMesh", vec![(payload, 0)]);
         assert!(!scored_mesh(&assets[0]).cooked);
         assert_eq!(warned, 0);
     }
@@ -2480,7 +2497,7 @@ mod tests {
         let mut payload = score_head();
         static_mesh_deserialize_tail(&mut payload, false);
         let cdo = crate::asset::export_table::RF_CLASS_DEFAULT_OBJECT;
-        let (assets, warned, _) = read_static_meshes(ue4_23_spec(), vec![(payload, cdo)]);
+        let (assets, warned, _) = read_class(ue4_23_spec(), "StaticMesh", vec![(payload, cdo)]);
         let _ = scored_mesh(&assets[0]);
         assert_eq!(warned, 0);
     }
@@ -2490,12 +2507,62 @@ mod tests {
     #[test]
     fn a_truncated_unversioned_static_mesh_reads_generic() {
         let payload = hero_payload(&score_head(), &[]);
-        let (assets, warned, _) = read_static_meshes(ue4_23_spec(), vec![(payload, 0)]);
-        let Asset::Generic(PropertyBag::Tree { properties }) = &assets[0] else {
-            panic!("expected a property tree, got {:?}", assets[0]);
-        };
-        assert_eq!(properties[0].name(), "Score");
+        let (assets, warned, _) = read_class(ue4_23_spec(), "StaticMesh", vec![(payload, 0)]);
+        assert_eq!(generic_score(&assets[0]), 7);
         assert_eq!(warned, 1);
+    }
+
+    /// Every texture class reads typed from an unversioned body, as its own
+    /// kind, and its one inline mip's bulk record resolves.
+    #[test]
+    fn unversioned_textures_read_typed_with_their_mips() {
+        use crate::testing::uasset::cooked_decodable_texture_tails;
+        for (class, kind, tail) in cooked_decodable_texture_tails() {
+            let payload = [hero_payload(&score_head(), &[]), tail].concat();
+            let spec = MinimalPackageSpec::default();
+            let (assets, warned, pkg) = read_class(spec, class, vec![(payload, 0)]);
+            let texture = texture(&assets[0]);
+            assert_eq!(texture.kind, kind, "{class}");
+            assert_eq!(score(&texture.properties), 7, "{class}");
+            assert_eq!(assets, pkg.1.payloads, "{class}");
+            assert_eq!(warned, 0, "{class}");
+            let mips = pkg.1.resolve_bulk_for_export(0).unwrap();
+            assert_eq!(mips.len(), 1, "{class}");
+            let slab = usize::try_from(mips[0].record.size_on_disk).unwrap();
+            assert_eq!(mips[0].bytes, pkg.0[..slab], "{class}");
+        }
+    }
+
+    /// An unversioned texture's `SRGB` reads as the schema gives it: an
+    /// explicit `true`, or a zero-masked `false` with no value bytes.
+    #[test]
+    fn an_unversioned_texture_s_srgb_follows_its_zero_mask() {
+        use crate::asset::exports::texture::property_bool;
+        use crate::asset::mappings::MappedPropertyType as MT;
+        use crate::testing::uasset::cooked_decodable_texture_tails;
+        let [(class, _, tail), ..] = cooked_decodable_texture_tails();
+        let usmap = usmap_of(&[(class, &[("SRGB", 0, MT::Bool)])]);
+        // One value slot, last fragment: `0x0300` with the value `1`;
+        // `0x0380` adds a one-byte zero mask marking slot 0 zero.
+        for (head, srgb) in [(&[0x00, 0x03, 1][..], true), (&[0x80, 0x03, 1], false)] {
+            let payload = [hero_payload(head, &[]), tail.clone()].concat();
+            let pkg = class_package(class, usmap.clone(), vec![(payload, 0)]);
+            let (assets, warned) = read_production(&pkg, &usmap);
+            assert_eq!(property_bool(texture(&assets[0]), "SRGB"), Some(srgb));
+            assert_eq!(warned, 0);
+        }
+    }
+
+    /// An unversioned texture whose native tail is cut short falls back to
+    /// its head's generic tree, with one warning, and no bulk records.
+    #[test]
+    fn a_truncated_unversioned_texture_reads_generic() {
+        let payload = hero_payload(&score_head(), &[]);
+        let spec = MinimalPackageSpec::default();
+        let (assets, warned, pkg) = read_class(spec, "Texture2D", vec![(payload, 0)]);
+        assert_eq!(generic_score(&assets[0]), 7);
+        assert_eq!(warned, 1);
+        assert!(pkg.1.resolve_bulk_for_export(0).unwrap().is_empty());
     }
 
     /// A package whose one export is an `Array<Struct>` named

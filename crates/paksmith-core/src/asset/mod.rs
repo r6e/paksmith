@@ -113,7 +113,7 @@ pub enum Asset {
     /// export it.
     DataTable(DataTableData),
     /// A `UTexture2D`-family export ([`Texture2DData::kind`]). Phase 3e.
-    /// Carries the segment-1 tagged properties (`SRGB`,
+    /// Carries the segment-1 properties, tagged or unversioned (`SRGB`,
     /// `CompressionSettings`, …) plus the `FTexturePlatformData` fields
     /// (dimensions, pixel format, slice/cubemap bits, `num_mips_in_tail`,
     /// `first_mip_to_serialize`, mip count), the per-mip dimension chain
@@ -716,10 +716,11 @@ pub enum TextureKind {
 /// Phase 3e. Produced by `texture::texture2d::read_from_kind`; consumed
 /// by the `PngHandler` (3e-8, extended for slice composition in #648).
 ///
-/// It carries the segment-1 tagged properties, the
-/// `FTexturePlatformData` header (`size_x`, `size_y`, `pixel_format`,
-/// `num_slices`, `is_cubemap`, `num_mips_in_tail`,
-/// `first_mip_to_serialize`, `mip_count`), the per-mip dimension chain
+/// It carries the segment-1 properties (tagged, or unversioned through a
+/// `.usmap` schema), the `FTexturePlatformData` header (`size_x`,
+/// `size_y`, `pixel_format`, `num_slices`, `is_cubemap`,
+/// `num_mips_in_tail`, `first_mip_to_serialize`, `mip_count`), the
+/// per-mip dimension chain
 /// ([`mips`](Self::mips)), and, for a virtual texture, the
 /// [`virtual_texture`](Self::virtual_texture) blob. The struct is
 /// `#[non_exhaustive]` and constructed only inside this crate, so adding
@@ -727,9 +728,10 @@ pub enum TextureKind {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[non_exhaustive]
 pub struct Texture2DData {
-    /// Segment-1 tagged properties (`SRGB`, `CompressionSettings`,
+    /// Segment-1 properties (`SRGB`, `CompressionSettings`,
     /// `Filter`, `AddressX`/`AddressY`, `LODBias`, …), decoded by the
-    /// standard `FPropertyTag` iterator. See
+    /// standard `FPropertyTag` iterator or, unversioned, the `.usmap`
+    /// schema. See
     /// `docs/formats/texture/texture2d.md` §"Segment 1".
     pub properties: property::bag::PropertyBag,
     /// Which texture class this was parsed from (set by the dispatch

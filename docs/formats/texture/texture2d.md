@@ -1,7 +1,7 @@
 # Texture2D (`UTexture2D`)
 
 > 2D texture asset — the most-common UE texture type. A
-> `UObject`-derived tagged-property body followed by an
+> `UObject`-derived property body (tagged, or unversioned) followed by an
 > `FTexturePlatformData` payload with the actual mip chain.
 
 ## Overview
@@ -9,10 +9,10 @@
 `UTexture2D` is the UE class for 2D images: UI assets, material
 diffuse / normal / metallic maps, sprite sheets, virtual-texture
 tiles, light-cookies. On disk a `Texture2D` is a serialized
-`UObject` whose export body is the tagged-property stream (see
-[`../property/tagged.md`](../property/tagged.md) for the
-mechanics) plus a trailing `FTexturePlatformData` blob — the
-properties carry the texture's settings (compression, sRGB,
+`UObject` whose export body is the property stream (tagged, see
+[`../property/tagged.md`](../property/tagged.md); or unversioned, see
+[`../property/unversioned.md`](../property/unversioned.md)) plus a
+trailing `FTexturePlatformData` blob — the properties carry the texture's settings (compression, sRGB,
 addressing mode, etc.) and the platform-data blob carries the
 actual pixel bytes split into a mip chain.
 
@@ -24,7 +24,7 @@ that governs how each mip's bytes are interpreted is enumerated in
 
 **Document status: complete.** Wire format documented in full for
 the two segments of the `UTexture2D` export body: the
-tagged-property stream (common property names + types) and the
+property stream (common property names + types) and the
 trailing `FTexturePlatformData` blob (full byte-level field table,
 `PackedData` bit-layout, `FOptTexturePlatformData` and `FSharedImage`
 optional sub-records, mip-count prefix). Per-mip `FTexture2DMipMap`
@@ -37,7 +37,7 @@ sub-format (rare in cooked content) is documented in
 **Paksmith parser status: `partial`.** The `Texture2D` class routes
 through the export-class dispatch to
 `asset/exports/texture/texture2d.rs::read_from`, which decodes
-**segment 1** (the tagged-property stream) plus the **full**
+**segment 1** (the property stream) plus the **full**
 `FTexturePlatformData` header — the version-gated stripped-data prefix,
 `SizeX`, `SizeY`, `PackedData`, `PixelFormat` (3e-2a), then the
 conditional `OptData` / `CPUCopy`, `FirstMipToSerialize`, and the
@@ -54,12 +54,12 @@ variant that the `PngHandler` dispatches on.)
 
 | UE version range | Wire-format change | Source |
 |------------------|---------------------|--------|
-| UE 4.0+ | `UTexture2D` introduced; serialized as tagged properties + `FTexturePlatformData`. | `CUE4Parse/UE4/Assets/Exports/Texture/UTexture2D.cs@cf74fc32fe1b40e9fd3440032508c5e1d50cf58d`[^1] |
-| UE 4.23+ | Virtual Texturing: adds optional `bIsVirtual` flag + `FVirtualTextureBuiltData` payload (gated by `Ar.Versions["VirtualTextures"]`); related tagged-property additions on UTexture2D do not break the wire format. | Same[^1] |
+| UE 4.0+ | `UTexture2D` introduced; serialized as properties + `FTexturePlatformData`. | `CUE4Parse/UE4/Assets/Exports/Texture/UTexture2D.cs@cf74fc32fe1b40e9fd3440032508c5e1d50cf58d`[^1] |
+| UE 4.23+ | Virtual Texturing: adds optional `bIsVirtual` flag + `FVirtualTextureBuiltData` payload (gated by `Ar.Versions["VirtualTextures"]`); related property additions on UTexture2D do not break the wire format. | Same[^1] |
 | UE 5.0+ | Optional `FStripDataFlags` prefix to several embedded structs; the structural shape doesn't change. | Same[^1] |
 
 Within paksmith's accepted UE range, the `Texture2D` wire shape is
-governed by the underlying tagged-property iteration plus the
+governed by the underlying property stream plus the
 `FTexturePlatformData` blob; per-version variance lives inside the
 blob rather than at the `Texture2D` outer layer.
 
@@ -67,7 +67,7 @@ blob rather than at the `Texture2D` outer layer.
 
 A serialized `UTexture2D` export body has two segments:
 
-### Segment 1: tagged-property stream
+### Segment 1: property stream
 
 Standard `FPropertyTag` iteration (see [`../property/tagged.md`](../property/tagged.md)).
 Common property names paksmith will encounter:
@@ -85,11 +85,15 @@ Common property names paksmith will encounter:
 | `bUseLegacyGamma` | `BoolProperty` | Legacy gamma curve flag. |
 | `LightingGuid` | `StructProperty` (`Guid`) | Editor-only consistency token. |
 
-The properties terminate with the standard `"None"` tag.
+The properties terminate with the standard `"None"` tag. In an
+unversioned-properties package (`PKG_UnversionedProperties`) the segment
+is instead the schema-driven stream of
+[`../property/unversioned.md`](../property/unversioned.md), which has no
+`None` terminator: the object-GUID tail follows its last value.
 
 ### Segment-2 entry: `UTexture` / `UTexture2D` binary preamble
 
-After the property terminator — and **before** the `FTexturePlatformData`
+After the property segment — and **before** the `FTexturePlatformData`
 — `UTexture.Deserialize` and `UTexture2D.Deserialize` serialize a fixed
 binary preamble. It is unconditional for the cooked-texture range and
 gates whether the platform data is even present.
@@ -385,7 +389,9 @@ See `docs/security/allocation-caps.md` for the broader policy.
 (`read_from` / `read_typed`), registered for the `Texture2D` class name
 in `asset/exports/dispatch.rs` (Phase 3e-1).
 
-**Status:** `partial`. Decodes segment 1 (tagged properties), the full
+**Status:** `partial`. Decodes segment 1 (tagged properties, or in an
+unversioned-properties package with a `.usmap` the schema-driven stream,
+falling back to the generic walk when the typed read fails), the full
 `FTexturePlatformData` header, the per-mip `FTexture2DMipMap` records
 (with `FByteBulkData` resolution), and the `EPixelFormat` per-format
 decoders (BC1–BC7, ASTC, ETC2, uncompressed) into

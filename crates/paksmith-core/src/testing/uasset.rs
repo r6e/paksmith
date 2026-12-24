@@ -40,6 +40,7 @@
     clippy::cast_sign_loss
 )]
 
+use crate::asset::TextureKind;
 use crate::asset::custom_version::{CustomVersion, CustomVersionContainer};
 use crate::asset::engine_version::EngineVersion;
 use crate::asset::export_table::{EXPORT_RECORD_SIZE_UE4_27, ExportTable, ObjectExport};
@@ -534,7 +535,7 @@ pub fn build_minimal_ue4_27() -> MinimalPackage {
 pub fn cooked_texture2d_body() -> Vec<u8> {
     // 64×64 with a deliberately fake 8-byte mip (sized for the inline-tier
     // resolver test, NOT for an actual DXT5 decode).
-    cooked_texture2d_body_dims(64, 8, 8)
+    with_tagged_texture_head(cooked_texture_tail_raw(64, 8, 8, 1, 1, 0x0001_0001, &[]))
 }
 
 /// A 4×4 `PF_DXT5` texture whose single inline mip is a real 16-byte BC3 block
@@ -544,7 +545,7 @@ pub fn cooked_texture2d_body() -> Vec<u8> {
 /// [`build_minimal_with_decodable_texture2d`].
 #[must_use]
 pub fn cooked_decodable_texture2d_body() -> Vec<u8> {
-    cooked_texture2d_body_dims(4, 16, 16)
+    with_tagged_texture_head(decodable_texture_tail(TextureKind::TwoD))
 }
 
 /// A cooked `UTextureCube` body: 4×4 `PF_DXT5`, `PackedData` = 6 slices +
@@ -555,10 +556,7 @@ pub fn cooked_decodable_texture2d_body() -> Vec<u8> {
 /// Feed to [`build_minimal_with_texture_class`] with `"TextureCube"`. #648.
 #[must_use]
 pub fn cooked_decodable_cube_body() -> Vec<u8> {
-    // PackedData 0x8000_0006 = slice count 6 | cubemap bit 31, written as
-    // one literal: `6 | (1 << 31)` invites the equivalent `|`→`^` mutant
-    // (disjoint bits) — see MEMORY's disjoint-bit OR-mask class.
-    cooked_texture_body_raw(4, 96, 96, 0x8000_0006, 1, 0x0001_0001, &[])
+    with_tagged_texture_head(decodable_texture_tail(TextureKind::Cube))
 }
 
 /// A cooked `UTexture2DArray` body: 4×4 `PF_DXT5`, 3 layers (`PackedData`
@@ -566,7 +564,7 @@ pub fn cooked_decodable_cube_body() -> Vec<u8> {
 /// Feed to [`build_minimal_with_texture_class`] with `"Texture2DArray"`. #648.
 #[must_use]
 pub fn cooked_decodable_array_body() -> Vec<u8> {
-    cooked_texture_body_raw(4, 48, 48, 3, 3, 0x0001_0001, &[])
+    with_tagged_texture_head(decodable_texture_tail(TextureKind::Array))
 }
 
 /// A cooked `UVolumeTexture` body: 4×4 `PF_DXT5`, depth 2 (`PackedData`
@@ -574,15 +572,36 @@ pub fn cooked_decodable_array_body() -> Vec<u8> {
 /// Feed to [`build_minimal_with_texture_class`] with `"VolumeTexture"`. #648.
 #[must_use]
 pub fn cooked_decodable_volume_body() -> Vec<u8> {
-    cooked_texture_body_raw(4, 32, 32, 2, 2, 0x0001_0001, &[])
+    with_tagged_texture_head(decodable_texture_tail(TextureKind::Volume))
 }
 
-/// Shared body writer for the cooked `UTexture2D` fixtures. `dim` is the
-/// (square) texture + mip size; `element_count` / `size_on_disk` size the
-/// single inline mip's `FByteBulkData` (`offset 0`, so it resolves against the
-/// package buffer's first `size_on_disk` bytes).
-fn cooked_texture2d_body_dims(dim: i32, element_count: i32, size_on_disk: u32) -> Vec<u8> {
-    cooked_texture_body_raw(dim, element_count, size_on_disk, 1, 1, 0x0001_0001, &[])
+/// Each texture class and its kind, with the tail of its decodable cooked
+/// body: the bytes after the properties and the object-GUID tail.
+#[must_use]
+pub fn cooked_decodable_texture_tails() -> [(&'static str, TextureKind, Vec<u8>); 4] {
+    [
+        ("Texture2D", TextureKind::TwoD),
+        ("TextureCube", TextureKind::Cube),
+        ("Texture2DArray", TextureKind::Array),
+        ("VolumeTexture", TextureKind::Volume),
+    ]
+    .map(|(class, kind)| (class, kind, decodable_texture_tail(kind)))
+}
+
+/// The tail of `kind`'s 4×4 `PF_DXT5` decodable body: one inline mip
+/// whose slab is one 16-byte BC3 block per slice.
+fn decodable_texture_tail(kind: TextureKind) -> Vec<u8> {
+    let (slab, packed_data, mip_size_z) = match kind {
+        TextureKind::TwoD => (16, 1, 1),
+        // PackedData 0x8000_0006 = slice count 6 | cubemap bit 31, written
+        // as one literal: `6 | (1 << 31)` invites the equivalent `|`→`^`
+        // mutant (disjoint bits) — see MEMORY's disjoint-bit OR-mask class.
+        TextureKind::Cube => (96, 0x8000_0006, 1),
+        TextureKind::Array => (48, 3, 3),
+        TextureKind::Volume => (32, 2, 2),
+    };
+    let size = u32::try_from(slab).expect("a small test slab");
+    cooked_texture_tail_raw(4, slab, size, packed_data, mip_size_z, 0x0001_0001, &[])
 }
 
 /// A cooked `UTexture2D` body whose one 4×4 `PF_DXT5` mip is in-stream (`0x48`):
@@ -591,15 +610,26 @@ fn cooked_texture2d_body_dims(dim: i32, element_count: i32, size_on_disk: u32) -
 pub fn cooked_in_stream_mip_texture2d_body(payload: &[u8]) -> Vec<u8> {
     let size = u32::try_from(payload.len()).expect("a small test payload");
     let count = i32::try_from(size).expect("a small test payload");
-    cooked_texture_body_raw(4, count, size, 1, 1, 0x48, payload)
+    with_tagged_texture_head(cooked_texture_tail_raw(4, count, size, 1, 1, 0x48, payload))
 }
 
-/// The fully-parameterized cooked-texture body writer behind both the
-/// `UTexture2D` and the #648 multidim fixtures: `packed_data` lands in the
-/// `FTexturePlatformData` `PackedData` field verbatim (slice count low
-/// bits, bit 31 cubemap), `mip_size_z` in the single mip's `SizeZ`, and
-/// `in_stream` right after the mip's header, whose flags are `mip_flags`.
-fn cooked_texture_body_raw(
+/// `tail` after segment 1's tagged properties — just the `None`
+/// terminator (FName 0,0) — and the UObject object-GUID tail
+/// (bSerializeGuid = 0).
+fn with_tagged_texture_head(tail: Vec<u8>) -> Vec<u8> {
+    let mut b = vec![0u8; 8]; // the None FName (0, 0)
+    b.extend([0u8; 4]); // bSerializeGuid = 0
+    b.extend(tail);
+    b
+}
+
+/// The cooked-texture body after its properties and object-GUID tail,
+/// behind both the `UTexture2D` and the #648 multidim fixtures: `packed_data`
+/// lands in the `FTexturePlatformData` `PackedData` field verbatim (slice
+/// count low bits, bit 31 cubemap), `mip_size_z` in the single mip's
+/// `SizeZ`, and `in_stream` right after the mip's header, whose flags are
+/// `mip_flags`.
+fn cooked_texture_tail_raw(
     dim: i32,
     element_count: i32,
     size_on_disk: u32,
@@ -609,11 +639,6 @@ fn cooked_texture_body_raw(
     in_stream: &[u8],
 ) -> Vec<u8> {
     let mut b = Vec::new();
-    // Segment 1: tagged properties — just the `None` terminator (FName 0,0) +
-    // the UObject object-GUID tail (bSerializeGuid = 0).
-    b.extend_from_slice(&0i32.to_le_bytes());
-    b.extend_from_slice(&0i32.to_le_bytes());
-    b.extend_from_slice(&0i32.to_le_bytes()); // bSerializeGuid = 0 (object-GUID tail)
     // Segment-2 entry: UTexture FStripDataFlags (editor data stripped) +
     // UTexture2D FStripDataFlags + owner bCooked = true. (UE4 → no
     // bSerializeMipData.)

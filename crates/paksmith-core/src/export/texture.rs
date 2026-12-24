@@ -20,7 +20,7 @@
 //! HDR formats (`PF_BC6H` / `PF_FloatRGB` / `PF_FloatRGBA`) are already
 //! sRGB-encoded at decode time → always tagged sRGB, regardless of the `SRGB`
 //! property (which UE stores `false` for float formats). LDR formats are raw
-//! linear → tagged sRGB iff the texture's `SRGB` tagged property is `true`
+//! linear → tagged sRGB iff the texture's `SRGB` property is `true`
 //! (UE's `UTexture` default, so an absent property means `true`).
 
 use crate::PaksmithError;
@@ -185,7 +185,7 @@ fn selected_mip_record(data: &Texture2DData) -> crate::Result<&Texture2DMipMap> 
 
 /// Whether the texture's PNG should be tagged sRGB. HDR formats are already
 /// sRGB-encoded by the decoder → always `true`; LDR formats follow the `SRGB`
-/// tagged property (UE `UTexture` default `true`, so absent ⇒ `true`).
+/// property (UE `UTexture` default `true`, so absent ⇒ `true`).
 fn srgb_tag(data: &Texture2DData, format: &PixelFormat) -> bool {
     let is_hdr = matches!(
         format,
