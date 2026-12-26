@@ -3409,7 +3409,10 @@ pub enum AssetParseFault {
     /// No longer returned. Cooked separate-file records set both
     /// `BULKDATA_PayloadAtEndOfFile` and `BULKDATA_PayloadInSeperateFile`,
     /// and the resolver reads them from the companion file (#971).
-    #[deprecated(note = "no longer returned; both-tier-bit records resolve (#971)")]
+    #[deprecated(
+        since = "0.2.0",
+        note = "no longer returned; both-tier-bit records resolve (#971)"
+    )]
     BulkDataConflictingTierFlags {
         /// Flags as read from the wire (both tier bits set).
         flags: u32,
@@ -6002,8 +6005,11 @@ pub enum MappingsParseFault {
     /// No longer returned. An entry with `array_size` 0 emits no slot, so a
     /// schema may list more entries than its `prop_count`; a slot at or
     /// past `prop_count` is [`Self::PropCountBelowMaxSchemaIndex`] (#817).
-    #[deprecated(note = "no longer returned; a slot at or past prop_count is \
-                          PropCountBelowMaxSchemaIndex (#817)")]
+    #[deprecated(
+        since = "0.2.0",
+        note = "no longer returned; a slot at or past prop_count is \
+                PropCountBelowMaxSchemaIndex (#817)"
+    )]
     #[error(
         "usmap schema {schema:?} declares prop_count {prop_count} < serial_count {serial_count}"
     )]

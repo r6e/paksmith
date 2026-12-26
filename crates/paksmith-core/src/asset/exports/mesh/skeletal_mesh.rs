@@ -572,13 +572,9 @@ pub(crate) fn read_skel_mesh_section_render<R: Read + ?Sized>(
     }
 
     // 18. bDisabled (bool32) — gated on FReleaseObjectVersion; default false.
-    let disabled = if version_for(RELEASE_OBJECT_VERSION_GUID)
+    let disabled = version_for(RELEASE_OBJECT_VERSION_GUID)
         .is_some_and(|v| v >= ADD_SKELETAL_MESH_SECTION_DISABLE)
-    {
-        read_bool32(r, asset_path, AssetWireField::SkelSectionDisabled)?
-    } else {
-        false
-    };
+        && read_bool32(r, asset_path, AssetWireField::SkelSectionDisabled)?;
 
     Ok(SkelMeshSection {
         material_index,
