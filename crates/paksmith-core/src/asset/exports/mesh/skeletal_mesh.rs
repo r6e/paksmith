@@ -1,7 +1,7 @@
 //! `USkeletalMesh` export parsing (Phase 3h). Wire reference:
 //! `docs/formats/mesh/skeletal-mesh.md`.
 //!
-//! PR2 ships the segment-2 prefix reader ([`read_typed`]) — tagged properties,
+//! PR2 ships the segment-2 prefix reader ([`read_typed`]) — properties,
 //! object-GUID tail, strip flags, `ImportedBounds`, `SkeletalMaterials`, the
 //! `FReferenceSkeleton`, and the `bCooked` bool (modern-cooked only) — wired
 //! into the class dispatch. Legacy (pre-`SplitModelAndRenderData`) and
@@ -940,7 +940,7 @@ fn skip_availability_info<R: Read + ?Sized>(
 
 /// `true` iff `props` contains a [`Property`] named `name` whose value is
 /// `Bool(true)`. Default `false` (absent property, non-bool value, or
-/// `Bool(false)`). Used to read the `bHasVertexColors` tagged property that
+/// `Bool(false)`). Used to read the `bHasVertexColors` property that
 /// gates the streamed blob's `ColorVertexBuffer` (a segment-1 property, NOT a
 /// wire field — matching the oracle's `GetOrDefault<bool>("bHasVertexColors")`).
 fn property_bool(props: &[Property], name: &str) -> bool {
@@ -1089,7 +1089,7 @@ fn read_streamed_data<R: Read>(
     lod.bone_indices = bone_indices;
     lod.bone_weights = bone_weights;
 
-    // 6. ColorVertexBuffer — only when the bHasVertexColors tagged property is set.
+    // 6. ColorVertexBuffer — only when the bHasVertexColors property is set.
     if b_has_vertex_colors {
         lod.colors = read_color_buffer(r, asset_path)?;
     }
@@ -1345,7 +1345,7 @@ fn read_lod_post_loop_tail(
 /// `Package::bulk_data`).
 ///
 /// # Errors
-/// [`crate::PaksmithError`] from the tagged-property parse, the object-GUID
+/// [`crate::PaksmithError`] from the property parse, the object-GUID
 /// tail, a short / corrupt segment-2 field, an over-cap `SkeletalMaterials` /
 /// `LODModels` count, a nested `FSkeletalMaterial` / `FReferenceSkeleton` /
 /// `FStaticLODModel` fault, the bulk resolver's error for an external LOD
@@ -1479,7 +1479,7 @@ pub(crate) fn read_typed(
             MAX_LODS_PER_MESH_U32,
         )?;
 
-        // `bHasVertexColors` is a segment-1 tagged property; hoisted above the
+        // `bHasVertexColors` is a segment-1 property; hoisted above the
         // loop since every inlined LOD's ColorVertexBuffer gates on it.
         let b_has_vertex_colors = property_bool(&properties, "bHasVertexColors");
 
@@ -2408,9 +2408,15 @@ mod tests {
     /// [`build_payload_through_skeleton`], with the material's
     /// `FMeshUVChannelInfo` only when `uv_info`.
     fn payload_through_skeleton(strip_global: u8, uv_info: bool) -> Vec<u8> {
-        let mut payload = Vec::new();
         // Segment 1: empty tagged-property stream + object-GUID tail.
-        crate::asset::property::test_utils::write_object_end(&mut payload);
+        let mut head = Vec::new();
+        crate::asset::property::test_utils::write_object_end(&mut head);
+        payload_through_skeleton_after(head, strip_global, uv_info)
+    }
+
+    /// [`payload_through_skeleton`] with `head` as its segment 1.
+    fn payload_through_skeleton_after(head: Vec<u8>, strip_global: u8, uv_info: bool) -> Vec<u8> {
+        let mut payload = head;
         // FStripDataFlags: (global, class).
         payload.extend_from_slice(&[strip_global, 0x00]);
         // ImportedBounds (UE4 28B).
@@ -4473,6 +4479,48 @@ mod tests {
         };
         assert!(data.cooked);
         assert!(data.lods.is_empty(), "count==0 → no LODs parsed");
+    }
+
+    /// An unversioned head, read through the schema, is followed by the
+    /// same cooked LOD as a tagged one. Its zero-masked `bHasVertexColors`
+    /// reads `false`, so the LOD has no color buffer.
+    #[test]
+    fn read_typed_unversioned_head_parses_lod0() {
+        use crate::asset::mappings::MappedPropertyType as MT;
+        use crate::asset::property::unversioned::UsmapView;
+        let ctx = lod_typed_ctx(
+            &["None", "Mat0", "Root", "Hip"],
+            MATERIAL_SHADER_MAP_ID_SERIALIZATION,
+        );
+        let slots = [("bHasVertexColors", 0, MT::Bool)];
+        let usmap = crate::asset::property::test_utils::usmap_of(&[("SkeletalMesh", &slots)]);
+        // One value slot, last fragment, zero-masked (`0x0380`, mask `1`), so
+        // no value byte; then the object-GUID flag.
+        let head = vec![0x80, 0x03, 0x01, 0, 0, 0, 0];
+        let strip = crate::asset::wire::STRIP_FLAG_EDITOR_DATA;
+        let mut payload = payload_through_skeleton_after(head, strip, true);
+        payload.extend_from_slice(&1i32.to_le_bytes()); // bCooked = true
+        push_lod_models(&mut payload, 1);
+
+        let mut view = UsmapView::new(&usmap);
+        let class_name = Arc::from("SkeletalMesh");
+        let mut source = PropertySource::Unversioned {
+            view: &mut view,
+            class_name: &class_name,
+        };
+        let (asset, _bulk) =
+            super::read_typed(&payload, &mut source, &ctx, "Mesh.uasset").expect("parse");
+        let Asset::SkeletalMesh(data) = asset else {
+            panic!("expected Asset::SkeletalMesh, got {asset:?}");
+        };
+        let properties = data.properties.as_tree().expect("tree");
+        assert!(matches!(
+            properties,
+            [p] if p.name() == "bHasVertexColors" && matches!(p.value, PropertyValue::Bool(false))
+        ));
+        assert_eq!(data.skeleton.bones[1].name, "Hip");
+        assert_eq!(data.lods[0].indices, [0u32, 1, 2]);
+        assert!(data.lods[0].colors.is_none());
     }
 
     #[test]

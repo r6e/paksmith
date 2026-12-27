@@ -168,14 +168,12 @@ fn class_dispatch_init() -> HashMap<&'static str, TypedReader> {
         TypedReader::opened(crate::asset::exports::mesh::static_mesh::read_typed),
     );
 
-    // Phase 3h-PR2: USkeletalMesh. Parses segment 1 (tagged properties + the
-    // object-GUID tail) and the `USkeletalMesh.Deserialize` prefix (strip flags,
-    // `ImportedBounds`, `SkeletalMaterials`, `FReferenceSkeleton`, `bCooked`)
-    // into `SkeletalMeshData`. The per-LOD skin geometry lands in later PRs; the
-    // typed reader collects no separate bulk-data records.
+    // Phase 3h: USkeletalMesh. Its properties (tagged or unversioned) and the
+    // object-GUID tail, the `USkeletalMesh.Deserialize` prefix and the cooked
+    // LODs' skin geometry. The typed reader collects no bulk-data records.
     let _ = table.insert(
         "SkeletalMesh",
-        TypedReader::tagged(crate::asset::exports::mesh::skeletal_mesh::read_typed),
+        TypedReader::opened(crate::asset::exports::mesh::skeletal_mesh::read_typed),
     );
 
     // Each `read_typed` constructs the typed Asset variant
@@ -238,6 +236,7 @@ mod tests {
         assert_eq!(
             open,
             [
+                "SkeletalMesh",
                 "StaticMesh",
                 "Texture2D",
                 "Texture2DArray",

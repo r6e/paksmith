@@ -2502,16 +2502,6 @@ mod tests {
         assert_eq!(warned, 0);
     }
 
-    /// An unversioned `StaticMesh` whose native tail is cut short falls
-    /// back to its head's generic tree, with one warning.
-    #[test]
-    fn a_truncated_unversioned_static_mesh_reads_generic() {
-        let payload = hero_payload(&score_head(), &[]);
-        let (assets, warned, _) = read_class(ue4_23_spec(), "StaticMesh", vec![(payload, 0)]);
-        assert_eq!(generic_score(&assets[0]), 7);
-        assert_eq!(warned, 1);
-    }
-
     /// Every texture class reads typed from an unversioned body, as its own
     /// kind, and its one inline mip's bulk record resolves.
     #[test]
@@ -2553,16 +2543,64 @@ mod tests {
         }
     }
 
-    /// An unversioned texture whose native tail is cut short falls back to
-    /// its head's generic tree, with one warning, and no bulk records.
+    /// [`MinimalPackageSpec::default`] with the skeletal-mesh custom
+    /// version at `SplitModelAndRenderData`, the first layout the reader
+    /// takes.
+    fn skeletal_spec() -> MinimalPackageSpec {
+        use crate::asset::custom_version::{
+            CustomVersion, CustomVersionContainer, SKELETAL_MESH_CUSTOM_VERSION_GUID,
+            SPLIT_MODEL_AND_RENDER_DATA,
+        };
+        let version = CustomVersion {
+            guid: SKELETAL_MESH_CUSTOM_VERSION_GUID,
+            version: SPLIT_MODEL_AND_RENDER_DATA,
+        };
+        MinimalPackageSpec {
+            custom_versions: CustomVersionContainer {
+                versions: vec![version],
+            },
+            ..MinimalPackageSpec::default()
+        }
+    }
+
+    /// An unversioned `SkeletalMesh` reads typed: its head through the
+    /// schema, then a native tail with editor data stripped, zeroed bounds,
+    /// no materials, an empty skeleton and `bCooked` false.
     #[test]
-    fn a_truncated_unversioned_texture_reads_generic() {
-        let payload = hero_payload(&score_head(), &[]);
-        let spec = MinimalPackageSpec::default();
-        let (assets, warned, pkg) = read_class(spec, "Texture2D", vec![(payload, 0)]);
-        assert_eq!(generic_score(&assets[0]), 7);
-        assert_eq!(warned, 1);
-        assert!(pkg.1.resolve_bulk_for_export(0).unwrap().is_empty());
+    fn an_unversioned_skeletal_mesh_reads_typed() {
+        let strip = [crate::asset::wire::STRIP_FLAG_EDITOR_DATA, 0];
+        // Bounds (28), then the material count, the skeleton's three counts
+        // and bCooked, all zero (20).
+        let tail = [&strip[..], &[0; 28], &[0; 20]].concat();
+        let payload = [hero_payload(&score_head(), &[]), tail].concat();
+        let (assets, warned, pkg) = read_class(skeletal_spec(), "SkeletalMesh", vec![(payload, 0)]);
+        let Asset::SkeletalMesh(mesh) = &assets[0] else {
+            panic!("expected a skeletal mesh, got {:?}", assets[0]);
+        };
+        assert_eq!(score(&mesh.properties), 7);
+        assert!(!mesh.cooked);
+        assert_eq!(assets, pkg.1.payloads);
+        assert_eq!(warned, 0);
+    }
+
+    /// Every opened class whose native tail is cut short falls back to its
+    /// unversioned head's generic tree, with one warning, and no bulk
+    /// records.
+    #[test]
+    fn a_truncated_unversioned_export_reads_generic() {
+        let classes = [
+            (ue4_23_spec(), "StaticMesh"),
+            (MinimalPackageSpec::default(), "Texture2D"),
+            (skeletal_spec(), "SkeletalMesh"),
+        ];
+        for (spec, class) in classes {
+            let payload = hero_payload(&score_head(), &[]);
+            let (assets, warned, pkg) = read_class(spec, class, vec![(payload, 0)]);
+            assert_eq!(generic_score(&assets[0]), 7, "{class}");
+            assert_eq!(warned, 1, "{class}");
+            let records = pkg.1.resolve_bulk_for_export(0).unwrap();
+            assert!(records.is_empty(), "{class}");
+        }
     }
 
     /// A package whose one export is an `Array<Struct>` named

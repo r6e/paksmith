@@ -16,7 +16,7 @@ weighted average of its bones' current poses.
 On disk, a `USkeletalMesh` is structurally similar to a
 [`static-mesh.md`](static-mesh.md):
 
-1. **Tagged-property segment** with settings + the
+1. **Property segment** (tagged, or unversioned) with settings + the
    `Skeleton: ObjectProperty(USkeleton)` reference.
 2. **Cooked LOD payload** — `FStripDataFlags` + `ImportedBounds` +
    `SkeletalMaterials` + `ReferenceSkeleton`, then (for cooked
@@ -69,9 +69,10 @@ A versioned UE 5.5 (object 1013) mesh is refused as `UnsupportedFeature`
 (→ `Generic`) before any of its bytes are read. A UE5 bulk record whose data-resource entry has a
 non-zero cooked index is also refused as `UnsupportedFeature` (see
 [Paksmith implementation](#paksmith-implementation)).
-The skeletal-mesh reader is not opened to unversioned bodies yet, so a
-`USkeletalMesh` export in an unversioned-properties (`PKG_UnversionedProperties` +
-`.usmap`) package parses to `Asset::Generic`.
+In an unversioned-properties (`PKG_UnversionedProperties` + `.usmap`)
+package the reader takes the property segment through the `.usmap`
+schema, then reads the same fields; a failure there falls back to the
+generic walk.
 
 ## Versions
 
@@ -89,7 +90,7 @@ the change shape.
 
 ## Wire layout
 
-### Segment 1: tagged-property stream
+### Segment 1: property stream
 
 Common properties:
 
@@ -105,10 +106,15 @@ Common properties:
 | `bHasVertexColors` | `BoolProperty` | |
 | `EnablePerPolyCollision` | `BoolProperty` | |
 
+In an unversioned-properties package (`PKG_UnversionedProperties`) the
+segment is the schema-driven stream of
+[`../property/unversioned.md`](../property/unversioned.md), which has no
+`None` terminator: the object-GUID tail follows its last value.
+
 ### Segment 2: cooked LOD payload (after properties)
 
-`USkeletalMesh.Deserialize` reads these fields after the tagged-
-property stream. There is no `FSkeletalMeshRenderData` wrapper class
+`USkeletalMesh.Deserialize` reads these fields after the property
+stream. There is no `FSkeletalMeshRenderData` wrapper class
 at this oracle SHA — the LOD payload is inlined directly into
 `USkeletalMesh.Deserialize`.[^1]
 
@@ -541,7 +547,7 @@ read item 10 (the version-gated tail); the `blob_start + BuffersSize` seek in
 | 3 | `PositionVertexBuffer` | unconditional | reuses static-mesh position buffer wire shape |
 | 4 | `StaticMeshVertexBuffer` | unconditional | tangents + UVs; reuses static-mesh vertex buffer wire shape |
 | 5 | `FSkinWeightVertexBuffer` | unconditional | per-vertex bone indices + weights; see [`FSkinWeightVertexBuffer`](#fskinweightvertexbuffer) below |
-| 6 | `ColorVertexBuffer` | `bHasVertexColors` tagged property is `true` (NOT a wire field; default `false`) | segment-1 tagged property `GetOrDefault<bool>("bHasVertexColors")` drives this gate |
+| 6 | `ColorVertexBuffer` | `bHasVertexColors` property is `true` (NOT a wire field; default `false`) | segment-1 property `GetOrDefault<bool>("bHasVertexColors")` drives this gate |
 | 7 | `AdjacencyIndexBuffer` — `FMultisizeIndexContainer` | `FUE5ReleaseStreamObjectVersion` absent **or** `< RemovingTessellation(3)`, **and** `!IsClassDataStripped(CDSF_AdjacencyData=1)` | UE4 always lacks `FUE5ReleaseStreamObjectVersion`, so the first half is always true; the class-strip bit from item 1 gates it; read-and-discard |
 | 8 | `ClothVertexBuffer` | `HasClothData()` — any parsed section's `ClothMappingDataLODs` is non-empty | see cloth shape note below; paksmith defers cloth (skips) |
 | 9 | `FSkinWeightProfilesData` | **unconditional** | `i32` count (must be ≥ 0) + `count` map entries (`FName` → `FRuntimeSkinWeightProfileData`); `count == 0` is the cooked norm. paksmith reads only the count (negative → fault) and stops; a non-empty map body is NOT decoded — it sits inside the `BuffersSize` blob, so the `blob_start + BuffersSize` seek skips it along with the tail (item 10+). The profiles are override skin weights the glTF exporter never uses. **The count is the LAST value paksmith reads.** |
@@ -778,10 +784,11 @@ pre-`SplitModelAndRenderData` inline layout (UE 4.14-4.18; 4.13 is refused
 at the summary) and the
 `SerializeRenderItem_Legacy` layout (UE 4.19-4.23) are documented wire
 formats with oracle support, tracked for future implementation under
-issue #650. The skeletal-mesh reader is not opened to unversioned bodies
-yet, so a `USkeletalMesh` export in an unversioned-properties
-(`PKG_UnversionedProperties` + `.usmap`) package parses to
-`Asset::Generic`. The LOD loop, the `BuffersSize` seek, the
+issue #650. In an unversioned-properties package
+(`PKG_UnversionedProperties` + `.usmap`) the property segment is read
+through the `.usmap` schema and the rest as above; a read that fails
+there falls back to the generic walk, as a tagged one does. The LOD
+loop, the `BuffersSize` seek, the
 non-inlined bulk path (both payload decodes + availability-info skip), the
 post-loop tail, and the cursor-landing sentinel are all implemented. The bone-map
 LOD-local→global remap is consumed by the glTF exporter (PR6; see the
