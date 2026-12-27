@@ -120,13 +120,12 @@ fn class_dispatch_init() -> HashMap<&'static str, TypedReader> {
         TypedReader::tagged(crate::asset::exports::data_table::read_typed),
     );
 
-    // Phase 3e: UTexture2D. 3e-1 routes the class through dispatch and
-    // decodes segment 1 (tagged properties); segment 2
-    // (FTexturePlatformData) lands in 3e-2+. The typed reader collects
-    // no bulk-data records yet (per-mip records arrive in 3e-3).
+    // Phase 3e: UTexture2D. Its properties (tagged or unversioned), its
+    // FTexturePlatformData and its per-mip and virtual-texture bulk
+    // records.
     let _ = table.insert(
         "Texture2D",
-        TypedReader::tagged(crate::asset::exports::texture::texture2d::read_typed),
+        TypedReader::opened(crate::asset::exports::texture::texture2d::read_typed),
     );
 
     // #648: the three multidim texture classes. They share UTexture2D's
@@ -137,15 +136,15 @@ fn class_dispatch_init() -> HashMap<&'static str, TypedReader> {
     // of scope (pinned as a dispatch miss in the tests below).
     let _ = table.insert(
         "TextureCube",
-        TypedReader::tagged(crate::asset::exports::texture::texture2d::read_typed_cube),
+        TypedReader::opened(crate::asset::exports::texture::texture2d::read_typed_cube),
     );
     let _ = table.insert(
         "Texture2DArray",
-        TypedReader::tagged(crate::asset::exports::texture::texture2d::read_typed_array),
+        TypedReader::opened(crate::asset::exports::texture::texture2d::read_typed_array),
     );
     let _ = table.insert(
         "VolumeTexture",
-        TypedReader::tagged(crate::asset::exports::texture::texture2d::read_typed_volume),
+        TypedReader::opened(crate::asset::exports::texture::texture2d::read_typed_volume),
     );
 
     // Phase 3f: USoundWave. 3f-1 routes the class through dispatch and
@@ -229,14 +228,23 @@ mod tests {
     }
 
     #[test]
-    fn only_the_static_mesh_reader_reads_unversioned_bodies() {
+    fn only_the_mesh_and_texture_readers_read_unversioned_bodies() {
         let mut open: Vec<_> = class_dispatch_init()
             .into_iter()
             .filter(|(_, reader)| reader.unversioned)
             .map(|(name, _)| name)
             .collect();
         open.sort_unstable();
-        assert_eq!(open, ["StaticMesh"]);
+        assert_eq!(
+            open,
+            [
+                "StaticMesh",
+                "Texture2D",
+                "Texture2DArray",
+                "TextureCube",
+                "VolumeTexture",
+            ]
+        );
     }
 
     #[test]

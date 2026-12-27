@@ -1,14 +1,15 @@
 //! `UTexture2D` (and Phase-3e sibling) typed export readers.
 //!
 //! Wire-format reference: `docs/formats/texture/texture2d.md`. A
-//! `UTexture2D` export body is a standard `FPropertyTag` tagged-property
-//! stream, then the `UTexture` / `UTexture2D` binary entry (strip flags +
+//! `UTexture2D` export body is a property stream (tagged, or unversioned
+//! through a `.usmap` schema), then the `UTexture` / `UTexture2D` binary entry (strip flags +
 //! owner cooked/serialize flags), then the `FTexturePlatformData` blob
 //! carrying the cooked mip chain.
 //!
 //! Phase 3e lands incrementally:
 //! - **3e-1**: routes the `Texture2D` class through dispatch and
-//!   decodes **segment 1** (tagged properties).
+//!   decodes **segment 1** (tagged properties; unversioned ones since
+//!   #1081).
 //! - **3e-2** ([`texture2d::read_from_kind`]): the **full**
 //!   `FTexturePlatformData` header — the version-gated stripped-data
 //!   prefix, `SizeX`, `SizeY`, `PackedData`, `PixelFormat` (3e-2a), then
@@ -478,14 +479,14 @@ fn decoded_texture_to_rgba(decoded: DecodedTexture) -> DecodedTextureRgba {
 // promoted here (`pub(crate)`) so both this module and `export/texture.rs` share
 // a single implementation rather than parallel copies.
 
-/// The scalar (`array_index == 0`) tagged property named `name`, if present.
+/// The scalar (`array_index == 0`) property named `name`, if present.
 pub(crate) fn scalar_property<'a>(data: &'a Texture2DData, name: &str) -> Option<&'a Property> {
     data.properties
         .iter_properties()
         .find(|p| p.name() == name && p.array_index == 0)
 }
 
-/// Read a scalar `BoolProperty` named `name` from the texture's tagged
+/// Read a scalar `BoolProperty` named `name` from the texture's
 /// properties, if present.
 pub(crate) fn property_bool(data: &Texture2DData, name: &str) -> Option<bool> {
     scalar_property(data, name).and_then(|p| match p.value {

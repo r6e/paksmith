@@ -5,10 +5,10 @@
 //! `FTexturePlatformData.cs` @ `cf74fc32`). The export payload is three
 //! back-to-back sections:
 //!
-//! 1. **Tagged-property stream** — the standard None-terminated
-//!    `FPropertyTag` stream (`SRGB`, `CompressionSettings`, `Filter`,
-//!    `LODBias`, …), decoded by the existing
-//!    [`read_properties`](crate::asset::property::read_properties).
+//! 1. **Property stream** — the standard None-terminated `FPropertyTag`
+//!    stream (`SRGB`, `CompressionSettings`, `Filter`, `LODBias`, …),
+//!    decoded by [`read_properties`](crate::asset::property::read_properties),
+//!    or in an unversioned package the `.usmap`-schema stream.
 //! 2. **Segment-2 entry** — the `UTexture` / `UTexture2D` binary preamble:
 //!    two `FStripDataFlags` (the `UTexture`-base one gating editor bulk
 //!    data, then the `UTexture2D` one), owner `bCooked`, and (UE 5.3+)
@@ -19,7 +19,7 @@
 //!    mip chain.
 //!
 //! **3e-3 scope: segments 1–3 in full.** [`read_from_kind`] decodes the
-//! tagged-property stream, then the segment-2 entry
+//! property stream, then the segment-2 entry
 //! ([`read_segment2_entry`]): the strip flags, owner `bCooked` (asserted
 //! cooked — paksmith's domain), and the `bSerializeMipData` gate. It then
 //! consumes the `DeserializeCookedPlatformData` leading key
@@ -129,8 +129,8 @@ const CPU_COPY_FIXED_HEADER_BYTES: u64 = 14;
 /// tagged with the texture class family `kind`.
 ///
 /// `payload` is the export's `serial_size`-bounded byte slice. Decoded:
-/// segment 1 (tagged properties), the **segment-2 entry** (`UTexture` /
-/// subclass `FStripDataFlags` + owner `bCooked` + (2D only)
+/// segment 1 (tagged or unversioned properties), the **segment-2
+/// entry** (`UTexture` / subclass `FStripDataFlags` + owner `bCooked` + (2D only)
 /// `bSerializeMipData`), the **platform-data key**
 /// (`DeserializeCookedPlatformData`'s leading `pixelFormatName` `FName` +
 /// version-gated `skipOffset` `i64`/`i32`), the **full**
