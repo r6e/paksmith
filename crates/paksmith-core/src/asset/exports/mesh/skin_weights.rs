@@ -224,22 +224,14 @@ fn read_skin_weights_new<R: Read + ?Sized>(
     )?;
     // bUse16BitBoneIndex is ALWAYS present in the new branch
     // (IncreaseBoneIndexLimitPerChunk=4 < UnlimitedBoneInfluences=5).
-    let b_use_16bit_bone_index = if version_for(ANIM_OBJECT_VERSION_GUID)
+    let b_use_16bit_bone_index = version_for(ANIM_OBJECT_VERSION_GUID)
         .is_some_and(|v| v >= INCREASE_BONE_INDEX_LIMIT_PER_CHUNK)
-    {
-        read_bool32(r, asset_path, AssetWireField::SkinWeightPrecisionFlags)?
-    } else {
-        false
-    };
+        && read_bool32(r, asset_path, AssetWireField::SkinWeightPrecisionFlags)?;
     // bUse16BitBoneWeight is a UE5-only gate (IncreasedSkinWeightPrecision=90) —
     // ALWAYS false/absent for UE4.
-    let b_use_16bit_bone_weight = if version_for(UE5_MAIN_STREAM_OBJECT_VERSION_GUID)
+    let b_use_16bit_bone_weight = version_for(UE5_MAIN_STREAM_OBJECT_VERSION_GUID)
         .is_some_and(|v| v >= INCREASED_SKIN_WEIGHT_PRECISION)
-    {
-        read_bool32(r, asset_path, AssetWireField::SkinWeightPrecisionFlags)?
-    } else {
-        false
-    };
+        && read_bool32(r, asset_path, AssetWireField::SkinWeightPrecisionFlags)?;
     // Per-vertex influence width: bExtraBoneInfluences = maxBoneInfluences > 4,
     // then 8 vs 4 — NOT maxBoneInfluences (which would desync for 5/6/7).
     let num_skel = if max_bone_influences > 4 { 8 } else { 4 };

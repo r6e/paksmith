@@ -67,25 +67,15 @@ pub(crate) fn read_section<R: Read>(
     let enable_collision = crate::asset::wire::read_bool32(reader, asset_path, field)?;
     let cast_shadow = crate::asset::wire::read_bool32(reader, asset_path, field)?;
 
-    let force_opaque = if read::ue4_25_mesh_layout(ctx) {
-        crate::asset::wire::read_bool32(reader, asset_path, field)?
-    } else {
-        false
-    };
-    let visible_in_ray_tracing = if ctx.version.is_ue4_27_or_later() {
-        crate::asset::wire::read_bool32(reader, asset_path, field)?
-    } else {
-        false
-    };
+    let force_opaque = read::ue4_25_mesh_layout(ctx)
+        && crate::asset::wire::read_bool32(reader, asset_path, field)?;
+    let visible_in_ray_tracing = ctx.version.is_ue4_27_or_later()
+        && crate::asset::wire::read_bool32(reader, asset_path, field)?;
     // `bAffectDistanceFieldLighting` is gated on the *engine* version (UE 5.1+);
     // `ADD_SOFTOBJECTPATH_LIST` (1008) is a 5.1-era package-version anchor that
     // cleanly separates UE5.0 (1004) from UE5.1+ (>= 1008) — exact-boundary-approximate.
-    let affect_distance_field_lighting =
-        if ctx.version.ue5_at_least(VER_UE5_ADD_SOFTOBJECTPATH_LIST) {
-            crate::asset::wire::read_bool32(reader, asset_path, field)?
-        } else {
-            false
-        };
+    let affect_distance_field_lighting = ctx.version.ue5_at_least(VER_UE5_ADD_SOFTOBJECTPATH_LIST)
+        && crate::asset::wire::read_bool32(reader, asset_path, field)?;
 
     Ok(MeshSection {
         material_index,
