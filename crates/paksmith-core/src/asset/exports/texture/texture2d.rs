@@ -223,11 +223,8 @@ pub(crate) fn read_from_kind(
     // (3e-VT-b1) and its `Chunks` (3e-VT-b2), whose per-chunk `FByteBulkData`
     // payloads are appended to `bulk_records` (so the resolver's per-package
     // budget covers them) — keyed by export index alongside any mip records.
-    let is_virtual = if ctx.version.is_virtual_textures_or_later() {
-        read_owner_bool(&mut cur, asset_path, AssetWireField::TextureIsVirtual)?
-    } else {
-        false
-    };
+    let is_virtual = ctx.version.is_virtual_textures_or_later()
+        && read_owner_bool(&mut cur, asset_path, AssetWireField::TextureIsVirtual)?;
     let virtual_texture = if is_virtual {
         Some(Box::new(virtual_textures::read_from(
             &mut cur,
