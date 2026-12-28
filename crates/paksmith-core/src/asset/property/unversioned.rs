@@ -773,8 +773,17 @@ impl<'u> UsmapView<'u> {
 
     /// Give back what was charged since `mark`, before bytes a failed
     /// attempt read are read again; a refused charge's latch included.
-    pub(crate) fn rewind_values(&mut self, mark: usize) {
-        self.values_left = mark;
+    /// Returns the values the attempt left, for [`Self::retain_values`].
+    pub(crate) fn rewind_values(&mut self, mark: usize) -> usize {
+        std::mem::replace(&mut self.values_left, mark)
+    }
+
+    /// Keep at least a failed attempt's charge, `left` being what it left,
+    /// once the re-read is done, so the costlier of the two stays counted
+    /// as derived strings do. An attempt that spent the budget, or had a
+    /// charge refused, leaves later reads none.
+    pub(crate) fn retain_values(&mut self, left: usize) {
+        self.values_left = self.values_left.min(left);
     }
 
     /// Count `n` more values against the package's budget, before they
@@ -2351,10 +2360,23 @@ mod tests {
         let error = view.charge_values(4, "t").unwrap_err();
         assert!(is_budget_fault(&error, 5), "{error:?}");
         assert!(view.budget_spent());
-        view.rewind_values(mark);
+        assert_eq!(view.rewind_values(mark), 0);
         assert_eq!(view.values_mark(), 3);
         view.charge_values(3, "t").unwrap();
         assert!(view.budget_spent());
+    }
+
+    /// Retaining keeps the costlier of a re-read's charge and an
+    /// attempt's, whichever that is.
+    #[test]
+    fn a_view_retains_the_costlier_values_charge() {
+        let usmap = usmap_of(&[]);
+        let mut view = UsmapView::with_value_limit(&usmap, 5);
+        view.charge_values(3, "t").unwrap();
+        view.retain_values(4);
+        assert_eq!(view.values_mark(), 2);
+        view.retain_values(1);
+        assert_eq!(view.values_mark(), 1);
     }
 
     #[test]
