@@ -683,15 +683,8 @@ mod tests {
     // ===== mutant guards: property lookups respect name + array_index =====
 
     fn enum_prop(name: &str, array_index: i32, variant: &str) -> Property {
-        Property {
-            name: name.into(),
-            array_index,
-            guid: None,
-            value: PropertyValue::Enum {
-                type_name: "TextureCompressionSettings".into(),
-                value: variant.into(),
-            },
-        }
+        let compression = "TextureCompressionSettings";
+        crate::asset::property::test_utils::enum_prop(name, array_index, compression, variant)
     }
 
     #[test]
@@ -753,8 +746,8 @@ mod tests {
     #[test]
     fn has_enum_matches_fully_qualified_value() {
         // UE serializes namespaced/enum-class EnumProperty values as the
-        // FULLY-QUALIFIED FName `EnumType::Value`, and paksmith's own
-        // unversioned/`.usmap` decoder emits exactly that form. `has_enum` must
+        // FULLY-QUALIFIED FName `EnumType::Value` in a tagged body (an
+        // unversioned one holds the `.usmap`'s bare member). `has_enum` must
         // strip the `EnumType::` qualifier (mirroring CUE4Parse's
         // `SubstringAfter("::")`) before comparing, or normal maps cooked for
         // ASTC/ETC2 silently lose blue/Z reconstruction. A bare `==` compare

@@ -88,7 +88,7 @@ describes only the USoundWave-specific payload.
 **Streaming dispatch precedence** (per `USoundWave.cs` Deserialize):
 1. Default: `bStreaming = Ar.Versions["SoundWave.UseAudioStreaming"]` (version-table-driven).
 2. If the asset carries a tagged `bStreaming` BoolProperty: that value is used; `LoadingBehavior` is **NOT consulted**.
-3. Else if the asset carries a tagged `LoadingBehavior` NameProperty: `bStreaming = !loadingBehavior.IsNone && loadingBehavior.Text != "ESoundWaveLoadingBehavior::ForceInline"`. **Game-specific refinement:** on `EGame.GAME_Stray`, if the initial result is `true`, clamp further: `bStreaming = loadingBehavior.Text != "ESoundWaveLoadingBehavior::RetainOnLoad"`. (Other games may have similar refinements added in future oracle SHAs — implementations targeting a specific game SHOULD cross-check `USoundWave.cs` at the oracle version.)
+3. Else if the asset carries a `LoadingBehavior` property, an `EnumProperty` that CUE4Parse reads as an `FName` (`TryGetValue<FName>` takes a `NameProperty` too): `bStreaming = !loadingBehavior.IsNone && loadingBehavior.Text != "ESoundWaveLoadingBehavior::ForceInline"`. **Game-specific refinement:** on `EGame.GAME_Stray`, if the initial result is `true`, clamp further: `bStreaming = loadingBehavior.Text != "ESoundWaveLoadingBehavior::RetainOnLoad"`. (Other games may have similar refinements added in future oracle SHAs — implementations targeting a specific game SHOULD cross-check `USoundWave.cs` at the oracle version.)
 
 Steps 2 and 3 are mutually exclusive (`if`/`else if`), not sequential overrides — when both tags are present, `bStreaming` wins and `LoadingBehavior` is ignored.
 
@@ -110,7 +110,7 @@ Common tagged properties carried in the property stream (read via standard tagge
 | `SpokenText` | `StrProperty` | Subtitle text. |
 | `Subtitles` | `ArrayProperty<StructProperty(FSubtitleCue)>` | Time-coded subtitles. |
 | `bStreaming` | `BoolProperty` | Wins over `LoadingBehavior` if present (see Streaming dispatch). |
-| `LoadingBehavior` | `NameProperty` (`ESoundWaveLoadingBehavior`) | Fallback streaming-resolution input. |
+| `LoadingBehavior` | `EnumProperty` (`ESoundWaveLoadingBehavior`) | Fallback streaming-resolution input. A tagged body holds the qualified `ESoundWaveLoadingBehavior::<Member>`; CUE4Parse builds the same text for an unversioned one from the `.usmap` member. |
 | `Volume` | `FloatProperty` | Default playback volume. |
 | `Pitch` | `FloatProperty` | Default playback pitch. |
 | `AttenuationSettings` | `ObjectProperty` (`USoundAttenuation`) | 3D-spatialization reference. |
