@@ -134,11 +134,12 @@ pub enum Asset {
     /// A `UStaticMesh` export. Phase 3g. See [`StaticMeshData`];
     /// `GltfStaticMeshHandler` exports one that carries render data.
     StaticMesh(StaticMeshData),
-    /// A `USkeletalMesh` export. Phase 3h. Carries the segment-1 tagged
-    /// properties, the `USkeletalMesh.Deserialize` prefix (`ImportedBounds`,
-    /// material slot names, `bCooked`), and the reference skeleton (bone
-    /// hierarchy + bind pose), plus EVERY LOD's sections + bone arrays and
-    /// per-vertex skin geometry (vertex/index/skin-weight buffers) — inlined
+    /// A `USkeletalMesh` export. Phase 3h. Carries the segment-1
+    /// properties, tagged or unversioned, the `USkeletalMesh.Deserialize`
+    /// prefix (`ImportedBounds`, material slot names, `bCooked`), and the
+    /// reference skeleton (bone hierarchy + bind pose), plus EVERY LOD's
+    /// sections + bone arrays and per-vertex skin geometry
+    /// (vertex/index/skin-weight buffers) — inlined
     /// LODs decode in-stream, non-inlined (external `FByteBulkData`) LODs
     /// resolve their streamed blob through the bulk resolver (#650). A
     /// resolver-less parse of a non-inlined LOD with a non-empty
@@ -295,7 +296,7 @@ impl StaticMeshLod {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[non_exhaustive]
 pub struct SkeletalMeshData {
-    /// Segment-1 tagged properties.
+    /// Segment-1 properties, tagged or unversioned.
     pub properties: property::bag::PropertyBag,
     /// `bCooked` (`USkeletalMesh.Deserialize`).
     pub cooked: bool,
