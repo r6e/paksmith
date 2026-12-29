@@ -1499,8 +1499,9 @@ enum TypedAttempt {
 
 /// Export `e`'s typed read by `read` from `source`, under the context
 /// [`typed_export_ctx`] builds. Any other budget the generic re-parse
-/// charges again is the caller's to rewind, as the unversioned loop
-/// rewinds its value budget; one the re-parse does not touch, such as
+/// charges again is the caller's to rewind before it and, after it, to
+/// keep the costlier of the two charges, as the unversioned loop does
+/// with its value budget; one the re-parse does not touch, such as
 /// `bulk_reads`, stays charged.
 ///
 /// # Errors
@@ -1543,8 +1544,8 @@ fn read_typed_export(
 /// An export whose class's reader in `dispatch` is open to unversioned
 /// bodies reads typed first. A failure that does not end the read is
 /// logged, then the generic walk re-reads the export, warning again if it
-/// stops. The walk gets back the values the attempt's head walk charged,
-/// and the costlier of the two derived-string charges stays counted.
+/// stops. The walk gets back the values and derived strings the attempt
+/// charged, then the costlier of the two charges of each stays counted.
 fn read_unversioned_payloads(
     bytes: &[u8],
     exports: &ExportTable,
@@ -1573,7 +1574,9 @@ fn read_unversioned_payloads(
             asset_path,
         )?;
         let export_slice = carve_export_slice(bytes, export, asset_path)?;
-        let mut typed_end = None;
+        // A failed attempt's derived-string total and values left, for the
+        // re-walk to keep the costlier charge of each.
+        let mut attempt_charges = None;
         if let Some(read) = dispatch
             .get(&class_name)
             .and_then(TypedReader::unversioned_read)
@@ -1598,12 +1601,7 @@ fn read_unversioned_payloads(
                     continue;
                 }
                 TypedAttempt::FellBack { derived_end } => {
-                    // Sound only while an attempt charges no values beyond
-                    // the head walk the re-walk repeats; a reader charging
-                    // more must keep the costlier charge, as derived
-                    // strings do.
-                    view.rewind_values(values);
-                    typed_end = Some(derived_end);
+                    attempt_charges = Some((derived_end, view.rewind_values(values)));
                 }
             }
         } else {
@@ -1624,8 +1622,9 @@ fn read_unversioned_payloads(
             class_name: &class_name,
         }
         .read_root_properties(&mut export_cur, ctx, asset_path)?;
-        if let Some(end) = typed_end {
-            ctx.derived_strings.retain(end);
+        if let Some((derived_end, values_left)) = attempt_charges {
+            ctx.derived_strings.retain(derived_end);
+            view.retain_values(values_left);
         }
         payloads.push(super::Asset::Generic(PropertyBag::tree(props)));
     }
@@ -2130,6 +2129,24 @@ mod tests {
         Ok((Asset::Generic(PropertyBag::opaque(marker)), Vec::new()))
     }
 
+    /// Reads the head twice, charging its values twice, then fails at the
+    /// missing tail.
+    fn read_head_twice(
+        payload: &[u8],
+        source: &mut PropertySource<'_, '_>,
+        ctx: &AssetContext,
+        asset_path: &str,
+    ) -> crate::Result<(Asset, Vec<FByteBulkData>)> {
+        use byteorder::{LittleEndian, ReadBytesExt as _};
+        let mut cur = Cursor::new(payload);
+        for _ in 0..2 {
+            cur.set_position(0);
+            let _ = source.read_export_head(&mut cur, ctx, asset_path)?;
+        }
+        let _ = cur.read_u32::<LittleEndian>()?;
+        unreachable!("the hero payload has no tail");
+    }
+
     fn fail_to_allocate(
         _: &[u8],
         _: &mut PropertySource<'_, '_>,
@@ -2276,7 +2293,7 @@ mod tests {
     /// A failed typed attempt that charged more than the re-walk keeps its
     /// charge, so a later export's charge passes the budget.
     #[test]
-    fn a_failed_unversioned_typed_read_keeps_its_costlier_charge() {
+    fn a_failed_unversioned_typed_read_keeps_its_costlier_derived_string_charge() {
         let extra = 3;
         let failing = hero_payload(&path_head(), &[extra]);
         let pkg = hero_package(vec![(failing, 0), (hero_payload(&path_head(), &[]), 0)]);
@@ -2319,21 +2336,27 @@ mod tests {
         assert_eq!(warnings(&ctx), 2);
     }
 
-    /// A failed typed attempt's values are charged once, against what the
-    /// package has left: with a budget of two values, the first two
-    /// re-walks decode their `Score` and the third, refused in its
-    /// attempt and again in its re-walk, keeps none.
+    /// A failed typed attempt's values are charged once, the costlier of
+    /// the attempt's charge and its generic re-walk's staying counted, so
+    /// the third export's re-walk keeps no `Score`. With a budget of two,
+    /// an attempt that charges what its re-walk does leaves the third
+    /// refused in both. With four, an attempt that charges two values to
+    /// its re-walk's one spends the rest by the second export.
     #[test]
     fn a_failed_unversioned_typed_read_charges_its_values_once() {
         let pkg = hero_package(vec![(hero_payload(&score_head(), &[]), 0); 3]);
         let usmap = hero_usmap();
-        let mut view = UsmapView::with_value_limit(&usmap, 2);
-        let opened = TypedReader::opened(head_charge_marker);
-        let assets = read_hero_in(&pkg, &pkg.1.context(), &mut view, opened)
-            .unwrap()
-            .0;
-        assert_eq!(assets[..2], pkg.1.payloads[..2]);
-        assert_eq!(assets[2], Asset::Generic(PropertyBag::tree(Vec::new())));
+        let readers: [(usize, TypedReaderFn); 2] = [(2, head_charge_marker), (4, read_head_twice)];
+        for (limit, reader) in readers {
+            let mut view = UsmapView::with_value_limit(&usmap, limit);
+            let opened = TypedReader::opened(reader);
+            let assets = read_hero_in(&pkg, &pkg.1.context(), &mut view, opened)
+                .unwrap()
+                .0;
+            assert_eq!(assets[..2], pkg.1.payloads[..2], "limit {limit}");
+            let empty = Asset::Generic(PropertyBag::tree(Vec::new()));
+            assert_eq!(assets[2], empty, "limit {limit}");
+        }
     }
 
     /// An open reader's bulk records resolve under its export's index.
