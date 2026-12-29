@@ -7,7 +7,9 @@ use std::sync::Arc;
 
 use crate::asset::AssetContext;
 use crate::asset::property::Property;
-use crate::asset::property::unversioned::{UsmapView, read_unversioned_root};
+use crate::asset::property::unversioned::{
+    UsmapView, read_unversioned_fallback, read_unversioned_root,
+};
 
 /// How an export's property block is serialized, with what decoding it
 /// needs.
@@ -43,9 +45,8 @@ impl PropertySource<'_, '_> {
     ) -> crate::Result<Vec<Property>> {
         match self {
             Self::Tagged => {
-                let export_end = cur.get_ref().len() as u64;
                 super::read_class_serialization_control(cur, ctx, asset_path)?;
-                super::read_properties(cur, ctx, 0, export_end, asset_path)
+                super::read_properties(cur, ctx, 0, export_end(cur), asset_path)
             }
             Self::Unversioned { view, class_name } => {
                 let block = read_unversioned_root(cur, class_name, view, ctx, asset_path)?;
@@ -78,11 +79,40 @@ impl PropertySource<'_, '_> {
             }
         };
         if !ctx.class_default_object {
-            let export_end = cur.get_ref().len() as u64;
-            let _object_guid = super::read_object_guid_tail(cur, export_end, asset_path)?;
+            let _object_guid = super::read_object_guid_tail(cur, export_end(cur), asset_path)?;
         }
         Ok(props)
     }
+
+    /// Read an `FStructFallback` body of the struct `struct_name` that the
+    /// export's own fields hold past its head, in the export's encoding.
+    ///
+    /// Tagged: tags up to `None`, at depth 1. Unversioned: a header, then the
+    /// values of `struct_name`'s `.usmap` schema it marks; CUE4Parse reads
+    /// such a body unversioned whenever the package's properties are.
+    ///
+    /// # Errors
+    /// Whatever the tagged property reader returns, or
+    /// [`read_unversioned_fallback`]'s faults.
+    pub(crate) fn read_struct_fallback(
+        &mut self,
+        cur: &mut Cursor<&[u8]>,
+        struct_name: &Arc<str>,
+        ctx: &AssetContext,
+        asset_path: &str,
+    ) -> crate::Result<Vec<Property>> {
+        match self {
+            Self::Tagged => super::read_properties(cur, ctx, 1, export_end(cur), asset_path),
+            Self::Unversioned { view, .. } => {
+                read_unversioned_fallback(cur, struct_name, view, ctx, asset_path, 1)
+            }
+        }
+    }
+}
+
+/// The end of the export `cur` reads, which bounds its tagged reads.
+fn export_end(cur: &Cursor<&[u8]>) -> u64 {
+    cur.get_ref().len() as u64
 }
 
 #[cfg(test)]
@@ -206,6 +236,59 @@ mod tests {
         .read_export_head(&mut cur, &ctx, "x")
         .unwrap();
         assert_eq!((props.len(), cur.position()), (1, 26));
+    }
+
+    /// A struct-fallback body nested in an export reads as tags up to
+    /// `None` at depth 1, or as an unversioned header and values the
+    /// struct's own `.usmap` schema lays out; with no schema, a header
+    /// with values fails the read.
+    #[test]
+    fn struct_fallback_reads_each_arm() {
+        let ctx = make_ctx_with_version_and_names(522, None, &["None", "Score", "IntProperty"]);
+        let tagged = [&int_bodies()[0][..], &[0xEE; 4]].concat();
+        let mut cur = Cursor::new(tagged.as_slice());
+        let props = PropertySource::Tagged
+            .read_struct_fallback(&mut cur, &Arc::from("C"), &ctx, "x")
+            .unwrap();
+        assert_eq!(
+            (props[0].name(), &props[0].value, cur.position()),
+            ("Score", &PropertyValue::Int(7), tagged.len() as u64 - 4)
+        );
+        assert_eq!(props.len(), 1);
+
+        let usmap = one_int_usmap();
+        let mut view = UsmapView::new(&usmap);
+        let class_name = Arc::from("Other");
+        let mut source = PropertySource::Unversioned {
+            view: &mut view,
+            class_name: &class_name,
+        };
+        let bytes = one_int_body(&[0xEE; 4]);
+        let mut cur = Cursor::new(bytes.as_slice());
+        let props = source
+            .read_struct_fallback(&mut cur, &Arc::from("C"), &ctx, "x")
+            .unwrap();
+        assert_eq!(cur.position(), 6);
+        assert_eq!(props.len(), 1);
+        assert_eq!(
+            (props[0].name(), &props[0].value),
+            ("P", &PropertyValue::Int(42))
+        );
+
+        let mut cur = Cursor::new(bytes.as_slice());
+        let err = source
+            .read_struct_fallback(&mut cur, &Arc::from("Missing"), &ctx, "x")
+            .unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                crate::PaksmithError::AssetParse {
+                    fault: crate::error::AssetParseFault::UnversionedSchemaMissing { class_name },
+                    ..
+                } if class_name == "Missing"
+            ),
+            "{err:?}"
+        );
     }
 
     /// Typed readers get no partial tree: a walk stopped at a type the
