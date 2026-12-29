@@ -136,6 +136,13 @@ When `UE >= 5.4 && bCooked`:
 |-------|------|--------|------|-----------|
 | `PlatformCuePoints` | variable | — | `FStructFallback[]` (`SoundWaveCuePoint`) | Count-prefixed array of cue-point metadata. |
 
+Each element is a `SoundWaveCuePoint` property block in the package's
+property encoding, as CUE4Parse's `FStructFallback` reads it: tags up
+to `None`, or, where the package's properties are unversioned, a header
+then the values it marks, laid out by the `.usmap`'s
+`SoundWaveCuePoint` schema. A header that marks no values needs no
+schema.[^2]
+
 ### Segment 3: platform data (branched on `bStreaming`)
 
 #### Non-streaming path (`bStreaming == false`)
@@ -371,3 +378,4 @@ deliverable.
 ## References
 
 [^1]: `FabianFG/CUE4Parse/CUE4Parse/UE4/Assets/Exports/Sound/USoundWave.cs@cf74fc32fe1b40e9fd3440032508c5e1d50cf58d`, plus `FStreamedAudioPlatformData.cs` and `FStreamedAudioChunk.cs` in the same `Assets/Exports/Sound/` directory. `FFormatContainer.cs` is at `CUE4Parse/UE4/Objects/UObject/`.
+[^2]: `FabianFG/CUE4Parse/CUE4Parse/UE4/Assets/Objects/FStructFallback.cs@cf74fc32fe1b40e9fd3440032508c5e1d50cf58d` L25-32 (the unversioned and tagged reads), and `CUE4Parse/UE4/Assets/Exports/UObject.cs` at the same commit, L259-274 (`DeserializePropertiesUnversioned`: the header first, an early return when it has no values, then the mappings lookup).

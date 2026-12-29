@@ -4487,7 +4487,7 @@ pub enum AssetWireField {
     /// #643.
     PropertyTagFlags,
     /// The UE 5.4+ cooked `USoundWave` cue-point array (i32 count +
-    /// tagged struct bodies). #643.
+    /// struct bodies in the export's property encoding). #643.
     SoundWaveCuePoints,
     /// `FPropertyTag::PropertyGuid` — the 16-byte trailing GUID
     /// (present only when `HasPropertyGuid != 0`).

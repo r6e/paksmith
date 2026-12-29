@@ -381,6 +381,35 @@ pub(crate) fn read_unversioned_root(
     walk(cur, &header?, class_name, schema, view, ctx, asset_path, 0)
 }
 
+/// Read an `FStructFallback` body of the struct `struct_name` at `depth`.
+/// As CUE4Parse reads one unversioned (`UObject`'s
+/// `DeserializePropertiesUnversioned`), and as an export root reads, the
+/// header comes first: one with no values is an empty struct, schema or
+/// not; one with values is laid out by the struct's `.usmap` schema.
+///
+/// # Errors
+///
+/// [`AssetParseFault::UnversionedSchemaMissing`] when a header with values
+/// meets a `.usmap` with no schema for `struct_name`, and any fault, a
+/// stop included, of the header read or the walk.
+pub(crate) fn read_unversioned_fallback(
+    cur: &mut Cursor<&[u8]>,
+    struct_name: &Arc<str>,
+    view: &mut UsmapView<'_>,
+    ctx: &AssetContext,
+    asset_path: &str,
+    depth: usize,
+) -> crate::Result<Vec<Property>> {
+    let start = cur.position();
+    if !UnversionedHeader::read(cur, asset_path)?.has_values() {
+        check_depth(depth, asset_path)?;
+        return Ok(Vec::new());
+    }
+    cur.set_position(start);
+    let schema = view.class_properties(struct_name, asset_path)?;
+    read_unversioned_struct(cur, struct_name, schema, view, ctx, asset_path, depth)
+}
+
 /// Read a nested struct `struct_name` laid out by `schema`, at `depth`.
 /// A missing schema is an error before the header is read: the struct may
 /// have its own binary layout, whose bytes are no header.

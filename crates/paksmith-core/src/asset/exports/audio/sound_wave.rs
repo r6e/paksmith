@@ -24,7 +24,7 @@
 //! `DummyCompressionName` directly.)
 
 use std::io::Cursor;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use byteorder::{LittleEndian, ReadBytesExt};
 
@@ -34,8 +34,8 @@ use crate::asset::custom_version::{
 };
 use crate::asset::property::bag::PropertyBag;
 use crate::asset::property::primitives::{Property, PropertyValue};
+use crate::asset::property::read_fname_pair;
 use crate::asset::property::source::PropertySource;
-use crate::asset::property::{read_fname_pair, read_properties};
 use crate::asset::version::AssetVersion;
 use crate::asset::{
     Asset, AssetContext, FGuid, SoundWaveData, StreamedAudioChunk, StreamedAudioData,
@@ -48,6 +48,11 @@ use crate::error::{AssetParseFault, AssetWireField, BoundsUnit, PaksmithError};
 /// (Written as the bit-0 literal rather than `1 << 0`: a `<<`→`>>` mutant of
 /// the shift is equivalent at shift-0, so the literal avoids a dead mutant.)
 const SOUND_WAVE_COOKED_FLAG: u32 = 0b0000_0001;
+
+/// The struct each cue point's `FStructFallback` body is, as CUE4Parse
+/// names it. One allocation for every read, so the view's schema memo,
+/// keyed by allocation, resolves it once per package.
+static CUE_POINT_STRUCT: LazyLock<Arc<str>> = LazyLock::new(|| Arc::from("SoundWaveCuePoint"));
 
 /// Cap on the non-streaming `FFormatContainer` entry count (`numFormats`). A
 /// cooked `USoundWave` carries one format per target codec/platform — a handful
@@ -158,15 +163,15 @@ pub(crate) fn read_from(
     // platform data (#643). The oracle's gate is `Game >= UE5_4 &&
     // bCooked`; for VERSIONED packages the object-version proxy is
     // 1012 (`PROPERTY_TAG_COMPLETE_TYPE_NAME`, the version UE 5.4
-    // ships). Unversioned packages record no version and are refused
-    // at the summary (#985). Bodies are consumed for cursor
+    // ships). Packages with no recorded version are refused at the
+    // summary (#985). Bodies are consumed for cursor
     // correctness and discarded (no export surface for cues yet).
     if cooked
         && ctx
             .version
             .ue5_at_least(crate::asset::version::VER_UE5_PROPERTY_TAG_COMPLETE_TYPE_NAME)
     {
-        read_and_discard_cue_points(&mut cur, ctx, total_len, asset_path)?;
+        read_and_discard_cue_points(&mut cur, source, ctx, asset_path)?;
     }
 
     //
@@ -561,14 +566,14 @@ fn fault(asset_path: &str, fault: AssetParseFault) -> PaksmithError {
 }
 
 /// Consume the UE 5.4+ cooked cue-point array: `i32 count` +
-/// `count ×` tagged-property struct bodies (each None-terminated, no
-/// serialization-control pre-byte — struct fallbacks are `isStruct` in
-/// the oracle). Count is capped by [`MAX_COLLECTION_ELEMENTS`]; bodies
-/// are parsed for cursor correctness and discarded. #643.
-fn read_and_discard_cue_points<R: std::io::Read + std::io::Seek>(
-    cur: &mut R,
+/// `count ×` `SoundWaveCuePoint` struct-fallback bodies in the export's
+/// property encoding ([`PropertySource::read_struct_fallback`]). Count is
+/// capped by [`MAX_COLLECTION_ELEMENTS`]; bodies are parsed for cursor
+/// correctness and discarded. #643.
+fn read_and_discard_cue_points(
+    cur: &mut Cursor<&[u8]>,
+    source: &mut PropertySource<'_, '_>,
     ctx: &AssetContext,
-    total_len: u64,
     asset_path: &str,
 ) -> crate::Result<()> {
     let count = cur
@@ -597,9 +602,7 @@ fn read_and_discard_cue_points<R: std::io::Read + std::io::Seek>(
         });
     }
     for _ in 0..count {
-        // Struct-fallback body: tagged properties at depth 1 (nested
-        // budget), ending at its own None terminator.
-        let _ = read_properties(cur, ctx, 1, total_len, asset_path)?;
+        let _ = source.read_struct_fallback(cur, &CUE_POINT_STRUCT, ctx, asset_path)?;
     }
     Ok(())
 }
@@ -636,6 +639,7 @@ fn bounds(asset_path: &str, field: AssetWireField, value: i32, limit: i32) -> Pa
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::asset::property::read_properties;
 
     /// [`super::read_from`] over a tagged body.
     fn read_from(
@@ -668,18 +672,22 @@ mod tests {
         wire.extend_from_slice(&2i32.to_le_bytes());
         wire.extend_from_slice(&[0u8; 16]);
         wire.extend_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
-        let total = wire.len() as u64;
         let mut cur = std::io::Cursor::new(&wire[..]);
-        read_and_discard_cue_points(&mut cur, &ctx, total, "s.uasset").unwrap();
+        read_and_discard_cue_points(&mut cur, &mut PropertySource::Tagged, &ctx, "s.uasset")
+            .unwrap();
         let mut sentinel = [0u8; 4];
         cur.read_exact(&mut sentinel).unwrap();
         assert_eq!(sentinel, 0xDEAD_BEEFu32.to_le_bytes());
 
         // Negative count.
         let wire = (-1i32).to_le_bytes();
-        let err =
-            read_and_discard_cue_points(&mut std::io::Cursor::new(&wire[..]), &ctx, 4, "s.uasset")
-                .unwrap_err();
+        let err = read_and_discard_cue_points(
+            &mut std::io::Cursor::new(&wire[..]),
+            &mut PropertySource::Tagged,
+            &ctx,
+            "s.uasset",
+        )
+        .unwrap_err();
         assert!(matches!(
             err,
             PaksmithError::AssetParse {
@@ -694,9 +702,13 @@ mod tests {
         // Over-cap count fails before any body read.
         let too_many = i32::try_from(crate::asset::property::MAX_COLLECTION_ELEMENTS + 1).unwrap();
         let wire = too_many.to_le_bytes();
-        let err =
-            read_and_discard_cue_points(&mut std::io::Cursor::new(&wire[..]), &ctx, 4, "s.uasset")
-                .unwrap_err();
+        let err = read_and_discard_cue_points(
+            &mut std::io::Cursor::new(&wire[..]),
+            &mut PropertySource::Tagged,
+            &ctx,
+            "s.uasset",
+        )
+        .unwrap_err();
         assert!(matches!(
             err,
             PaksmithError::AssetParse {
@@ -712,7 +724,8 @@ mod tests {
         // an empty cue-point array consumes only its 4-byte count.
         let wire = 0i32.to_le_bytes();
         let mut cur = std::io::Cursor::new(&wire[..]);
-        read_and_discard_cue_points(&mut cur, &ctx, 4, "s.uasset").unwrap();
+        read_and_discard_cue_points(&mut cur, &mut PropertySource::Tagged, &ctx, "s.uasset")
+            .unwrap();
         assert_eq!(cur.position(), 4);
 
         // Boundary: count == MAX_COLLECTION_ELEMENTS is accepted (pins
@@ -725,8 +738,83 @@ mod tests {
         }
         let total = wire.len() as u64;
         let mut cur = std::io::Cursor::new(&wire[..]);
-        read_and_discard_cue_points(&mut cur, &ctx, total, "s.uasset").unwrap();
+        read_and_discard_cue_points(&mut cur, &mut PropertySource::Tagged, &ctx, "s.uasset")
+            .unwrap();
         assert_eq!(cur.position(), total, "all cap bodies consumed");
+    }
+
+    /// Read the cue-point array `elements` builds, then a sentinel, against
+    /// a `.usmap` whose one struct `struct_name` has one `Int32` slot.
+    /// Returns the read, where it left the cursor, and the wire's length
+    /// before the sentinel.
+    fn read_unversioned_cues(
+        struct_name: &str,
+        elements: &[&[u8]],
+    ) -> (crate::Result<()>, u64, u64) {
+        use crate::asset::mappings::MappedPropertyType;
+        use crate::asset::property::test_utils::{make_ctx_with_version, usmap_of};
+        use crate::asset::property::unversioned::UsmapView;
+
+        let ctx = make_ctx_with_version(522, Some(1012));
+        let schema = [("CuePointID", 0, MappedPropertyType::Int32)];
+        let usmap = usmap_of(&[(struct_name, &schema)]);
+        let count = i32::try_from(elements.len()).unwrap();
+        let mut wire = [&count.to_le_bytes()[..], &elements.concat()].concat();
+        let end = wire.len() as u64;
+        wire.extend_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        let mut source = PropertySource::Unversioned {
+            view: &mut UsmapView::new(&usmap),
+            class_name: &Arc::from("SoundWave"),
+        };
+        let mut cur = Cursor::new(&wire[..]);
+        let read = read_and_discard_cue_points(&mut cur, &mut source, &ctx, "s.uasset");
+        (read, cur.position(), end)
+    }
+
+    /// A cue point with a value: one fragment (skip 0, last, one value),
+    /// then the `Int32`.
+    const VALUED_CUE: &[u8] = &[0x00, 0x03, 5, 0, 0, 0];
+    /// A cue point whose header marks no values.
+    const EMPTY_CUE: &[u8] = &[0x00, 0x01];
+
+    /// Unversioned cue points (#1081) read through the source, each laid
+    /// out by the `.usmap`'s `SoundWaveCuePoint` schema, which one lookup
+    /// resolves for every element.
+    #[test]
+    fn unversioned_cue_points_read_through_the_source() {
+        #[cfg(feature = "__test_utils")]
+        let before = crate::asset::property::unversioned::class_schema_lookups();
+        let (read, position, end) =
+            read_unversioned_cues("SoundWaveCuePoint", &[VALUED_CUE, VALUED_CUE]);
+        read.unwrap();
+        assert_eq!(position, end);
+        #[cfg(feature = "__test_utils")]
+        assert_eq!(
+            crate::asset::property::unversioned::class_schema_lookups() - before,
+            1
+        );
+    }
+
+    /// Without a `SoundWaveCuePoint` schema, a cue point with values fails
+    /// the read, and ones whose headers mark none read empty, as CUE4Parse
+    /// reads them.
+    #[test]
+    fn unversioned_cue_points_need_a_schema_only_for_values() {
+        let (read, ..) = read_unversioned_cues("OtherStruct", &[VALUED_CUE]);
+        let err = read.unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                PaksmithError::AssetParse {
+                    fault: AssetParseFault::UnversionedSchemaMissing { class_name },
+                    ..
+                } if class_name == "SoundWaveCuePoint"
+            ),
+            "{err:?}"
+        );
+        let (read, position, end) = read_unversioned_cues("OtherStruct", &[EMPTY_CUE, EMPTY_CUE]);
+        read.unwrap();
+        assert_eq!(position, end);
     }
 
     use crate::asset::property::primitives::EnumValue;
