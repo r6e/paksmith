@@ -62,6 +62,8 @@ pub struct MapEntry {
 
 /// An enum property's value: the variant name the asset or the `.usmap`
 /// gives it, or the enum and ordinal when the `.usmap` has no name for it.
+/// A tagged body's name is qualified (`Enum::Member`), an unversioned
+/// one's the `.usmap`'s bare `Member`.
 ///
 /// Both forms render and serialize as one string, the unnamed ordinal as
 /// `"<enum>::<ordinal>"`, and a name equals the ordinal it spells. The
@@ -91,6 +93,16 @@ impl EnumValue {
             Self::Named(name) => Some(name),
             Self::Ordinal { .. } => None,
         }
+    }
+
+    /// The resolved variant name past its first `::`, as CUE4Parse's
+    /// `SubstringAfter("::")` reads an enum value, or `None` for an unnamed
+    /// ordinal. A tagged body holds the qualified `Enum::Member`, and an
+    /// unversioned one the `.usmap`'s bare `Member`, so both compare alike.
+    #[must_use]
+    pub(crate) fn member(&self) -> Option<&str> {
+        let name = self.name()?;
+        Some(name.split_once("::").map_or(name, |(_, member)| member))
     }
 }
 

@@ -433,10 +433,10 @@ fn read_capped_count(
 /// Resolve `bStreaming` per CUE4Parse `USoundWave.Deserialize`:
 /// 1. **Default** — `Ar.Versions["SoundWave.UseAudioStreaming"]`, whose stock
 ///    value is `Ar.Game >= GAME_UE4_25` ([`AssetVersion::is_ue4_25_or_later`]).
-/// 2. A tagged **`bStreaming`** `BoolProperty` **wins** (`LoadingBehavior` is
+/// 2. A **`bStreaming`** `BoolProperty` **wins** (`LoadingBehavior` is
 ///    then NOT consulted).
-/// 3. Else a tagged **`LoadingBehavior`** `NameProperty`: streaming unless the
-///    name is `None` or `ESoundWaveLoadingBehavior::ForceInline`.
+/// 3. Else a **`LoadingBehavior`** enum (or name): streaming unless it is
+///    `None` or `ForceInline` ([`loading_behavior_streams`]).
 ///
 /// Steps 2 and 3 are mutually exclusive. The per-game `OverrideUseAudioStreaming`
 /// refinement (and the `GAME_Stray` `RetainOnLoad` clamp) are Phase-5
@@ -446,11 +446,32 @@ fn resolve_streaming(properties: &[Property], version: AssetVersion) -> bool {
     if let Some(streaming) = bool_property(properties, "bStreaming") {
         return streaming;
     }
-    if let Some(loading_behavior) = name_property(properties, "LoadingBehavior") {
-        return loading_behavior != "None"
-            && loading_behavior != "ESoundWaveLoadingBehavior::ForceInline";
+    if let Some(streaming) =
+        scalar_property(properties, "LoadingBehavior").and_then(loading_behavior_streams)
+    {
+        return streaming;
     }
     version.is_ue4_25_or_later()
+}
+
+/// Whether a `LoadingBehavior` property streams. A name compares in full
+/// against `ESoundWaveLoadingBehavior::ForceInline`, as CUE4Parse's does; an
+/// enum by its [`EnumValue::member`]. An unnamed ordinal streams: CUE4Parse's
+/// `Enum::<n>` text is neither `None` nor `ForceInline`. `None` for a value
+/// that is neither a name nor an enum.
+///
+/// [`EnumValue::member`]: crate::asset::property::primitives::EnumValue::member
+fn loading_behavior_streams(property: &Property) -> Option<bool> {
+    let streams = |text: &str, force_inline: &str| text != "None" && text != force_inline;
+    match &property.value {
+        PropertyValue::Name(name) => Some(streams(name, "ESoundWaveLoadingBehavior::ForceInline")),
+        PropertyValue::Enum { value, .. } => Some(
+            value
+                .member()
+                .is_none_or(|member| streams(member, "ForceInline")),
+        ),
+        _ => None,
+    }
 }
 
 /// Consume (and discard) the `USoundWave` `DummyCompressionName` `FName` when
@@ -512,14 +533,6 @@ pub(crate) fn scalar_property<'a>(properties: &'a [Property], name: &str) -> Opt
 fn bool_property(properties: &[Property], name: &str) -> Option<bool> {
     scalar_property(properties, name).and_then(|p| match p.value {
         PropertyValue::Bool(b) => Some(b),
-        _ => None,
-    })
-}
-
-/// The resolved name of a scalar `NameProperty` named `name`, if present.
-fn name_property<'a>(properties: &'a [Property], name: &str) -> Option<&'a str> {
-    scalar_property(properties, name).and_then(|p| match &p.value {
-        PropertyValue::Name(n) => Some(n.as_ref()),
         _ => None,
     })
 }
@@ -716,8 +729,10 @@ mod tests {
         assert_eq!(cur.position(), total, "all cap bodies consumed");
     }
 
+    use crate::asset::property::primitives::EnumValue;
     use crate::asset::property::test_utils::{
         assert_derived_budget_exceeded,
+        enum_prop,
         make_ctx,
         make_ctx_with_version,
         make_ctx_with_version_and_names,
@@ -728,6 +743,7 @@ mod tests {
         // tail (bSerializeGuid = 0) the reader now consumes after the properties.
         write_object_end as none,
         write_suffixed_int_property,
+        write_tag_head,
     };
 
     // --- wire-byte builders (explicit so the fixture bytes are auditable
@@ -752,6 +768,21 @@ mod tests {
         buf.extend_from_slice(&0i32.to_le_bytes()); // ArrayIndex
         buf.push(0u8); // HasPropertyGuid
         write_fname(buf, value_idx, 0); // body: the name value
+    }
+
+    /// An `EnumProperty` tag: its enum's `FName` in the tag, then an 8-byte
+    /// `FName` body holding the member.
+    fn write_enum_property(
+        buf: &mut Vec<u8>,
+        name_idx: i32,
+        type_idx: i32,
+        enum_idx: i32,
+        member_idx: i32,
+    ) {
+        write_tag_head(buf, name_idx, type_idx, 8); // Size: one FName
+        write_fname(buf, enum_idx, 0); // EnumName
+        buf.push(0u8); // HasPropertyGuid
+        write_fname(buf, member_idx, 0); // body: the member
     }
 
     fn write_flags(buf: &mut Vec<u8>, flags: u32) {
@@ -944,6 +975,7 @@ mod tests {
             "NameProperty",
             "ESoundWaveLoadingBehavior::ForceInline",
             "ESoundWaveLoadingBehavior::PrimeOnLoad",
+            "ForceInline",
         ];
         let ctx = make_ctx(names);
         let resolve = |value_idx: i32| {
@@ -958,6 +990,56 @@ mod tests {
         assert!(resolve(4));
         // The literal "None" name → NOT streaming (IsNone; `||` would yield true).
         assert!(!resolve(0));
+        // A name compares in full, as CUE4Parse's does: a bare `ForceInline`
+        // name streams.
+        assert!(resolve(5));
+    }
+
+    #[test]
+    fn a_tagged_enum_loading_behavior_resolves_streaming() {
+        let ctx = make_ctx(&[
+            "None",
+            "LoadingBehavior",
+            "EnumProperty",
+            "ESoundWaveLoadingBehavior",
+            "ESoundWaveLoadingBehavior::ForceInline",
+        ]);
+        let mut props = Vec::new();
+        write_enum_property(&mut props, 1, 2, 3, 4);
+        none(&mut props);
+        // The UE5 default streams; a tagged `ForceInline` overrides it.
+        let ue5 = make_ctx_with_version(522, Some(1009)).version;
+        assert!(!resolve_streaming_from(&ctx, &props, ue5));
+    }
+
+    /// Whether a lone `LoadingBehavior` enum holding `value` streams at
+    /// `version`.
+    fn enum_loading_behavior_streams(value: EnumValue, version: AssetVersion) -> bool {
+        let property = enum_prop("LoadingBehavior", 0, "ESoundWaveLoadingBehavior", value);
+        resolve_streaming(&[property], version)
+    }
+
+    #[test]
+    fn an_enum_loading_behavior_resolves_streaming() {
+        // Each case's answer differs from its version's default (true from
+        // UE 4.25, false before), so a skipped enum shows.
+        let modern = make_ctx_with_version(522, Some(1009)).version;
+        let old = make_ctx_with_version(516, None).version;
+        // Tagged bodies hold the qualified name, unversioned ones the
+        // `.usmap`'s bare member.
+        for force_inline in ["ESoundWaveLoadingBehavior::ForceInline", "ForceInline"] {
+            assert!(!enum_loading_behavior_streams(force_inline.into(), modern));
+        }
+        for prime in ["ESoundWaveLoadingBehavior::PrimeOnLoad", "PrimeOnLoad"] {
+            assert!(enum_loading_behavior_streams(prime.into(), old));
+        }
+        // CUE4Parse names an ordinal it has no member for `Enum::<n>`,
+        // which is not `ForceInline`, so it streams.
+        let ordinal = EnumValue::Ordinal {
+            enum_name: "ESoundWaveLoadingBehavior".into(),
+            ordinal: 9,
+        };
+        assert!(enum_loading_behavior_streams(ordinal, old));
     }
 
     #[test]

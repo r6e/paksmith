@@ -495,24 +495,16 @@ pub(crate) fn property_bool(data: &Texture2DData, name: &str) -> Option<bool> {
     })
 }
 
-/// Whether the scalar enum property `name` resolves to `variant`.
+/// Whether the scalar enum property `name` resolves to `variant`, with
+/// or without its enum-type qualifier ([`EnumValue::member`]): both
+/// `"TC_Normalmap"` and `"TextureCompressionSettings::TC_Normalmap"` match
+/// `variant = "TC_Normalmap"`.
 ///
-/// UE serializes tagged `EnumProperty` values as the **fully-qualified** FName
-/// `EnumType::Value` for namespaced / enum-class enums, and paksmith's own
-/// unversioned/`.usmap` decoder emits the same qualified form. The `EnumType::`
-/// qualifier is stripped before comparison — mirroring CUE4Parse's
-/// `SubstringAfter("::")` — so both `"TC_Normalmap"` and
-/// `"TextureCompressionSettings::TC_Normalmap"` match `variant = "TC_Normalmap"`.
+/// [`EnumValue::member`]: crate::asset::property::primitives::EnumValue::member
 pub(crate) fn has_enum(data: &Texture2DData, name: &str, variant: &str) -> bool {
     scalar_property(data, name).is_some_and(|p| match &p.value {
         // An ordinal the `.usmap` has no name for matches no variant.
-        PropertyValue::Enum { value, .. } => value.name().is_some_and(|stored| {
-            // Strip up to and including the first `::` (the enum-type qualifier).
-            let bare = stored
-                .split_once("::")
-                .map_or(stored, |(_, variant_name)| variant_name);
-            bare == variant
-        }),
+        PropertyValue::Enum { value, .. } => value.member() == Some(variant),
         _ => false,
     })
 }
@@ -1321,15 +1313,8 @@ mod tests {
     }
 
     fn enum_prop(name: &str, array_index: i32, variant: &str) -> Property {
-        Property {
-            name: name.into(),
-            array_index,
-            guid: None,
-            value: PropertyValue::Enum {
-                type_name: "TextureCompressionSettings".into(),
-                value: variant.into(),
-            },
-        }
+        let compression = "TextureCompressionSettings";
+        crate::asset::property::test_utils::enum_prop(name, array_index, compression, variant)
     }
 
     #[test]

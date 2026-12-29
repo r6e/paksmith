@@ -240,6 +240,25 @@ pub fn write_suffixed_int_property(buf: &mut Vec<u8>, name_idx: i32, type_idx: i
     write_int_property_tag(buf, (name_idx, 1), type_idx, value);
 }
 
+/// An `EnumProperty` `name`, at `array_index`, of enum `type_name` holding
+/// `value`.
+pub fn enum_prop(
+    name: &str,
+    array_index: i32,
+    type_name: &str,
+    value: impl Into<crate::asset::property::primitives::EnumValue>,
+) -> crate::asset::property::Property {
+    crate::asset::property::Property {
+        name: name.into(),
+        array_index,
+        guid: None,
+        value: crate::asset::property::PropertyValue::Enum {
+            type_name: type_name.into(),
+            value: value.into(),
+        },
+    }
+}
+
 /// Append a legacy FPropertyTag's Name, Type, Size and `ArrayIndex` 0.
 pub fn write_tag_head(buf: &mut Vec<u8>, name_idx: i32, type_idx: i32, size: i32) {
     write_fname(buf, name_idx, 0);
