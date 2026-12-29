@@ -602,8 +602,9 @@ fn read_and_discard_cue_points(
             },
         });
     }
+    // Depth 1: each cue point is a struct nested under the export root.
     for _ in 0..count {
-        let _ = source.read_struct_fallback(cur, &CUE_POINT_STRUCT, ctx, asset_path)?;
+        let _ = source.read_struct_fallback(cur, &CUE_POINT_STRUCT, ctx, asset_path, 1)?;
     }
     Ok(())
 }

@@ -2377,18 +2377,6 @@ mod tests {
         }
     }
 
-    /// `DataTable`'s reader is not opened to unversioned bodies: one whose
-    /// head and row count would read typed reads generic, with no warning.
-    #[test]
-    fn a_production_unversioned_data_table_stays_generic() {
-        let payload = hero_payload(&score_head(), &[0]); // NumRows
-        let spec = MinimalPackageSpec::default();
-        let (assets, warned, pkg) = read_class(spec, "DataTable", vec![(payload, 0)]);
-        assert_eq!(generic_score(&assets[0]), 7);
-        assert_eq!(assets, pkg.1.payloads);
-        assert_eq!(warned, 0);
-    }
-
     /// `pkg`'s exports read again against `usmap` with the production
     /// dispatch, and the warnings the read logged.
     fn read_production((bytes, pkg): &(Vec<u8>, Package), usmap: &Usmap) -> (Vec<Asset>, u64) {
@@ -2651,22 +2639,43 @@ mod tests {
         assert_eq!(buffers[0].bytes, pkg.0[..buffer as usize]);
     }
 
+    /// Both DataTable classes read typed from an unversioned body: the head
+    /// through the schema, then an empty row map. The head has no
+    /// `RowStruct`, which warns once, as a tagged one does.
+    #[test]
+    fn unversioned_data_tables_read_typed() {
+        for class in ["DataTable", "CompositeDataTable"] {
+            let payload = hero_payload(&score_head(), &[0]);
+            let (assets, warned, pkg) =
+                read_class(MinimalPackageSpec::default(), class, vec![(payload, 0)]);
+            let Asset::DataTable(table) = &assets[0] else {
+                panic!("{class}: expected a data table, got {:?}", assets[0]);
+            };
+            assert_eq!(score(&table.class_properties), 7, "{class}");
+            assert!(table.rows.is_empty(), "{class}");
+            assert_eq!(assets, pkg.1.payloads, "{class}");
+            assert_eq!(warned, 1, "{class}");
+        }
+    }
+
     /// Every opened class whose native tail is cut short falls back to its
-    /// unversioned head's generic tree, with one warning, and no bulk
-    /// records.
+    /// unversioned head's generic tree, with one warning (a data table's
+    /// missing `RowStruct` adds one), and no bulk records.
     #[test]
     fn a_truncated_unversioned_export_reads_generic() {
         let classes = [
-            (ue4_23_spec(), "StaticMesh"),
-            (MinimalPackageSpec::default(), "Texture2D"),
-            (skeletal_spec(), "SkeletalMesh"),
-            (MinimalPackageSpec::default(), "SoundWave"),
+            (ue4_23_spec(), "StaticMesh", 1),
+            (MinimalPackageSpec::default(), "Texture2D", 1),
+            (skeletal_spec(), "SkeletalMesh", 1),
+            (MinimalPackageSpec::default(), "SoundWave", 1),
+            (MinimalPackageSpec::default(), "DataTable", 2),
+            (MinimalPackageSpec::default(), "CompositeDataTable", 2),
         ];
-        for (spec, class) in classes {
+        for (spec, class, warnings) in classes {
             let payload = hero_payload(&score_head(), &[]);
             let (assets, warned, pkg) = read_class(spec, class, vec![(payload, 0)]);
             assert_eq!(generic_score(&assets[0]), 7, "{class}");
-            assert_eq!(warned, 1, "{class}");
+            assert_eq!(warned, warnings, "{class}");
             let records = pkg.1.resolve_bulk_for_export(0).unwrap();
             assert!(records.is_empty(), "{class}");
         }

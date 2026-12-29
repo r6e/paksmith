@@ -1,6 +1,6 @@
 # DataTable (`UDataTable`)
 
-> Row-oriented data container — each row is a tagged-property body
+> Row-oriented data container — each row is a property body
 > keyed by `FName`, with the per-row schema given by the table's
 > `RowStruct` reference. Common for game databases (item lists,
 > ability tables, dialogue tables).
@@ -15,13 +15,15 @@
    (`"Weapon_Sword"`, `"Ability_Fireball"`); values are heap-
    allocated instances of the row struct.
 
-On disk, after the standard tagged-property segment, the table
-serializes its rows as a custom blob: an `i32` row count followed
-by `(FName key, tagged-property-stream value)` pairs. The
-"tagged-property-stream value" is the row's `RowStruct` instance
-serialized as a tagged-property sequence terminated by `"None"` —
-the same per-property byte structure documented in
-[`../property/tagged.md`](../property/tagged.md).
+On disk, after the standard property segment, the table serializes
+its rows as a custom blob: an `i32` row count followed by
+`(FName key, row body)` pairs. The row body is the row's `RowStruct`
+instance serialized as an `FStructFallback`, in the package's property
+encoding: a tagged-property sequence terminated by `"None"` (per
+[`../property/tagged.md`](../property/tagged.md)), or, in an
+unversioned-properties package, an unversioned header and the values
+it marks, laid out by the row struct's `.usmap` schema with no
+terminator (per [`../property/unversioned.md`](../property/unversioned.md)).
 
 This is one of the highest-priority extraction targets in the
 corpus because DataTables are how game studios ship configurable
@@ -45,16 +47,19 @@ dispatch to `Asset::DataTable`), and the CSV / JSON export handlers
 (`export/data_table.rs`, registered in `HandlerRegistry::all_default_handlers`)
 landed in 3d Tasks 3–5.
 
-The data-table reader is not opened to unversioned bodies yet, so a `UDataTable`
-export in an **unversioned** (`PKG_UnversionedProperties` + `.usmap`)
-package parses to `Asset::Generic` (the schema deserializer) rather than
-`Asset::DataTable`.
+In an **unversioned** (`PKG_UnversionedProperties` + `.usmap`) package
+the class-level properties are read through the `.usmap` schema, and
+each row body, an `FStructFallback` of the row struct, through the
+schema of the struct `RowStruct` names: an unversioned header, then the
+values it marks. A row with values whose struct the `.usmap` doesn't
+carry fails the read, which falls back to `Asset::Generic`, as a
+failed tagged read does.
 
 ## Versions
 
 | UE version range | Wire-format change | Source |
 |------------------|---------------------|--------|
-| UE 4.0+ | `UDataTable` + custom row serialization introduced. Per-row tagged-property bodies use the standard property-iteration. | `FabianFG/CUE4Parse/CUE4Parse/UE4/Assets/Exports/Engine/UDataTable.cs@cf74fc32fe1b40e9fd3440032508c5e1d50cf58d`[^1] |
+| UE 4.0+ | `UDataTable` + custom row serialization introduced. Per-row bodies use the standard property read, tagged or unversioned. | `FabianFG/CUE4Parse/CUE4Parse/UE4/Assets/Exports/Engine/UDataTable.cs@cf74fc32fe1b40e9fd3440032508c5e1d50cf58d`[^1] |
 | UE 4.21+ | `bStripFromClientBuilds` / `bStripFromDedicatedServerBuilds` strip flags added as tagged properties; affect cooked-content variant inclusion. No wire-format break in the row-iteration segment. | Same[^1] |
 
 The wire format has been stable since UE 4.0. The strip-flag
@@ -63,11 +68,12 @@ row-iteration shape.
 
 ## Wire layout
 
-### Segment 1: tagged-property stream
+### Segment 1: class properties
 
 `UDataTable` calls `base.Deserialize()` first — the standard
-tagged-property iteration reads the class properties and terminates
-at `"None"`. Common properties:
+property read: a tagged-property iteration terminated at `"None"`,
+or an unversioned header and values in an unversioned-properties
+package. Common properties:
 
 | Property name | Type | Semantics |
 |---------------|------|-----------|
@@ -90,14 +96,14 @@ as a custom non-tagged blob:
 | field | size | endian | type | semantics |
 |-------|------|--------|------|-----------|
 | `NumRows` | 4 | LE | `i32` | Number of rows that follow. |
-| `Rows` | variable | — | `(FName key, tagged-property stream)[]` | Per-row pairs; length is `NumRows`. |
+| `Rows` | variable | — | `(FName key, row body)[]` | Per-row pairs; length is `NumRows`. |
 
 Per-row pair:
 
 | field | size | endian | type | semantics |
 |-------|------|--------|------|-----------|
 | `RowName` | 8 | LE | `FName` | Row's identifier (e.g. `"Weapon_Sword"`). Resolved via the package's name table — see [`../primitive/fname.md`](../primitive/fname.md) for the `(index: u32, number: u32)` wire layout. |
-| `RowBody` | variable | — | tagged-property stream | The row's struct fields serialized exactly as a `StructProperty` body would be. Terminated by the `"None"` tag. Per-property byte structure per [`../property/tagged.md`](../property/tagged.md). |
+| `RowBody` | variable | — | `FStructFallback` | The row's struct fields. Tagged: serialized exactly as a `StructProperty` body would be, terminated by the `"None"` tag, per [`../property/tagged.md`](../property/tagged.md). Unversioned: an unversioned header, then the values it marks in the row struct's `.usmap` schema order, no terminator, per [`../property/unversioned.md`](../property/unversioned.md). |
 
 The structural elegance: each row is essentially a recursive
 `StructProperty` body without the outer tag, since
@@ -209,12 +215,19 @@ strip-flag property values are still present in segment 1; segment
 ### RowStruct resolution failure
 
 If `RowStruct` resolves to an Import the reader doesn't have a
-schema for, the row bodies are still parseable — the tagged-property
+schema for, tagged row bodies are still parseable — the tagged-property
 iteration is self-describing. The consumer just doesn't know the
 row struct's intended shape; fields surface with their wire names
 and types but without semantic context (no "this is an item-damage
 value" mapping). Recover gracefully by emitting the row map with
 `RowName → property_bag` entries.
+
+Unversioned row bodies are not self-describing: without the row
+struct's `.usmap` schema a row with values can't be decoded or even
+measured, so the rest of the row blob is unreadable. Paksmith fails the
+typed read and the export falls back to the generic class-property
+walk, with no rows. CUE4Parse reads no rows when `RowStruct` is
+absent.
 
 ### Custom-serialized row structs
 
@@ -247,10 +260,12 @@ composite merging happens at runtime, not on disk.[^1]
 - Per-row `RowName` is `FName`, bounded by the containing
   `.uasset`'s name-table size (see
   [`../primitive/fname.md`](../primitive/fname.md)).
-- Per-row body is a tagged-property stream, bounded by the standard
+- Per-row body is a property body, bounded by the standard
   property-system limits (FString length, tag count per body,
   recursion depth — see
-  [`../property/tagged.md`](../property/tagged.md)).
+  [`../property/tagged.md`](../property/tagged.md)); an unversioned one
+  also counts one value against the package's value budget (see
+  [`../property/unversioned.md`](../property/unversioned.md)).
 - Total segment-2 size: bounded only by the containing `.uasset`'s
   export-table `serial_size` for this export.
 
@@ -274,7 +289,8 @@ composite merging happens at runtime, not on disk.[^1]
   garbage bytes or panic on `usize` cast.
 - **Row-body stopping position MUST advance the cursor:** Each row
   iteration MUST advance the read cursor by exactly the body's
-  serialized length (up to and including the `"None"` terminator).
+  serialized length (up to and including the `"None"` terminator, or
+  the last value an unversioned header marks).
   A parser that fails to advance — e.g., one that decodes
   properties into a structure but doesn't track byte position —
   will mis-parse the next row's `RowName`. This is the same class
@@ -350,4 +366,4 @@ capability.
 
 ## References
 
-[^1]: `FabianFG/CUE4Parse/CUE4Parse/UE4/Assets/Exports/Engine/UDataTable.cs@cf74fc32fe1b40e9fd3440032508c5e1d50cf58d` — primary oracle. Covers the row-serialization shape, strip-flag handling, and the `UCompositeDataTable` subclass. The implementation reads `NumRows` as `Ar.Read<int>()` (i32), then iterates `NumRows` times reading `(FName key, FStructFallback row body)` pairs where `FStructFallback` runs the standard tagged-property iteration until the `"None"` terminator.
+[^1]: `FabianFG/CUE4Parse/CUE4Parse/UE4/Assets/Exports/Engine/UDataTable.cs@cf74fc32fe1b40e9fd3440032508c5e1d50cf58d` — primary oracle. Covers the row-serialization shape, strip-flag handling, and the `UCompositeDataTable` subclass. The implementation reads `NumRows` as `Ar.Read<int>()` (i32), then iterates `NumRows` times reading `(FName key, FStructFallback row body)` pairs. `FStructFallback` (`CUE4Parse/UE4/Assets/Objects/FStructFallback.cs`, same commit, L25-32) runs the standard tagged-property iteration until the `"None"` terminator, or, when the archive has unversioned properties, reads the body unversioned against the row struct's schema.

@@ -107,8 +107,9 @@ pub(crate) use wire::write_bool32;
 pub enum Asset {
     /// The universal fallback: a single export's parsed property bag.
     Generic(property::bag::PropertyBag),
-    /// A `UDataTable` export: a row-keyed table whose rows share a
-    /// `RowStruct` schema. Phase 3d. The `data_table::read_from` parser
+    /// A `UDataTable` export, from a package with tagged or unversioned
+    /// properties: a row-keyed table whose rows share a `RowStruct`
+    /// schema. Phase 3d. The `data_table::read_from` parser
     /// fills this in; `DataTableCsvHandler` / `DataTableJsonHandler`
     /// export it.
     DataTable(DataTableData),
@@ -504,8 +505,8 @@ pub struct DataTableData {
     pub row_struct: String,
     /// One entry per table row, in wire order.
     pub rows: Vec<DataTableRow>,
-    /// Class-level tagged properties (the `RowStruct` `ObjectProperty`,
-    /// the strip flags `bStripFromClientBuilds` /
+    /// Class-level properties, tagged or unversioned (the `RowStruct`
+    /// `ObjectProperty`, the strip flags `bStripFromClientBuilds` /
     /// `bStripFromDedicatedServerBuilds`, `bIgnoreExtraFields`,
     /// `bIgnoreMissingFields`, …). `DataTableJsonHandler` round-trips
     /// these into its output so JSON consumers keep the strip-flag state
@@ -532,14 +533,15 @@ impl DataTableData {
     }
 }
 
-/// A single `UDataTable` row: a `RowName` plus the row's
-/// tagged-property body (decoded against the shared `RowStruct`).
+/// A single `UDataTable` row: a `RowName` plus the row's property body,
+/// tagged or unversioned (an unversioned one decoded against the `.usmap`
+/// schema of the struct `RowStruct` names).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[non_exhaustive]
 pub struct DataTableRow {
     /// The row's `RowName` (resolved from the package name table).
     pub name: String,
-    /// The row body's decoded tagged properties, in wire order.
+    /// The row body's decoded properties, in wire order.
     pub properties: Vec<property::primitives::Property>,
 }
 
