@@ -3,10 +3,10 @@
 //! Wire-format reference: `docs/formats/audio/sound-wave.md` (oracle
 //! `FabianFG/CUE4Parse` `USoundWave.cs`). The export payload is, in order:
 //!
-//! 1. **`USoundBase` tagged properties** — the standard None-terminated
-//!    `FPropertyTag` stream carrying the audio settings (sample rate, channel
-//!    count, duration, loop / attenuation metadata), decoded by the existing
-//!    [`read_properties`](crate::asset::property::read_properties).
+//! 1. **`USoundBase` properties** — the audio settings (sample rate, channel
+//!    count, duration, loop / attenuation metadata), a tagged `FPropertyTag`
+//!    stream or an unversioned block a `.usmap` schema lays out, read
+//!    through the export's property source.
 //! 2. **USoundWave binary header** — `Flags` (with `bCooked` in bit 0), a
 //!    version-conditional `DummyCompressionName`, optional UE 5.4+ cue points,
 //!    then the platform-data segment (`FFormatContainer` non-streaming or
@@ -44,11 +44,11 @@ pub struct AudioInfo {
     /// Human-readable codec label. `"Vorbis (Ogg)"` for OGG; the raw
     /// codec string (uppercased) for all other codecs.
     pub codec_label: String,
-    /// Channel count from the `NumChannels` tagged property, or `None`
-    /// when the property is absent.
+    /// Channel count from the `NumChannels` property, tagged or
+    /// unversioned, or `None` when the property is absent.
     pub channels: Option<u16>,
-    /// Duration in seconds from the `Duration` tagged property, or `None`
-    /// when the property is absent.
+    /// Duration in seconds from the `Duration` property, tagged or
+    /// unversioned, or `None` when the property is absent.
     pub duration_secs: Option<f32>,
     /// Whether the codec is decodable in-app via [`decode_audio_to_pcm`].
     /// `true` for PCM, ADPCM, and OGG (Vorbis); `false` for everything
@@ -68,7 +68,7 @@ pub struct AudioInfo {
 ///
 /// This function is **pure and does no I/O**. The `codec_label` and `playable`
 /// flag are derived from the export's active codec; the `channels` and
-/// `duration_secs` fields are read from the segment-1 tagged-property bag.
+/// `duration_secs` fields are read from the segment-1 property bag.
 pub fn classify_audio(package: &Package) -> Option<AudioInfo> {
     let (export_idx, data) = package
         .payloads
@@ -97,7 +97,7 @@ pub fn classify_audio(package: &Package) -> Option<AudioInfo> {
 }
 
 /// Read `NumChannels` (Int → `u16`) and `Duration` (Float) from the
-/// segment-1 tagged-property bag. Both are `Option` — an absent property
+/// segment-1 property bag. Both are `Option` — an absent property
 /// yields `None` without error.
 fn read_sound_metadata(data: &SoundWaveData) -> (Option<u16>, Option<f32>) {
     let PropertyBag::Tree { properties } = &data.properties else {

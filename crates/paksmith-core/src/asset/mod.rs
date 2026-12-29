@@ -120,15 +120,15 @@ pub enum Asset {
     /// ([`Texture2DData::mips`]) and, for a virtual texture,
     /// [`Texture2DData::virtual_texture`]; `PngHandler` exports it.
     Texture2D(Texture2DData),
-    /// A `USoundWave` export. Phase 3f. It carries the `USoundBase`
-    /// tagged-property segment (audio settings) plus the resolved `cooked` /
-    /// `streaming` bits from the binary header; the header parse also consumes
-    /// the version-conditional `DummyCompressionName`. As of 3f-4 both cooked
-    /// platform-data branches parse into [`SoundWaveData`] — the non-streaming
-    /// `FFormatContainer` (per-codec buffers) and the streaming
-    /// `FStreamedAudioPlatformData` chunks — each with the `CompressedDataGuid`.
-    /// (UE 5.4+ cooked cue points are consumed and discarded for versioned
-    /// packages as of #643.) The audio
+    /// A `USoundWave` export, from a package with tagged or unversioned
+    /// properties. Phase 3f. It carries the `USoundBase` properties (audio
+    /// settings) plus the resolved `cooked` / `streaming` bits from the
+    /// binary header; the header parse also consumes the version-conditional
+    /// `DummyCompressionName`. As of 3f-4 both cooked platform-data branches
+    /// parse into [`SoundWaveData`] — the non-streaming `FFormatContainer`
+    /// (per-codec buffers) and the streaming `FStreamedAudioPlatformData`
+    /// chunks — each with the `CompressedDataGuid`. (UE 5.4+ cooked cue
+    /// points are consumed and discarded as of #643.) The audio
     /// `FormatHandler`s (OGG/Opus passthrough, WAV) export it.
     SoundWave(SoundWaveData),
     /// A `UStaticMesh` export. Phase 3g. See [`StaticMeshData`];
@@ -546,9 +546,9 @@ pub struct DataTableRow {
 /// Parsed contents of a `USoundWave` export.
 ///
 /// Phase 3f. Produced by `audio::sound_wave::read_from`; consumed by the
-/// audio `FormatHandler`s. This carries the `USoundBase`
-/// tagged-property segment (audio settings: sample rate, channel count,
-/// duration, loop/attenuation metadata) plus the resolved `cooked` /
+/// audio `FormatHandler`s. This carries the `USoundBase` properties, tagged
+/// or unversioned (audio settings: sample rate, channel count, duration,
+/// loop/attenuation metadata), plus the resolved `cooked` /
 /// `streaming` bits from the USoundWave binary header. The header parse also
 /// consumes the version-conditional `DummyCompressionName` (a discarded
 /// `FName`). As of 3f-3 the non-streaming cooked branch (`!streaming`) parses
@@ -570,7 +570,8 @@ pub struct DataTableRow {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[non_exhaustive]
 pub struct SoundWaveData {
-    /// The `USoundBase` tagged-property segment (audio settings), in wire order.
+    /// The `USoundBase` properties, tagged or unversioned (audio settings),
+    /// in wire order.
     pub properties: property::bag::PropertyBag,
     /// `bCooked` — extracted from `Flags & CookedFlag` (bit 0) of the
     /// USoundWave binary header (3f-2). Cooked assets carry compressed

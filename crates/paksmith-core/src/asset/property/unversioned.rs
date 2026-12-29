@@ -91,8 +91,8 @@ pub fn max_fragments_per_header() -> usize {
 }
 
 /// Maximum values one package's unversioned reads decode: properties at
-/// any depth plus collection elements, a map entry counting as two, and
-/// text format arguments. A zero-masked value costs as little as one
+/// any depth plus collection elements, a map entry counting as two, text
+/// format arguments, and struct-fallback bodies. A zero-masked value costs as little as one
 /// header bit, and a package holds many exports, so without this budget
 /// a package could build hundreds of millions of them.
 const MAX_UNVERSIONED_VALUES_PER_PACKAGE: usize = 1 << 24;
@@ -385,13 +385,17 @@ pub(crate) fn read_unversioned_root(
 /// As CUE4Parse reads one unversioned (`UObject`'s
 /// `DeserializePropertiesUnversioned`), and as an export root reads, the
 /// header comes first: one with no values is an empty struct, schema or
-/// not; one with values is laid out by the struct's `.usmap` schema.
+/// not; one with values is laid out by the struct's `.usmap` schema. The
+/// body counts one value against the package's budget, as a collection
+/// element does, so an empty one is not free.
 ///
 /// # Errors
 ///
-/// [`AssetParseFault::UnversionedSchemaMissing`] when a header with values
-/// meets a `.usmap` with no schema for `struct_name`, and any fault, a
-/// stop included, of the header read or the walk.
+/// [`AssetParseFault::UnversionedValueBudgetExceeded`] when the budget has
+/// no value left for the body, [`AssetParseFault::UnversionedSchemaMissing`]
+/// when a header with values meets a `.usmap` with no schema for
+/// `struct_name`, and any fault, a stop included, of the header read or the
+/// walk.
 pub(crate) fn read_unversioned_fallback(
     cur: &mut Cursor<&[u8]>,
     struct_name: &Arc<str>,
@@ -400,6 +404,7 @@ pub(crate) fn read_unversioned_fallback(
     asset_path: &str,
     depth: usize,
 ) -> crate::Result<Vec<Property>> {
+    view.charge_values(1, asset_path)?;
     let start = cur.position();
     if !UnversionedHeader::read(cur, asset_path)?.has_values() {
         check_depth(depth, asset_path)?;

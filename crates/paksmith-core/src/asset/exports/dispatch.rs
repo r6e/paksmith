@@ -147,13 +147,13 @@ fn class_dispatch_init() -> HashMap<&'static str, TypedReader> {
         TypedReader::opened(crate::asset::exports::texture::texture2d::read_typed_volume),
     );
 
-    // Phase 3f: USoundWave. 3f-1 routes the class through dispatch and
-    // captures segment 1 (the USoundBase tagged-property settings); the
-    // binary header (Flags + per-codec audio buffers) lands in 3f-2+. The
-    // typed reader collects no bulk-data records yet.
+    // Phase 3f: USoundWave. Parses its properties (tagged or unversioned),
+    // the object-GUID tail, the binary header, the UE 5.4+ cooked cue points
+    // (through the property source) and the platform data, whose per-codec
+    // buffers or streamed chunks are its bulk records.
     let _ = table.insert(
         "SoundWave",
-        TypedReader::tagged(crate::asset::exports::audio::sound_wave::read_typed),
+        TypedReader::opened(crate::asset::exports::audio::sound_wave::read_typed),
     );
 
     // Phase 3g: UStaticMesh. Parses segment 1 (tagged or unversioned
@@ -226,7 +226,7 @@ mod tests {
     }
 
     #[test]
-    fn only_the_mesh_and_texture_readers_read_unversioned_bodies() {
+    fn the_opened_readers_are_exactly_these() {
         let mut open: Vec<_> = class_dispatch_init()
             .into_iter()
             .filter(|(_, reader)| reader.unversioned)
@@ -237,6 +237,7 @@ mod tests {
             open,
             [
                 "SkeletalMesh",
+                "SoundWave",
                 "StaticMesh",
                 "Texture2D",
                 "Texture2DArray",
