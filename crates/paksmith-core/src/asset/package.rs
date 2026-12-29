@@ -2606,6 +2606,51 @@ mod tests {
         assert_eq!(warned, 0);
     }
 
+    /// An unversioned `SoundWave` reads typed: its head through the schema,
+    /// where a zero-masked `bStreaming` reads `false`, then inline platform
+    /// data whose one buffer's bulk record resolves.
+    #[test]
+    fn an_unversioned_sound_wave_reads_typed_with_its_buffer() {
+        use crate::asset::mappings::MappedPropertyType as MT;
+        use crate::asset::property::PropertyValue;
+        let slots = [("Score", 0, MT::Int32), ("bStreaming", 1, MT::Bool)];
+        let usmap = usmap_of(&[("SoundWave", &slots)]);
+        // Two values, `bStreaming` zero-masked (`0x0580`, mask `0b10`).
+        let head = [&[0x80, 0x05, 0x02][..], &7i32.to_le_bytes()].concat();
+        let buffer = 16u32;
+        let tail = [
+            &1u32.to_le_bytes()[..],   // Flags: cooked
+            &1i32.to_le_bytes(),       // one format
+            &CLASS_NAME.to_le_bytes(), // the format key: any name will do
+            &0i32.to_le_bytes(),
+            &0x0001_0001u32.to_le_bytes(), // bulk flags
+            &buffer.to_le_bytes(),         // ElementCount
+            &buffer.to_le_bytes(),         // SizeOnDisk
+            &0i64.to_le_bytes(),           // OffsetInFile
+            &[0; 16],                      // CompressedDataGuid
+        ]
+        .concat();
+        let payload = [hero_payload(&head, &[]), tail].concat();
+        let pkg = class_package("SoundWave", usmap.clone(), vec![(payload, 0)]);
+        let (assets, warned) = read_production(&pkg, &usmap);
+        let Asset::SoundWave(sound) = &assets[0] else {
+            panic!("expected a sound wave, got {:?}", assets[0]);
+        };
+        let properties = sound.properties.as_tree().expect("tree");
+        let values: Vec<_> = properties.iter().map(|p| (p.name(), &p.value)).collect();
+        let expected = [
+            ("Score", &PropertyValue::Int(7)),
+            ("bStreaming", &PropertyValue::Bool(false)),
+        ];
+        assert_eq!(values, expected);
+        assert!(sound.cooked && !sound.streaming);
+        assert_eq!(assets, pkg.1.payloads);
+        assert_eq!(warned, 0);
+        let buffers = pkg.1.resolve_bulk_for_export(0).unwrap();
+        assert_eq!(buffers.len(), 1);
+        assert_eq!(buffers[0].bytes, pkg.0[..buffer as usize]);
+    }
+
     /// Every opened class whose native tail is cut short falls back to its
     /// unversioned head's generic tree, with one warning, and no bulk
     /// records.
@@ -2615,6 +2660,7 @@ mod tests {
             (ue4_23_spec(), "StaticMesh"),
             (MinimalPackageSpec::default(), "Texture2D"),
             (skeletal_spec(), "SkeletalMesh"),
+            (MinimalPackageSpec::default(), "SoundWave"),
         ];
         for (spec, class) in classes {
             let payload = hero_payload(&score_head(), &[]);

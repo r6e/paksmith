@@ -12,8 +12,10 @@ and any other audio playable through the audio engine. On disk a
 `USoundWave` carries:
 
 1. **Audio settings** — sample rate, channel count, duration, loop
-   metadata, attenuation curves — as tagged properties (see
-   [`../property/tagged.md`](../property/tagged.md)). These are
+   metadata, attenuation curves — as properties: tagged (see
+   [`../property/tagged.md`](../property/tagged.md)), or unversioned
+   under a `.usmap` schema (see
+   [`../property/unversioned.md`](../property/unversioned.md)). These are
    deserialized by `USoundBase::Deserialize` (the parent class) before
    any USoundWave-specific binary follows.
 2. **Compressed audio buffers** — one or more `FByteBulkData` records
@@ -29,13 +31,12 @@ The cooker picks the codec per target platform at cook time. A single
 
 Whether the asset streams (chunks on demand) or loads inline is
 resolved at deserialization time from a combination of the version
-table and the tagged `bStreaming` / `LoadingBehavior` properties —
+table and the `bStreaming` / `LoadingBehavior` properties —
 not from a standalone wire field.
 
 **Document status: complete.** Wire format documented in full for
-the three-segment `USoundWave` export body: the tagged-property
-stream (inherited from `USoundBase`; common audio settings
-catalogued), the USoundWave-specific binary header
+the three-segment `USoundWave` export body: the property block
+(inherited from `USoundBase`; common audio settings catalogued), the USoundWave-specific binary header
 (`Flags` + version-conditional `DummyCompressionName`), the
 optional UE 5.4+ `PlatformCuePoints`, and the platform-data
 segment branched on the resolved `bStreaming` value (with both
@@ -46,8 +47,8 @@ can choose to mirror or skip it. Per-codec wire formats live in
 [`audio-codecs.md`](audio-codecs.md).
 
 **Paksmith parser status: `partial`.** The full USoundWave binary
-header is parsed (Phase 3f): the tagged-property segment, the `Flags` /
-`bCooked`, the `DummyCompressionName`, and every platform-data branch —
+header is parsed (Phase 3f): the property segment (tagged or
+unversioned), the `Flags` / `bCooked`, the `DummyCompressionName`, and every platform-data branch —
 non-streaming `FFormatContainer` (cooked) / `RawData` (non-cooked), the
 streaming `FStreamedAudioPlatformData`, each with the
 `CompressedDataGuid`, plus the streaming-flip retry. Export of the codec
@@ -80,23 +81,23 @@ buffer passthrough with a codec-appropriate extension. An actual Opus
 ## Wire layout
 
 The USoundWave-specific binary begins immediately after `base.Deserialize`
-(the tagged-property segment owned by `USoundBase`). The following
+(the property segment owned by `USoundBase`). The following
 describes only the USoundWave-specific payload.
 
 ### Streaming resolution
 
 **Streaming dispatch precedence** (per `USoundWave.cs` Deserialize):
 1. Default: `bStreaming = Ar.Versions["SoundWave.UseAudioStreaming"]` (version-table-driven).
-2. If the asset carries a tagged `bStreaming` BoolProperty: that value is used; `LoadingBehavior` is **NOT consulted**.
+2. If the asset carries a `bStreaming` BoolProperty: that value is used; `LoadingBehavior` is **NOT consulted**. An unversioned body's zero-masked `bStreaming` counts as carried, `false`.
 3. Else if the asset carries a `LoadingBehavior` property, an `EnumProperty` that CUE4Parse reads as an `FName` (`TryGetValue<FName>` takes a `NameProperty` too): `bStreaming = !loadingBehavior.IsNone && loadingBehavior.Text != "ESoundWaveLoadingBehavior::ForceInline"`. **Game-specific refinement:** on `EGame.GAME_Stray`, if the initial result is `true`, clamp further: `bStreaming = loadingBehavior.Text != "ESoundWaveLoadingBehavior::RetainOnLoad"`. (Other games may have similar refinements added in future oracle SHAs — implementations targeting a specific game SHOULD cross-check `USoundWave.cs` at the oracle version.)
 
 Steps 2 and 3 are mutually exclusive (`if`/`else if`), not sequential overrides — when both tags are present, `bStreaming` wins and `LoadingBehavior` is ignored.
 
 The resolved `bStreaming` value gates the downstream serialization branch.
 
-### Segment 1a: USoundWave tagged properties (from `USoundBase`)
+### Segment 1a: USoundWave properties (from `USoundBase`)
 
-Common tagged properties carried in the property stream (read via standard tagged-property iteration before the binary header):
+Common properties carried in the property block (tagged or unversioned), read before the binary header. An unversioned body's zero-masked slot is carried at its type's default, as CUE4Parse's `ReadType.ZERO` reads it:
 
 | Property name | Type | Semantics |
 |---------------|------|-----------|
@@ -116,7 +117,7 @@ Common tagged properties carried in the property stream (read via standard tagge
 | `AttenuationSettings` | `ObjectProperty` (`USoundAttenuation`) | 3D-spatialization reference. |
 | `ModulationSettings` | `StructProperty(FSoundModulationDefaultSettings)` | UE 4.26+. |
 
-These are surfaced by the standard tagged-property reader (see [`../property/tagged.md`](../property/tagged.md)) and consumed by `USoundWave.Deserialize` via `TryGetValue` lookups — they are NOT enumerated in the binary `Deserialize` body itself.
+These are surfaced by the property reader (see [`../property/tagged.md`](../property/tagged.md) and [`../property/unversioned.md`](../property/unversioned.md)) and consumed by `USoundWave.Deserialize` via `TryGetValue` lookups — they are NOT enumerated in the binary `Deserialize` body itself.
 
 ### Segment 1b: USoundWave binary header
 
@@ -255,7 +256,7 @@ all available codec entries for user selection is a later deliverable.
 ### Editor-only metadata
 
 In editor builds, additional fields (raw PCM source, import settings,
-waveform thumbnail) appear in the tagged-property segment.
+waveform thumbnail) appear in the property segment.
 Cooked content (paksmith's target) has these stripped.
 
 ## Caps & limits
@@ -361,9 +362,13 @@ decoders) + `crates/paksmith-core/src/export/vorbis.rs` (Vorbis decode via
 `symphonia`).
 
 **Status:** `partial`. The full USoundWave binary header is parsed
-(tagged properties, `Flags` / `bCooked`, `DummyCompressionName`, all
-platform-data branches with `CompressedDataGuid`, the streaming-flip
-retry). `OggHandler` / `WavHandler` passthrough-export the `"OGG"` /
+(properties, `Flags` / `bCooked`, `DummyCompressionName`, the UE 5.4+
+cue points, all platform-data branches with `CompressedDataGuid`, the
+streaming-flip retry). In an unversioned-properties package
+(`PKG_UnversionedProperties` + `.usmap`) the properties and cue points
+are read through the `.usmap` schema and the rest as in a tagged one; a
+read that fails there falls back to the generic walk, as a tagged one
+does. `OggHandler` / `WavHandler` passthrough-export the `"OGG"` /
 `"PCM"` / `"ADPCM"` buffers (complete standard containers → playable
 `.ogg` / `.wav`), `WavHandler` decodes both ADPCM variants — IMA/DVI
 (`0x0011`) and Microsoft (`0x0002`) — to a 16-bit PCM WAV, and

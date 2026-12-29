@@ -3,7 +3,8 @@
 //! Wire-format reference: `docs/formats/audio/sound-wave.md` (oracle
 //! `FabianFG/CUE4Parse` `USoundWave.cs`). See the module docs ([`super`]).
 //!
-//! **3f-1** captured segment 1a (the `USoundBase` tagged-property stream).
+//! **3f-1** captured segment 1a (the `USoundBase` tagged-property stream;
+//! unversioned ones since #1081).
 //! **3f-2** added the start of the binary header: it resolves `bStreaming`,
 //! reads the `Flags` `u32`, and extracts `bCooked` (bit 0). **3f** consumes the
 //! version-conditional `DummyCompressionName` (a discarded `FName`). **3f-3**
@@ -17,7 +18,7 @@
 //! non-cooked `RawData` path (a single `FByteBulkData` + `CompressedDataGuid`),
 //! completing the platform-data matrix — so every `(streaming, cooked)` combo
 //! is a real read and the retry now covers every combo. (UE 5.4+ cue points are
-//! consumed and discarded for versioned packages as of #643 — previously they needed
+//! consumed and discarded as of #643 — previously they needed
 //! object version 1012, above the then-1011
 //! `FPropertyTag` ceiling
 //! — so platform data follows
@@ -144,7 +145,7 @@ pub(crate) fn read_from(
     // the USoundWave class-specific fields.
     let properties = source.read_export_head(&mut cur, ctx, asset_path)?;
 
-    // `bStreaming` is resolved from the version-table default + the tagged
+    // `bStreaming` is resolved from the version-table default + the
     // properties — no binary read — and is evaluated BEFORE `Flags` per the
     // oracle's Deserialize order.
     let streaming = resolve_streaming(&properties, ctx.version);
@@ -161,10 +162,10 @@ pub(crate) fn read_from(
     // UE 5.4+ cooked: the cue-point array (`FStructFallback[]` keyed
     // "SoundWaveCuePoint") sits between `DummyCompressionName` and the
     // platform data (#643). The oracle's gate is `Game >= UE5_4 &&
-    // bCooked`; for VERSIONED packages the object-version proxy is
-    // 1012 (`PROPERTY_TAG_COMPLETE_TYPE_NAME`, the version UE 5.4
-    // ships). Packages with no recorded version are refused at the
-    // summary (#985). Bodies are consumed for cursor
+    // bCooked`; its object-version proxy is 1012
+    // (`PROPERTY_TAG_COMPLETE_TYPE_NAME`, the version UE 5.4 ships), for
+    // tagged and unversioned properties alike. Packages with no recorded
+    // version are refused at the summary (#985). Bodies are consumed for cursor
     // correctness and discarded (no export surface for cues yet).
     if cooked
         && ctx
@@ -527,7 +528,7 @@ fn maybe_skip_dummy_compression_name(
     Ok(())
 }
 
-/// The scalar (`array_index == 0`) tagged property named `name`, if present.
+/// The scalar (`array_index == 0`) property named `name`, if present.
 pub(crate) fn scalar_property<'a>(properties: &'a [Property], name: &str) -> Option<&'a Property> {
     properties
         .iter()
@@ -743,33 +744,56 @@ mod tests {
         assert_eq!(cur.position(), total, "all cap bodies consumed");
     }
 
+    /// The class the unversioned tests read.
+    static SOUND_WAVE: LazyLock<Arc<str>> = LazyLock::new(|| Arc::from("SoundWave"));
+
+    /// An unversioned source for a `SoundWave` export, over `view`.
+    fn sound_wave_source<'s, 'u>(
+        view: &'s mut crate::asset::property::unversioned::UsmapView<'u>,
+    ) -> PropertySource<'s, 'u> {
+        PropertySource::Unversioned {
+            view,
+            class_name: &SOUND_WAVE,
+        }
+    }
+
+    /// A `SoundWaveCuePoint` schema: one `Int32` slot.
+    fn cue_schema() -> [crate::asset::property::test_utils::SlotOf<'static>; 1] {
+        use crate::asset::mappings::MappedPropertyType;
+        [("CuePointID", 0, MappedPropertyType::Int32)]
+    }
+
     /// Read the cue-point array `elements` builds, then a sentinel, against
-    /// a `.usmap` whose one struct `struct_name` has one `Int32` slot.
-    /// Returns the read, where it left the cursor, and the wire's length
-    /// before the sentinel.
+    /// a `.usmap` whose one struct `struct_name` has [`cue_schema`], with
+    /// `limit` values to spend. Returns the read, where it left the cursor,
+    /// and the wire's length before the sentinel.
     fn read_unversioned_cues(
         struct_name: &str,
         elements: &[&[u8]],
+        limit: usize,
     ) -> (crate::Result<()>, u64, u64) {
-        use crate::asset::mappings::MappedPropertyType;
         use crate::asset::property::test_utils::{make_ctx_with_version, usmap_of};
         use crate::asset::property::unversioned::UsmapView;
 
         let ctx = make_ctx_with_version(522, Some(1012));
-        let schema = [("CuePointID", 0, MappedPropertyType::Int32)];
-        let usmap = usmap_of(&[(struct_name, &schema)]);
+        let usmap = usmap_of(&[(struct_name, &cue_schema())]);
         let count = i32::try_from(elements.len()).unwrap();
         let mut wire = [&count.to_le_bytes()[..], &elements.concat()].concat();
         let end = wire.len() as u64;
         wire.extend_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
-        let mut source = PropertySource::Unversioned {
-            view: &mut UsmapView::new(&usmap),
-            class_name: &Arc::from("SoundWave"),
-        };
+        let mut view = UsmapView::with_value_limit(&usmap, limit);
         let mut cur = Cursor::new(&wire[..]);
-        let read = read_and_discard_cue_points(&mut cur, &mut source, &ctx, "s.uasset");
+        let read = read_and_discard_cue_points(
+            &mut cur,
+            &mut sound_wave_source(&mut view),
+            &ctx,
+            "s.uasset",
+        );
         (read, cur.position(), end)
     }
+
+    /// Enough values for every cue-point test but the budget's own.
+    const CUE_VALUES: usize = 64;
 
     /// A cue point with a value: one fragment (skip 0, last, one value),
     /// then the `Int32`.
@@ -785,7 +809,7 @@ mod tests {
         #[cfg(feature = "__test_utils")]
         let before = crate::asset::property::unversioned::class_schema_lookups();
         let (read, position, end) =
-            read_unversioned_cues("SoundWaveCuePoint", &[VALUED_CUE, VALUED_CUE]);
+            read_unversioned_cues("SoundWaveCuePoint", &[VALUED_CUE, VALUED_CUE], CUE_VALUES);
         read.unwrap();
         assert_eq!(position, end);
         #[cfg(feature = "__test_utils")]
@@ -800,7 +824,7 @@ mod tests {
     /// reads them.
     #[test]
     fn unversioned_cue_points_need_a_schema_only_for_values() {
-        let (read, ..) = read_unversioned_cues("OtherStruct", &[VALUED_CUE]);
+        let (read, ..) = read_unversioned_cues("OtherStruct", &[VALUED_CUE], CUE_VALUES);
         let err = read.unwrap_err();
         assert!(
             matches!(
@@ -812,9 +836,32 @@ mod tests {
             ),
             "{err:?}"
         );
-        let (read, position, end) = read_unversioned_cues("OtherStruct", &[EMPTY_CUE, EMPTY_CUE]);
+        let (read, position, end) =
+            read_unversioned_cues("OtherStruct", &[EMPTY_CUE, EMPTY_CUE], CUE_VALUES);
         read.unwrap();
         assert_eq!(position, end);
+    }
+
+    /// Each unversioned cue point costs at least one value, as a collection
+    /// element does, so empty ones still spend the package's budget.
+    #[test]
+    fn an_empty_unversioned_cue_point_costs_one_value() {
+        let cues = [EMPTY_CUE, EMPTY_CUE];
+        let (read, position, end) = read_unversioned_cues("SoundWaveCuePoint", &cues, 2);
+        read.unwrap();
+        assert_eq!(position, end);
+        let (read, ..) = read_unversioned_cues("SoundWaveCuePoint", &cues, 1);
+        let err = read.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                PaksmithError::AssetParse {
+                    fault: AssetParseFault::UnversionedValueBudgetExceeded { limit: 1 },
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
     }
 
     use crate::asset::property::primitives::EnumValue;
@@ -1128,6 +1175,80 @@ mod tests {
             ordinal: 9,
         };
         assert!(enum_loading_behavior_streams(ordinal, old));
+    }
+
+    /// The `.usmap` of the unversioned `SoundWave` tests: `bStreaming` at
+    /// slot 0 and `LoadingBehavior` at slot 1, whose enum names ordinal 0
+    /// `ForceInline` and 1 `Inherited`, and a [`cue_schema`]
+    /// `SoundWaveCuePoint`.
+    fn sound_wave_usmap() -> crate::asset::mappings::Usmap {
+        use crate::asset::mappings::{EnumStorage, MappedPropertyType as MT, Usmap};
+        use crate::asset::property::test_utils::usmap_of;
+        use std::collections::HashMap;
+
+        let behavior = MT::Enum {
+            enum_name: Arc::from("ESoundWaveLoadingBehavior"),
+            underlying: EnumStorage::UInt8,
+        };
+        let slots = [
+            ("bStreaming", 0, MT::Bool),
+            ("LoadingBehavior", 1, behavior),
+        ];
+        let schemas =
+            usmap_of(&[("SoundWave", &slots), ("SoundWaveCuePoint", &cue_schema())]).schemas;
+        let members = HashMap::from([(0, Arc::from("ForceInline")), (1, Arc::from("Inherited"))]);
+        let enums = HashMap::from([(Arc::from("ESoundWaveLoadingBehavior"), members)]);
+        Usmap::from_parts(schemas, enums).unwrap()
+    }
+
+    /// `head`'s properties, an unversioned block under [`sound_wave_usmap`].
+    fn unversioned_head(head: &[u8]) -> Vec<Property> {
+        use crate::asset::property::unversioned::UsmapView;
+        let usmap = sound_wave_usmap();
+        sound_wave_source(&mut UsmapView::new(&usmap))
+            .read_root_properties(&mut Cursor::new(head), &make_ctx(&["None"]), "s")
+            .unwrap()
+    }
+
+    /// Zero-masked streaming properties resolve as the defaults CUE4Parse
+    /// reads for them (`ReadType.ZERO`). Each answer differs from its
+    /// version's default, and from the answer with the slot omitted.
+    #[test]
+    fn zero_masked_streaming_properties_resolve_as_their_defaults() {
+        let modern = make_ctx_with_version(522, Some(1009)).version;
+        // Two values, `bStreaming` zero-masked (`0x0580`, mask `0b01`), then
+        // `LoadingBehavior` = 1, `Inherited`: `false` wins over a member
+        // that streams.
+        let streaming_and_inherited = unversioned_head(&[0x80, 0x05, 0x01, 1]);
+        assert!(!resolve_streaming(&streaming_and_inherited, modern));
+        // `LoadingBehavior` alone (skip 1, one value, zero-masked: `0x0381`,
+        // mask `1`) reads the `.usmap`'s ordinal-0 member, `ForceInline`,
+        // which does not stream; an unnamed ordinal would.
+        let force_inline = unversioned_head(&[0x81, 0x03, 0x01]);
+        assert!(!resolve_streaming(&force_inline, modern));
+    }
+
+    /// A UE 5.4+ cooked unversioned body reads end to end through
+    /// `read_from`: its head through the schema, its cue points as
+    /// unversioned `SoundWaveCuePoint` structs, then its platform data.
+    #[test]
+    fn a_cooked_ue5_4_unversioned_body_reads_its_cue_points() {
+        use crate::asset::property::unversioned::UsmapView;
+        let ctx = make_ctx_with_version(522, Some(1012));
+        // `bStreaming` zero-masked, then a zero object-GUID flag.
+        let mut bytes = vec![0x80, 0x03, 0x01, 0, 0, 0, 0];
+        write_flags(&mut bytes, 0x1);
+        bytes.extend_from_slice(&1i32.to_le_bytes());
+        bytes.extend_from_slice(VALUED_CUE);
+        write_empty_platform_data(&mut bytes);
+        let usmap = sound_wave_usmap();
+        let mut view = UsmapView::new(&usmap);
+        let (data, bulk) =
+            super::read_from(&bytes, &mut sound_wave_source(&mut view), &ctx, "s").unwrap();
+        assert!(data.cooked);
+        // The flip retry would land a misaligned read on `streaming`.
+        assert!(!data.streaming);
+        assert_eq!(bulk, [] as [FByteBulkData; 0]);
     }
 
     #[test]
