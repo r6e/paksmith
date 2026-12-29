@@ -85,11 +85,12 @@ impl PropertySource<'_, '_> {
     }
 
     /// Read an `FStructFallback` body of the struct `struct_name` that the
-    /// export's own fields hold past its head, in the export's encoding.
+    /// export's own fields hold past its head, in the export's encoding, at
+    /// `depth`.
     ///
-    /// Tagged: tags up to `None`, at depth 1. Unversioned: a header, then the
-    /// values of `struct_name`'s `.usmap` schema it marks; CUE4Parse reads
-    /// such a body unversioned whenever the package's properties are.
+    /// Tagged: tags up to `None`. Unversioned: a header, then the values of
+    /// `struct_name`'s `.usmap` schema it marks; CUE4Parse reads such a body
+    /// unversioned whenever the package's properties are.
     ///
     /// # Errors
     /// Whatever the tagged property reader returns, or
@@ -100,11 +101,12 @@ impl PropertySource<'_, '_> {
         struct_name: &Arc<str>,
         ctx: &AssetContext,
         asset_path: &str,
+        depth: usize,
     ) -> crate::Result<Vec<Property>> {
         match self {
-            Self::Tagged => super::read_properties(cur, ctx, 1, export_end(cur), asset_path),
+            Self::Tagged => super::read_properties(cur, ctx, depth, export_end(cur), asset_path),
             Self::Unversioned { view, .. } => {
-                read_unversioned_fallback(cur, struct_name, view, ctx, asset_path, 1)
+                read_unversioned_fallback(cur, struct_name, view, ctx, asset_path, depth)
             }
         }
     }
@@ -239,7 +241,7 @@ mod tests {
     }
 
     /// A struct-fallback body nested in an export reads as tags up to
-    /// `None` at depth 1, or as an unversioned header and values the
+    /// `None`, or as an unversioned header and values the
     /// struct's own `.usmap` schema lays out; with no schema, a header
     /// with values fails the read.
     #[test]
@@ -248,7 +250,7 @@ mod tests {
         let tagged = [&int_bodies()[0][..], &[0xEE; 4]].concat();
         let mut cur = Cursor::new(tagged.as_slice());
         let props = PropertySource::Tagged
-            .read_struct_fallback(&mut cur, &Arc::from("C"), &ctx, "x")
+            .read_struct_fallback(&mut cur, &Arc::from("C"), &ctx, "x", 1)
             .unwrap();
         assert_eq!(
             (props[0].name(), &props[0].value, cur.position()),
@@ -266,7 +268,7 @@ mod tests {
         let bytes = one_int_body(&[0xEE; 4]);
         let mut cur = Cursor::new(bytes.as_slice());
         let props = source
-            .read_struct_fallback(&mut cur, &Arc::from("C"), &ctx, "x")
+            .read_struct_fallback(&mut cur, &Arc::from("C"), &ctx, "x", 1)
             .unwrap();
         assert_eq!(cur.position(), 6);
         assert_eq!(props.len(), 1);
@@ -277,7 +279,7 @@ mod tests {
 
         let mut cur = Cursor::new(bytes.as_slice());
         let err = source
-            .read_struct_fallback(&mut cur, &Arc::from("Missing"), &ctx, "x")
+            .read_struct_fallback(&mut cur, &Arc::from("Missing"), &ctx, "x", 1)
             .unwrap_err();
         assert!(
             matches!(
@@ -289,6 +291,48 @@ mod tests {
             ),
             "{err:?}"
         );
+    }
+
+    /// Each arm reads a struct-fallback body at the depth it is given: one
+    /// at [`MAX_PROPERTY_DEPTH`] reads, one past it fails.
+    #[test]
+    fn struct_fallback_reads_at_the_given_depth() {
+        use crate::asset::property::bag::MAX_PROPERTY_DEPTH;
+
+        let ctx = make_ctx_with_version_and_names(522, None, &["None", "Score", "IntProperty"]);
+        let usmap = one_int_usmap();
+        let mut view = UsmapView::new(&usmap);
+        let class_name = Arc::from("C");
+        let tagged = int_bodies()[0].clone();
+        let unversioned = one_int_body(&[]);
+        let mut sources = [
+            (PropertySource::Tagged, tagged),
+            (
+                PropertySource::Unversioned {
+                    view: &mut view,
+                    class_name: &class_name,
+                },
+                unversioned,
+            ),
+        ];
+        for (source, bytes) in &mut sources {
+            let mut read = |depth| {
+                let mut cur = Cursor::new(bytes.as_slice());
+                source.read_struct_fallback(&mut cur, &class_name, &ctx, "x", depth)
+            };
+            assert_eq!(read(MAX_PROPERTY_DEPTH).unwrap().len(), 1);
+            let err = read(MAX_PROPERTY_DEPTH + 1).unwrap_err();
+            assert!(
+                matches!(
+                    &err,
+                    crate::PaksmithError::AssetParse {
+                        fault: crate::error::AssetParseFault::PropertyDepthExceeded { .. },
+                        ..
+                    }
+                ),
+                "{err:?}"
+            );
+        }
     }
 
     /// Typed readers get no partial tree: a walk stopped at a type the

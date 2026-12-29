@@ -64,7 +64,12 @@ pub(crate) struct TypedReader {
 }
 
 impl TypedReader {
-    /// `read`, for tagged bodies only.
+    /// `read`, for tagged bodies only: the start for a new reader, until
+    /// every property block past its head goes through `PropertySource`.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "every registered reader is opened")
+    )]
     pub(crate) const fn tagged(read: TypedReaderFn) -> Self {
         Self {
             read,
@@ -110,14 +115,15 @@ fn class_dispatch_init() -> HashMap<&'static str, TypedReader> {
     // on-disk wire shape for standard (non-game-specific) builds — its
     // `Deserialize` calls `base.Deserialize` with no extra pre-reads
     // (see docs/formats/data/data-table.md §UCompositeDataTable) — so
-    // both class names route through the same row-parser.
+    // both class names route through the same row-parser. Its rows are
+    // struct-fallback bodies, read through the property source.
     let _ = table.insert(
         "DataTable",
-        TypedReader::tagged(crate::asset::exports::data_table::read_typed),
+        TypedReader::opened(crate::asset::exports::data_table::read_typed),
     );
     let _ = table.insert(
         "CompositeDataTable",
-        TypedReader::tagged(crate::asset::exports::data_table::read_typed),
+        TypedReader::opened(crate::asset::exports::data_table::read_typed),
     );
 
     // Phase 3e: UTexture2D. Its properties (tagged or unversioned), its
@@ -236,6 +242,8 @@ mod tests {
         assert_eq!(
             open,
             [
+                "CompositeDataTable",
+                "DataTable",
                 "SkeletalMesh",
                 "SoundWave",
                 "StaticMesh",
